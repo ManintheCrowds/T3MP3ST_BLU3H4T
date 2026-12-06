@@ -43,6 +43,7 @@ import type { InvestigationKind, InvestigationNode, NodeOrigin, NodeTaint } from
 export const DEFAULT_CLAIM_TTL_MS = 5 * 60_000;
 export const DEFAULT_REASON_TTL_MS = 5 * 60_000;
 export const MAX_BOARD_TEXT_LENGTH = MAX_HINT_LENGTH;
+export const DEFAULT_CONTENT_GATE_MAX_ROUNDS = 3;
 
 export type BoardErrorCode =
   | 'bad_input'
@@ -89,6 +90,12 @@ export interface BoardOptions {
   contentGate: BoardContentGate;
   /** Deadline for each content-gate call, in ms. A gate that misses it fails closed. Default 2000. */
   contentGateTimeoutMs?: number;
+  /**
+   * How many inspectWrite rounds a write may take to reach text the gate
+   * allows unchanged. A gate still rewriting after this many fails closed.
+   * Default 3, range 1-10.
+   */
+  contentGateMaxRounds?: number;
 }
 
 export interface ProposeIntentInput {
@@ -177,6 +184,7 @@ export class InvestigationBoard {
   private storeFailure?: Error;
   private readonly ungated: boolean;
   private readonly gateTimeoutMs: number;
+  private readonly gateMaxRounds: number;
   private ungatedJournaled = false;
 
   constructor(options: BoardOptions) {
@@ -199,6 +207,9 @@ export class InvestigationBoard {
     const timeout = options.contentGateTimeoutMs ?? DEFAULT_CONTENT_GATE_TIMEOUT_MS;
     if (!Number.isFinite(timeout) || timeout <= 0) throw new BoardError('bad_input', 'contentGateTimeoutMs must be a positive number');
     this.gateTimeoutMs = timeout;
+    const rounds = options.contentGateMaxRounds ?? DEFAULT_CONTENT_GATE_MAX_ROUNDS;
+    if (!Number.isInteger(rounds) || rounds < 1 || rounds > 10) throw new BoardError('bad_input', 'contentGateMaxRounds must be an integer from 1 to 10');
+    this.gateMaxRounds = rounds;
   }
 
   /**
@@ -510,6 +521,11 @@ export class InvestigationBoard {
     return principal;
   }
 
+  /**
+   * Runs `raw` through inspectWrite until the gate returns it unchanged, so
+   * only a text the gate allows as-is is stored. A gate that keeps changing
+   * the text for contentGateMaxRounds rounds fails closed.
+   */
   private async screenWrite(
     kind: InvestigationKind,
     by: Principal,
@@ -517,28 +533,34 @@ export class InvestigationBoard {
     raw: unknown,
     fields?: Record<string, string>,
   ): Promise<string> {
-    const text = requireText(raw, `${kind} text`);
+    let text = requireText(raw, `${kind} text`);
     if (text.length > MAX_BOARD_TEXT_LENGTH) throw new BoardError('bad_input', `${kind} text too long`);
-    const verdict = await this.gated(async () =>
-      checkWriteVerdict(
-        await this.content.inspectWrite({
-          sink: 'state',
-          missionId: this.missionId,
-          kind,
-          author: by.id,
-          principal: ref(by),
-          origin,
-          text,
-          fields: fields ? Object.freeze({ ...fields }) : undefined,
-        }),
-      ),
-    );
-    if (verdict.action !== 'allow') {
-      throw new BoardError('content_rejected', `board write refused: ${verdict.reason}`);
+    const frozenFields = fields ? Object.freeze({ ...fields }) : undefined;
+    for (let round = 0; round < this.gateMaxRounds; round++) {
+      const current = text;
+      const verdict = await this.gated(async () =>
+        checkWriteVerdict(
+          await this.content.inspectWrite({
+            sink: 'state',
+            missionId: this.missionId,
+            kind,
+            author: by.id,
+            principal: ref(by),
+            origin,
+            text: current,
+            fields: frozenFields,
+          }),
+        ),
+      );
+      if (verdict.action !== 'allow') {
+        throw new BoardError('content_rejected', `board write refused: ${verdict.reason}`);
+      }
+      const screened = requireText(verdict.text, `${kind} text`);
+      if (screened.length > MAX_BOARD_TEXT_LENGTH) throw new BoardError('bad_input', `${kind} text too long`);
+      if (screened === current) return screened;
+      text = screened;
     }
-    const screened = requireText(verdict.text, `${kind} text`);
-    if (screened.length > MAX_BOARD_TEXT_LENGTH) throw new BoardError('bad_input', `${kind} text too long`);
-    return screened;
+    throw new BoardError('content_gate_failed', 'content gate failed');
   }
 
   /** Calls the content gate under its deadline. Throws, timeouts and malformed verdicts all become content_gate_failed. */
