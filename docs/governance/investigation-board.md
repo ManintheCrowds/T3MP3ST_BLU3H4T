@@ -48,7 +48,13 @@ Code: `src/investigation/` (`board.ts`, `lease.ts`, `claim-gate.ts`,
 - `board.export(reader, 'json' | 'mermaid')`. Mermaid output carries structure
   only, never free text.
 
-## The content-gate seam (for the SCP follow-up)
+## The content-gate seam
+
+> **S7 — SCP content gate.** The seam below is now backed by
+> `ScpBoardGate` (`src/investigation/scp-gate.ts`). See
+> [board-scp-gate.md](board-scp-gate.md) for the verdict table, the prompt
+> envelope, timing bounds and owned exceptions.
+
 
 Every board read and write passes through one `BoardContentGate`, passed as the
 `contentGate` board option. It defaults to a pass-through.
@@ -77,7 +83,6 @@ change.
 
 ## Not in this change
 
-- The SCP gate itself (follow-up PR).
 - Worker pool, per-task timeouts and a salvage pass for timed-out work
   (follow-up PR).
 - Token budgets, a noise governor and multi-provider worker rotation.
