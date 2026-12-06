@@ -168,6 +168,14 @@ describe.skipIf(!posix)('cli-swarm worker pool with a fake codex', () => {
     for (const pid of pids) expect(alive(pid), `grandchild ${pid}`).toBe(false);
   });
 
+  it('a real finding that mentions 429 is kept, not dropped as a rate limit (Auditor #10 N1)', () => {
+    const f = JSON.stringify([{ title: 'eval of input (HTTP 429 path)', file: 'lib/a.js', line: 429, cwe: 'CWE-95', vuln_class: 'injection', severity: 'high', confidence: 'high', summary: 'reachable; the handler returns 429 first', reachability: 'userInput -> eval', exact_code: 'return eval(userInput);', status: 'confirmed' }]);
+    const r = swarm({ FAKE_INJECTION: 'json', FAKE_INJECTION_REPLY: f });
+    expect(r.transcript.backend.rateLimited).toBeFalsy();
+    expect(r.transcript.verdict).toBe('FINDINGS');
+    expect(r.status).toBe(0);
+  });
+
   it('a normal run is unchanged: no salvage, a real finding, exit 0', () => {
     const r = swarm({ FAKE_INJECTION: 'json', FAKE_INJECTION_REPLY: finding('return eval(userInput);') });
     expect(r.transcript.confirmed).toHaveLength(1);

@@ -62,8 +62,21 @@ const LENSES = [
 ];
 
 // ── a rate-limited / quota-exhausted / errored backend must NEVER read as "clean" ──
+// A reply is a backend rate-limit only when it IS the backend's error, not when a finding mentions one:
+// a real finding with "line": 429, or a CWE-307 lead about missing rate limiting, must never be dropped.
+// So: short, carrying no findings JSON, and shaped like the CLI/API error (an error-prefixed line, a reply
+// that starts with the status text, or a JSON error code).
+const RL_TERMS = /(you'?ve hit your usage limit|usage limit|rate[ _-]?limit(?:ed|_exceeded| exceeded| reached)?|too many requests|quota exceeded|insufficient_quota|\b429\b)/i;
 function isRateLimited(text) {
-  return /you'?ve hit your usage limit|usage limit|rate.?limit|\b429\b|too many requests|quota exceeded|insufficient_quota/i.test(String(text || ''));
+  const t = String(text || '').trim();
+  if (!t || t.length > 1500) return false;
+  try { if (extractFindings(t).length > 0) return false; } catch {}
+  if (/\[\s*\{[\s\S]*"(?:file|title|exact_code)"\s*:/.test(t)) return false;
+  if (/^(?:you'?ve hit your usage limit|429\b|too many requests|quota exceeded|insufficient_quota|rate[ _-]?limit(?:ed| exceeded| reached))/i.test(t)) return true;
+  for (const line of t.split('\n')) {
+    if (/^\s*(?:error|err|fatal|\[error\])\b\W/i.test(line) && RL_TERMS.test(line)) return true;
+  }
+  return /"(?:type|code|status)"\s*:\s*"?(?:rate_limit\w*|insufficient_quota|429)"?/.test(t);
 }
 
 // ── scope discipline: a bug in demo/test/benchmark code is NOT a library vuln ──
@@ -446,6 +459,9 @@ async function selfTest() {
   ok('triage prompt lists the finding to classify', tp.includes('CWE-1') && tp.includes('a.py'));
   ok('rate-limit detector catches usage-limit / 429 / quota', isRateLimited("ERROR: You've hit your usage limit. try again at 12:10 PM") && isRateLimited('429 Too Many Requests') && isRateLimited('quota exceeded'));
   ok('rate-limit detector ignores normal findings output', !isRateLimited('[{"title":"x","file":"a.py","line":5,"cwe":"CWE-22"}]'));
+  ok('rate-limit detector: a real finding at line 429 is not a rate limit (Auditor N1)', !isRateLimited('[{"title":"eval of input","file":"lib/a.js","line":429,"cwe":"CWE-95","exact_code":"return eval(userInput);"}]'));
+  ok('rate-limit detector: a finding about missing rate limiting is not a rate limit', !isRateLimited('Found one issue.\n[{"title":"no rate limit on login (429 never returned)","file":"lib/login.js","line":12,"cwe":"CWE-307"}]') && !isRateLimited('The login route has no rate limiting; nothing else found.\n[]'));
+  ok('rate-limit detector: structured errors are still caught', isRateLimited('ERROR: rate limit exceeded, retry later') && isRateLimited('{"error":{"type":"rate_limit_error","message":"slow down"}}') && isRateLimited('error: 429 Too Many Requests') && isRateLimited('Too many requests'));
 
   // ── worker pool: priority order, input-order results, concurrency cap ──
   { const started = []; let live = 0, maxLive = 0;
