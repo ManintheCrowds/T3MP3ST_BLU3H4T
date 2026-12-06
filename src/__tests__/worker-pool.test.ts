@@ -257,7 +257,7 @@ describe('WorkerPool — spawn errors always settle (TW #10 M6)', () => {
     const f = fakeRunner((c) => (c.prompt.startsWith('p-') ? { ok: false, latencyMs: 1, output: 'part\u0000ial\u0007', error: 'timed out', timedOut: true, notes: 'no\u0000te' } : { ok: true, latencyMs: 1, output: '[]' }));
     const pool = new WorkerPool({ admit: () => ({ allow: true }), deps: { run: f.run, detect: detectAll(['claude']) } });
     const r = await pool.submit(task('t', { validate: (s) => s.startsWith('[') }));
-    expect(f.calls[1].prompt).not.toMatch(/[\u0000\u0007]/);
+    expect(f.calls[1].prompt.includes('\u0000') || f.calls[1].prompt.includes('\u0007')).toBe(false);
     expect(r.salvage?.partial).toBe('partial');
     expect(r.notes).toBe('note');
   });
