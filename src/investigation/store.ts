@@ -7,7 +7,7 @@
  * leaves behind: it is ignored on load and cut before the next append.
  */
 
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { constants as fsc, promises as fs } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { BOARD_EVENT_TYPES, BOARD_EVENT_VERSION, type BoardEvent } from './events.js';
@@ -180,6 +180,19 @@ export const JOURNAL_KEY_ENV = 'T3MP3ST_BOARD_JOURNAL_KEY';
 const MIN_KEY_BYTES = 32;
 /** Room for the {"e":…,"mac":"…"} wrapper around one event. */
 const SEAL_OVERHEAD_BYTES = 128;
+/** Lock file text: "<pid>" (older form) or "<pid> <32 hex nonce>", then a newline. */
+const LOCK_TEXT = /^(\d{1,10})(?: ([0-9a-f]{32}))?\n?$/;
+
+/** True only when `pid` can be shown not to exist. This process, and any pid we may not signal, count as alive. */
+async function processIsGone(pid: number): Promise<boolean> {
+  if (pid <= 0 || pid === process.pid) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+}
 
 /**
  * The MAC for one journal line: HMAC-SHA256 over the previous line's stored
@@ -231,6 +244,7 @@ export class JsonlBoardStore implements BoardStore {
   #tailChecked = false;
   #locked = false;
   #closed = false;
+  readonly #nonce = randomBytes(16).toString('hex');
 
   /**
    * `path` must come from operator configuration or code, never from
@@ -282,73 +296,154 @@ export class JsonlBoardStore implements BoardStore {
   }
 
   /**
-   * Takes the single-writer lock: `<path>.lock`, created with O_EXCL and
-   * holding this process id. A lock left by a process that no longer
-   * exists (process.kill(pid, 0) reports ESRCH) is removed and retaken
-   * once. A live holder, including another store in this process, or an
+   * Takes the single-writer lock: `<path>.lock`, holding this process id and
+   * a per-store random nonce. The lock only ever appears complete (it is
+   * written to a private temp file, then link()ed into place, which fails
+   * with EEXIST if a lock exists), so there is no half-written lock to
+   * misread. A live holder, including another store in this process, or an
    * unreadable lock file, is refused.
+   *
+   * A lock whose process no longer exists (process.kill(pid, 0) reports
+   * ESRCH) is taken over under a second, short-lived `.takeover` lock:
+   * only its holder may move the stale lock aside, and it re-reads the lock
+   * once it holds the guard. Without that, two starters can both judge the
+   * same stale lock dead, one replaces it, and the other then removes the
+   * fresh lock and both believe they hold it.
    */
   async #lock(): Promise<void> {
     if (this.#closed) throw new BoardStoreError('journal store is closed');
     if (this.#locked) return;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const handle = await fs.open(this.lockPath, fsc.O_WRONLY | fsc.O_CREAT | fsc.O_EXCL | (fsc.O_NOFOLLOW ?? 0), 0o600);
-        try {
-          await handle.writeFile(`${process.pid}\n`, 'utf8');
-          await handle.sync();
-        } finally {
-          await handle.close();
-        }
+    if (await this.#linkLock(this.lockPath)) {
+      this.#locked = true;
+      return;
+    }
+    const held = await this.#readLockFile(this.lockPath);
+    if (!held && !(await fs.lstat(this.lockPath).then(() => true, () => false))) {
+      // The holder released between our attempt and our read: one more try.
+      if (await this.#linkLock(this.lockPath)) {
         this.#locked = true;
         return;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'EEXIST' || attempt > 0) {
-          if ((err as NodeJS.ErrnoException).code === 'EEXIST') throw new BoardStoreError('journal is locked by another writer');
-          throw err;
-        }
-        if (!(await this.#lockIsStale())) throw new BoardStoreError('journal is locked by another writer');
-        await fs.unlink(this.lockPath);
       }
+    }
+    if (!held || !(await processIsGone(held.pid)) || !(await this.#takeOverStale(held))) {
+      throw new BoardStoreError('journal is locked by another writer');
+    }
+    this.#locked = true;
+  }
+
+  /** Writes `<target>.<pid>.<random>.tmp` holding "<pid> <nonce>", fsynced. Returns its path. */
+  async #writeLockTemp(target: string): Promise<string> {
+    const tmp = `${target}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+    const handle = await fs.open(tmp, fsc.O_WRONLY | fsc.O_CREAT | fsc.O_EXCL | (fsc.O_NOFOLLOW ?? 0), 0o600);
+    try {
+      await handle.writeFile(`${process.pid} ${this.#nonce}\n`, 'utf8');
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    return tmp;
+  }
+
+  /** Atomically creates `target` holding our pid and nonce. False when it already exists. */
+  async #linkLock(target: string): Promise<boolean> {
+    const tmp = await this.#writeLockTemp(target);
+    try {
+      await fs.link(tmp, target);
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') return false;
+      throw err;
+    } finally {
+      await fs.unlink(tmp).catch(() => undefined);
     }
   }
 
-  async #lockIsStale(): Promise<boolean> {
+  async #readLockFile(file: string): Promise<{ text: string; pid: number; nonce?: string } | undefined> {
     let text: string;
     try {
-      const handle = await fs.open(this.lockPath, fsc.O_RDONLY | (fsc.O_NOFOLLOW ?? 0));
+      const handle = await fs.open(file, fsc.O_RDONLY | (fsc.O_NOFOLLOW ?? 0));
       try {
         text = await handle.readFile('utf8');
       } finally {
         await handle.close();
       }
     } catch {
+      return undefined;
+    }
+    const match = LOCK_TEXT.exec(text);
+    if (!match) return undefined;
+    return { text, pid: Number(match[1]), nonce: match[2] };
+  }
+
+  /**
+   * Moves a lock file whose content is still `expected` out of the way.
+   * Renames first, then checks what was moved; if it is not what was judged
+   * stale it is put back and the move reports failure.
+   */
+  async #removeIfSame(file: string, expected: string): Promise<boolean> {
+    const aside = `${file}.gone.${process.pid}.${randomBytes(6).toString('hex')}`;
+    try {
+      await fs.rename(file, aside);
+    } catch {
       return false;
     }
-    const match = /^(\d{1,10})\n?$/.exec(text);
-    if (!match) return false;
-    const pid = Number(match[1]);
-    if (pid === process.pid || pid <= 0) return false;
+    const moved = await this.#readLockFile(aside);
+    if (moved?.text === expected) {
+      await fs.unlink(aside).catch(() => undefined);
+      return true;
+    }
+    await fs.link(aside, file).catch(() => undefined);
+    await fs.unlink(aside).catch(() => undefined);
+    return false;
+  }
+
+  async #takeOverStale(stale: { text: string; pid: number }): Promise<boolean> {
+    const guard = `${this.lockPath}.takeover`;
+    if (!(await this.#linkLock(guard))) {
+      // Another starter is taking over, or a starter died holding the guard.
+      const other = await this.#readLockFile(guard);
+      if (!other || !(await processIsGone(other.pid))) return false;
+      if (!(await this.#removeIfSame(guard, other.text)) || !(await this.#linkLock(guard))) return false;
+    }
     try {
-      process.kill(pid, 0);
-      return false;
-    } catch (err) {
-      return (err as NodeJS.ErrnoException).code === 'ESRCH';
+      const current = await this.#readLockFile(this.lockPath);
+      if (current) {
+        // Still the lock we judged, still dead: nobody can have replaced it without the guard.
+        if (current.text !== stale.text || !(await processIsGone(current.pid))) return false;
+        if (!(await this.#removeIfSame(this.lockPath, stale.text))) return false;
+      } else if (await fs.lstat(this.lockPath).then(() => true, () => false)) {
+        return false; // present but unreadable: not ours to remove
+      }
+      return await this.#linkLock(this.lockPath);
+    } finally {
+      const mine = await this.#readLockFile(guard);
+      if (mine?.nonce === this.#nonce) await fs.unlink(guard).catch(() => undefined);
     }
   }
 
-  /** Releases the writer lock. The store cannot be used afterwards. */
+  /** Fails closed if the lock file no longer carries this store's nonce (it was removed or replaced). */
+  async #verifyLock(): Promise<void> {
+    const held = await this.#readLockFile(this.lockPath);
+    if (held?.nonce !== this.#nonce || held.pid !== process.pid) {
+      this.#locked = false;
+      throw new BoardStoreError('journal writer lock was lost');
+    }
+  }
+
+  /** Releases the writer lock, only if it is still ours. The store cannot be used afterwards. */
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
     if (!this.#locked) return;
     this.#locked = false;
-    await fs.unlink(this.lockPath).catch(() => undefined);
+    const held = await this.#readLockFile(this.lockPath);
+    if (held?.nonce === this.#nonce) await fs.unlink(this.lockPath).catch(() => undefined);
   }
 
   async append(events: readonly BoardEvent[]): Promise<void> {
     if (events.length === 0) return;
     await this.#lock();
+    await this.#verifyLock();
     for (const event of events) {
       if (Buffer.byteLength(JSON.stringify(validateBoardEvent(event))) > MAX_JOURNAL_LINE_BYTES) throw new BoardStoreError('event too large for the journal');
     }
