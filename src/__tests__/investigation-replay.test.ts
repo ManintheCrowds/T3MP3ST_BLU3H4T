@@ -186,13 +186,13 @@ describe('replay re-checks authority', () => {
       { v: 1, seq: 3, at: AT, missionId: 'mission-1', type: 'intent_proposed', nodeId: 'i1', by: { kind: 'worker', id: 'worker-a' }, text: 'i', target: 'app.example.invalid', tool: 'dns_lookup', from: [{ nodeId: 'g1', edge: 'spawns' }] },
       { v: 1, seq: 4, at: AT, missionId: 'mission-1', type: 'intent_claimed', intentId: 'i1', by: { kind: 'worker', id: 'worker-a' }, tier: 'low', humanApproved: false },
       { v: 1, seq: 5, at: AT, missionId: 'mission-1', type: 'fact_recorded', nodeId: 'f1', intentId: 'i1', by: { kind: 'worker', id: 'worker-b' }, text: 'not mine' },
-      { v: 1, seq: 6, at: AT, missionId: 'mission-1', type: 'intent_concluded', intentId: 'i1', by: { kind: 'worker', id: 'worker-b' } },
+      { v: 1, seq: 6, at: AT, missionId: 'mission-1', type: 'intent_finished', intentId: 'i1', by: { kind: 'worker', id: 'worker-b' } },
       { v: 1, seq: 7, at: AT, missionId: 'mission-1', type: 'intent_claimed', intentId: 'i1', by: { kind: 'worker', id: 'worker-b' }, tier: 'low', humanApproved: false },
     ]);
     const board = await InvestigationBoard.open(base(), store);
     expect(board.quarantined()).toEqual([
       { seq: 5, type: 'fact_recorded', reason: 'not_held' },
-      { seq: 6, type: 'intent_concluded', reason: 'not_held' },
+      { seq: 6, type: 'intent_finished', reason: 'not_held' },
       { seq: 7, type: 'intent_claimed', reason: 'not_claimable' },
     ]);
     expect((await board.read(op)).intents[0].status).toBe('open');

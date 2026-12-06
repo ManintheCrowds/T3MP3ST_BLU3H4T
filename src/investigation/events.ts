@@ -37,7 +37,7 @@ export type BoardEventBody =
   | { type: 'intent_claimed'; intentId: string; by: PrincipalRef; tier: RiskTier; humanApproved: boolean }
   | { type: 'intent_released'; intentId: string; by: PrincipalRef }
   | { type: 'intent_expired'; intentId: string; by: PrincipalRef }
-  | { type: 'intent_concluded'; intentId: string; by: PrincipalRef }
+  | { type: 'intent_finished'; intentId: string; by: PrincipalRef }
   | { type: 'fact_recorded'; nodeId: string; intentId: string; by: PrincipalRef; text: string }
   | { type: 'finding_linked'; nodeId: string; intentId: string; by: PrincipalRef; findingRef: string }
   | { type: 'hint_added'; nodeId: string; by: PrincipalRef; text: string; about?: string }
@@ -58,7 +58,7 @@ export const BOARD_EVENT_TYPES: ReadonlySet<BoardEventType> = new Set<BoardEvent
   'intent_claimed',
   'intent_released',
   'intent_expired',
-  'intent_concluded',
+  'intent_finished',
   'fact_recorded',
   'finding_linked',
   'hint_added',

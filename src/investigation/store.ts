@@ -61,7 +61,7 @@ const STRING_FIELDS: Record<BoardEvent['type'], readonly string[]> = {
   intent_claimed: ['intentId', 'tier'],
   intent_released: ['intentId'],
   intent_expired: ['intentId'],
-  intent_concluded: ['intentId'],
+  intent_finished: ['intentId'],
   fact_recorded: ['nodeId', 'intentId', 'text'],
   finding_linked: ['nodeId', 'intentId', 'findingRef'],
   hint_added: ['nodeId', 'text'],

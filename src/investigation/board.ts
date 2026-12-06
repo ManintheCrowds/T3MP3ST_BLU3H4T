@@ -398,7 +398,7 @@ export class InvestigationBoard {
       }
       case 'fact_recorded':
       case 'intent_released':
-      case 'intent_concluded': {
+      case 'intent_finished': {
         const record = this.#intents.get(event.intentId);
         if (!record) break;
         if (record.status !== 'claimed' || !sameRef(record.holder, event.by)) return { reason: 'not_held' };
@@ -486,10 +486,8 @@ export class InvestigationBoard {
     const by = this.#requirePrincipal(input.by);
     const intentId = field(() => checkField(input.intentId, ID_FIELD, 'intentId'));
     const archetype = input.workerArchetype === undefined ? undefined : field(() => checkField(input.workerArchetype, ARCHETYPE_FIELD, 'workerArchetype'));
-    const before = await this.#exclusive(() => {
-      this.#reapLocked();
-      return this.#claimable(intentId, by);
-    });
+    // Read-only look before the gate; the real check repeats under the lock.
+    const before = this.#claimable(intentId, by);
     if (typeof before === 'string') return { ok: false, reason: before };
 
     const decision = await this.#gate.check({
@@ -505,12 +503,13 @@ export class InvestigationBoard {
     }
 
     return this.#exclusive(() => {
-      this.#reapLocked();
       const record = this.#claimable(intentId, by);
       if (typeof record === 'string') return { ok: false as const, reason: record, decision };
       if (!this.#gate.inScope(record.target)) {
         return { ok: false as const, reason: 'target not in authorized scope', decision };
       }
+      // Journal any stale claim's expiry before the new claim.
+      this.#reapLocked();
       // Journal first: if the event is refused, no lease is left behind.
       this.#commit({ type: 'intent_claimed', intentId: record.id, by: ref(by), tier: decision.tier, humanApproved: decision.humanApproved });
       this.#claims.acquire(record.id, principalKey(by));
@@ -545,7 +544,7 @@ export class InvestigationBoard {
       const record = this.#requireIntent(intentId);
       this.#requireLiveClaim(record, by);
       this.#claims.release(record.id, principalKey(by));
-      this.#commit({ type: 'intent_concluded', intentId: record.id, by: ref(by) });
+      this.#commit({ type: 'intent_finished', intentId: record.id, by: ref(by) });
       return this.#intentState(record);
     });
   }
@@ -956,7 +955,7 @@ export class InvestigationBoard {
         if (record.status === 'claimed') this.#reopen(record);
         return;
       }
-      case 'intent_concluded': {
+      case 'intent_finished': {
         const record = this.#requireIntent(event.intentId);
         record.status = 'concluded';
         record.concludedAt = event.at;
@@ -1027,25 +1026,28 @@ export class InvestigationBoard {
     return { kind: key.slice(0, at) as PrincipalRef['kind'], id: key.slice(at + 1) };
   }
 
+  /**
+   * Whether `by` may claim `intentId` now. Read-only: a live lease decides
+   * first (only unexpired leases count), then the intent must exist and not
+   * be finished.
+   */
   #claimable(intentId: string, by: Principal): IntentRecord | string {
+    const lease = this.#claims.get(intentId);
+    if (lease) return lease.holder === principalKey(by) ? 'you already hold this intent' : 'another worker holds this intent';
     const record = this.#intents.get(intentId);
-    if (!record) return 'intent not found';
-    if (record.status === 'concluded') return 'intent already concluded';
-    const lease = this.#claims.get(record.id);
-    if (lease && lease.holder !== principalKey(by)) return 'intent is claimed by another worker';
-    if (lease) return 'intent is already claimed by this worker';
+    if (record === undefined || record.status === 'concluded') return record ? 'intent is finished' : 'no such intent';
     return record;
   }
 
   #requireIntent(intentId: string): IntentRecord {
     const record = this.#intents.get(intentId);
-    if (!record) throw new BoardError('not_found', 'intent not found');
+    if (!record) throw new BoardError('not_found', 'no such intent');
     return record;
   }
 
   /** Reaps first, so a claim whose heartbeat went stale is reported as expired and reopened. */
   #requireLiveClaim(record: IntentRecord, by: Principal): void {
-    if (record.status === 'concluded') throw new BoardError('concluded', 'intent already concluded');
+    if (record.status === 'concluded') throw new BoardError('concluded', 'intent is finished');
     const reopened = this.#reapLocked();
     if (reopened.includes(record.id) && !this.#claims.get(record.id)) {
       throw new BoardError('expired', 'claim on this intent expired');
@@ -1066,7 +1068,7 @@ export class InvestigationBoard {
 
   /** Read-only pre-gate check: `by` holds a live claim on `record`. Never reaps or journals. */
   #precheckLiveClaim(record: IntentRecord, by: Principal): void {
-    if (record.status === 'concluded') throw new BoardError('concluded', 'intent already concluded');
+    if (record.status === 'concluded') throw new BoardError('concluded', 'intent is finished');
     const lease = this.#claims.get(record.id);
     if (!lease || lease.holder !== principalKey(by) || !sameRef(record.holder, ref(by))) {
       throw new BoardError('not_held', 'principal does not hold a live claim on this intent');

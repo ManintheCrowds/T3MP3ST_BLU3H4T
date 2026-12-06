@@ -36,7 +36,7 @@ describe('a stale claim that has not been reaped yet', () => {
     await expect(board.concludeIntent(intent.id, a)).rejects.toMatchObject({ code: 'expired' });
     const view = await board.read(op);
     expect(view.intents[0].status).toBe('open');
-    expect(board.events().some((e) => e.type === 'intent_concluded')).toBe(false);
+    expect(board.events().some((e) => e.type === 'intent_finished')).toBe(false);
   });
 
   it('cannot record a fact or heartbeat', async () => {
