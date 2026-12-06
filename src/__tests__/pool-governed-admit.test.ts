@@ -365,3 +365,43 @@ describe('scope is read again after the human answers (TW #10 r2 N-5, Auditor L2
     expect(calls).toHaveLength(1);
   });
 });
+
+describe('a scope check that throws or lies is fail-closed (Auditor #10 r2 L5, N37)', () => {
+  const make = (isInScope: (t: string) => unknown) => {
+    const calls: string[] = [];
+    const run: WorkerPoolDeps['run'] = async (_a, prompt) => { calls.push(prompt); return { ok: true, latencyMs: 1, output: 'out' }; };
+    const gate = new RiskTierGate(['.example.invalid']);
+    gate.isInScope = isInScope as RiskTierGate['isInScope']; // a real gate whose scope lookup misbehaves
+    return { calls, pool: new WorkerPool({ admit: createGovernedAdmit({ gate }), admitTimeoutMs: 3000, deps: { run, detect } }) };
+  };
+
+  it('poolScopeCheck: a throw, a truthy non-true value, undefined and a rejected promise are all out of scope; only true is in', () => {
+    const g = (v: () => unknown) => ({ isInScope: v }) as unknown as Pick<RiskTierGate, 'isInScope'>;
+    expect(poolScopeCheck(g(() => { throw new Error('scope store down'); }), 'a.example.invalid')).toBe(false);
+    for (const v of ['yes', 1, {}, undefined, null, Promise.resolve(true)]) expect(poolScopeCheck(g(() => v), 'a.example.invalid'), String(v)).toBe(false);
+    expect(poolScopeCheck(g(() => true), 'a.example.invalid')).toBe(true);
+  });
+
+  it('through the pool: a scope check that throws rejects the task, spawns nothing and never leaks the exception text', async () => {
+    const { calls, pool } = make(() => { throw new Error('SECRET-INTERNAL-DETAIL'); });
+    const r = await pool.submit({ id: 'x', prompt: 'look up the records', work: { tool: 'dns_lookup', target: 'app.example.invalid' } });
+    expect(r.outcome).toBe('rejected');
+    expect(r.reason).toMatch(/OUT_OF_SCOPE/);
+    expect(JSON.stringify(r)).not.toContain('SECRET-INTERNAL-DETAIL');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('through the pool: a scope check that throws on a host named in the prompt rejects it too', async () => {
+    const { calls, pool } = make((t) => { if (t.startsWith('other.')) throw new Error('boom'); return true; }); // declared target ok, prompt host throws
+    const r = await pool.submit({ id: 'x', prompt: 'look at https://other.example.invalid/ please', work: { tool: 'dns_lookup', target: 'app.example.invalid' } });
+    expect(r.outcome).toBe('rejected');
+    expect(r.reason).toMatch(/PROMPT_OUT_OF_SCOPE/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('control: a scope check that answers true admits', async () => {
+    const { calls, pool } = make(() => true);
+    expect((await pool.submit({ id: 'x', prompt: 'look up the records', work: { tool: 'dns_lookup', target: 'app.example.invalid' } })).outcome).toBe('ok');
+    expect(calls).toHaveLength(1);
+  });
+});
