@@ -358,3 +358,362 @@ export function localAgentChat(id: string, prompt: string, opts: { model?: strin
     if (viaStdin && child.stdin) { child.stdin.write(prompt); child.stdin.end(); }
   });
 }
+
+// =============================================================================
+// WORKER POOL — priority-ordered scheduling of one-shot agent runs
+// =============================================================================
+// A small in-process scheduler on top of runLocalAgent:
+//   - PRIORITY: pending tasks run highest `priority` first; ties run first-come-first-served.
+//   - CAPS:     a global `concurrency` plus a per-agent `maxRunning`; a task whose agent is busy never
+//               blocks a runnable task behind it.
+//   - TIMEOUT:  every task carries its own timeout (the child is killed when it elapses).
+//   - HEALTH:   ready agents are discovered once up front (detectLocalAgents — spends no quota); an agent
+//               that fails `maxConsecutiveFailures` times in a row is benched for the pool's lifetime.
+//   - GATE:     an optional `admit` hook is consulted immediately BEFORE every spawn (see PoolAdmit).
+// The pool never reads credentials and never adds bypass flags: spawning still goes through
+// runLocalAgent, so provider-key stripping and the env-gated Hermes --yolo rule are unchanged.
+
+export type PoolStage = 'run' | 'requeue' | 'salvage';
+
+export interface PoolTask {
+  id: string;
+  prompt: string;
+  /** higher runs first; default 0. Ties run in submission order. */
+  priority?: number;
+  /** per-task timeout in ms; default = pool defaultTimeoutMs. Clamped to [1, 3_600_000]. */
+  timeoutMs?: number;
+  /** pin to one agent; otherwise the highest-priority ready agent with a free slot is used */
+  agent?: LocalAgentId;
+  model?: string;
+  maxChars?: number;
+  /** return false when the output is unusable (e.g. unparseable JSON); the task is then treated as failed work */
+  validate?: (output: string) => boolean;
+  /** opaque data for the admit hook (tool name, target, ...). The pool never interprets it. */
+  meta?: Record<string, unknown>;
+}
+
+export type PoolAdmitDecision = { allow: true } | { allow: false; reason: string };
+
+export interface PoolAdmitRequest {
+  task: PoolTask;
+  agent: LocalAgentId;
+  /** 1-based attempt number of the spawn about to happen */
+  attempt: number;
+  stage: PoolStage;
+}
+
+/**
+ * Governance hook, awaited before EVERY spawn: the first run, each requeue and each salvage pass.
+ * Wire scope checks, risk tiers and human approval here (see createGovernedAdmit). Fail-closed: a thrown
+ * error, a timeout or any non-`allow: true` answer denies the spawn.
+ */
+export type PoolAdmit = (req: PoolAdmitRequest) => PoolAdmitDecision | Promise<PoolAdmitDecision>;
+
+export type PoolOutcome = 'ok' | 'failed' | 'timed_out' | 'rejected' | 'cancelled';
+
+export interface PoolAttemptRecord {
+  attempt: number;
+  stage: PoolStage;
+  agent: LocalAgentId;
+  outcome: PoolOutcome | 'unusable';
+  durationMs: number;
+}
+
+export interface PoolTaskResult {
+  id: string;
+  outcome: PoolOutcome;
+  /** agent that ran the last attempt, if any */
+  agent?: LocalAgentId;
+  /** spawns made for the task's work (excludes salvage passes) */
+  attempts: number;
+  /** the output of the last attempt (partial when the outcome is timed_out) */
+  output: string;
+  error?: string;
+  /** why the task was rejected / cancelled */
+  reason?: string;
+  /** progress notes from a timed-out or failed run (scrubbed, untrusted) */
+  notes?: string;
+  durationMs: number;
+  history: PoolAttemptRecord[];
+}
+
+export interface WorkerPoolDeps {
+  run: (id: string, prompt: string, opts: { model?: string; timeoutMs?: number; maxChars?: number }) => Promise<AgentRunResult>;
+  detect: () => Promise<AgentDetection[]>;
+}
+
+export interface WorkerPoolOptions {
+  /** global cap on concurrent runs; default 4 */
+  concurrency?: number;
+  /** default per-task timeout in ms; default 120000 */
+  defaultTimeoutMs?: number;
+  /** consulted before every spawn; absent = the first run is allowed (legacy behaviour) */
+  admit?: PoolAdmit;
+  /** an admit call that takes longer than this denies the spawn; default 300000 (a stalled human approval must not pin a slot forever) */
+  admitTimeoutMs?: number;
+  /** per-agent overrides of the spec's scheduling defaults */
+  agents?: Partial<Record<LocalAgentId, { priority?: number; maxRunning?: number }>>;
+  /** bench an agent after this many consecutive hard failures (timeouts do not count); default 3 */
+  maxConsecutiveFailures?: number;
+  /** test seam: replace spawning and detection */
+  deps?: Partial<WorkerPoolDeps>;
+}
+
+interface PoolEntry {
+  task: PoolTask;
+  seq: number;
+  attempt: number;
+  history: PoolAttemptRecord[];
+  startedAt: number;
+  resolve: (r: PoolTaskResult) => void;
+}
+
+const POOL_MAX_TIMEOUT_MS = 3_600_000;
+const clampTimeout = (ms: number): number => Math.min(POOL_MAX_TIMEOUT_MS, Math.max(1, Math.floor(ms)));
+
+export class WorkerPool {
+  protected readonly concurrency: number;
+  protected readonly defaultTimeoutMs: number;
+  protected readonly admit?: PoolAdmit;
+  protected readonly admitTimeoutMs: number;
+  protected readonly maxConsecutiveFailures: number;
+  protected readonly deps: WorkerPoolDeps;
+  protected readonly sched = new Map<LocalAgentId, { priority: number; maxRunning: number }>();
+
+  protected pending: PoolEntry[] = [];
+  protected running = 0;
+  protected readonly agentRunning = new Map<LocalAgentId, number>();
+  protected readonly failStreak = new Map<LocalAgentId, number>();
+  protected readonly benched = new Set<LocalAgentId>();
+  protected ready: Set<LocalAgentId> | null = null;
+  protected healthPromise: Promise<AgentDetection[]> | null = null;
+  protected seq = 0;
+  protected pumpQueued = false;
+  protected idleWaiters: Array<() => void> = [];
+
+  constructor(opts: WorkerPoolOptions = {}) {
+    this.concurrency = Math.max(1, Math.floor(opts.concurrency ?? 4));
+    this.defaultTimeoutMs = clampTimeout(opts.defaultTimeoutMs ?? 120000);
+    this.admit = opts.admit;
+    this.admitTimeoutMs = Math.max(1, Math.floor(opts.admitTimeoutMs ?? 300000));
+    this.maxConsecutiveFailures = Math.max(1, Math.floor(opts.maxConsecutiveFailures ?? 3));
+    this.deps = {
+      run: opts.deps?.run ?? ((id, prompt, o) => runLocalAgent(id, prompt, o)),
+      detect: opts.deps?.detect ?? detectLocalAgents,
+    };
+    for (const spec of SPECS) {
+      const o = opts.agents?.[spec.id];
+      this.sched.set(spec.id, {
+        priority: o?.priority ?? spec.priority,
+        maxRunning: Math.max(1, Math.floor(o?.maxRunning ?? spec.maxRunning)),
+      });
+    }
+  }
+
+  /**
+   * Discover which agents are installed and authed (no tokens spent). Runs once; later calls return the
+   * cached answer. Called implicitly by the first submit.
+   */
+  healthCheck(): Promise<AgentDetection[]> {
+    if (!this.healthPromise) {
+      this.healthPromise = this.deps.detect()
+        .catch(() => [] as AgentDetection[])
+        .then((list) => {
+          this.ready = new Set(list.filter((a) => a.ready).map((a) => a.id));
+          return list;
+        });
+    }
+    return this.healthPromise;
+  }
+
+  /** Agents currently eligible for unpinned work (ready and not benched), best first. */
+  eligibleAgents(): LocalAgentId[] {
+    return [...(this.ready ?? [])]
+      .filter((id) => !this.benched.has(id))
+      .sort((a, b) => this.priorityOf(b) - this.priorityOf(a));
+  }
+
+  isBenched(id: LocalAgentId): boolean { return this.benched.has(id); }
+
+  protected priorityOf(id: LocalAgentId): number { return this.sched.get(id)?.priority ?? 0; }
+
+  /** Queue a task. Resolves with the task's result; never rejects. */
+  submit(task: PoolTask): Promise<PoolTaskResult> {
+    return new Promise<PoolTaskResult>((resolve) => {
+      void this.healthCheck().then(() => {
+        this.enqueue({ task, seq: ++this.seq, attempt: 1, history: [], startedAt: Date.now(), resolve });
+        this.schedulePump();
+      });
+    });
+  }
+
+  /** Submit many tasks at once; they are all queued before any starts, so priority order is honoured. */
+  runAll(tasks: PoolTask[]): Promise<PoolTaskResult[]> {
+    return Promise.all(tasks.map((t) => this.submit(t)));
+  }
+
+  /** Cancel every task that has not started yet. Running tasks finish (or time out) normally. */
+  drain(reason = 'drained'): number {
+    const cancelled = this.pending;
+    this.pending = [];
+    for (const e of cancelled) {
+      this.finish(e, { outcome: 'cancelled', output: '', reason });
+    }
+    this.notifyIdle();
+    return cancelled.length;
+  }
+
+  /** Resolves when nothing is pending or running. */
+  idle(): Promise<void> {
+    if (this.isIdle()) return Promise.resolve();
+    return new Promise((resolve) => { this.idleWaiters.push(resolve); });
+  }
+
+  stats(): { pending: number; running: number; benched: LocalAgentId[] } {
+    return { pending: this.pending.length, running: this.running, benched: [...this.benched] };
+  }
+
+  // ── internals ──────────────────────────────────────────────────────────────
+  protected isIdle(): boolean { return this.pending.length === 0 && this.running === 0; }
+
+  protected notifyIdle(): void {
+    if (!this.isIdle()) return;
+    const waiters = this.idleWaiters;
+    this.idleWaiters = [];
+    for (const w of waiters) w();
+  }
+
+  protected enqueue(entry: PoolEntry): void {
+    this.pending.push(entry);
+  }
+
+  /** Coalesce pumps so tasks submitted in the same tick are all queued before the first one starts. */
+  protected schedulePump(): void {
+    if (this.pumpQueued) return;
+    this.pumpQueued = true;
+    setImmediate(() => { this.pumpQueued = false; this.pump(); });
+  }
+
+  /** Highest priority first, then oldest submission. */
+  protected ordered(): PoolEntry[] {
+    return [...this.pending].sort((a, b) => ((b.task.priority ?? 0) - (a.task.priority ?? 0)) || (a.seq - b.seq));
+  }
+
+  protected agentHasSlot(id: LocalAgentId): boolean {
+    return (this.agentRunning.get(id) ?? 0) < (this.sched.get(id)?.maxRunning ?? 1);
+  }
+
+  /** The agent a task would run on right now, or null if none is free. 'none' = can never run. */
+  protected pickAgent(task: PoolTask): LocalAgentId | null | 'none' {
+    if (task.agent) {
+      if (!this.sched.has(task.agent) || !this.ready?.has(task.agent) || this.benched.has(task.agent)) return 'none';
+      return this.agentHasSlot(task.agent) ? task.agent : null;
+    }
+    const eligible = this.eligibleAgents();
+    if (eligible.length === 0) return 'none';
+    return eligible.find((id) => this.agentHasSlot(id)) ?? null;
+  }
+
+  protected pump(): void {
+    for (const entry of this.ordered()) {
+      if (this.running >= this.concurrency) break;
+      const pick = this.pickAgent(entry.task);
+      if (pick === 'none') {
+        this.pending = this.pending.filter((e) => e !== entry);
+        const why = entry.task.agent ? `agent "${entry.task.agent}" is not ready or is benched` : 'no ready agent';
+        this.finish(entry, { outcome: 'failed', output: '', error: why });
+        continue;
+      }
+      if (pick === null) continue; // its agent is busy — let lower-priority runnable work go
+      this.pending = this.pending.filter((e) => e !== entry);
+      this.running++;
+      this.agentRunning.set(pick, (this.agentRunning.get(pick) ?? 0) + 1);
+      void this.execute(entry, pick).finally(() => {
+        this.running--;
+        this.agentRunning.set(pick, (this.agentRunning.get(pick) ?? 1) - 1);
+        this.pump();
+        this.notifyIdle();
+      });
+    }
+    this.notifyIdle();
+  }
+
+  protected finish(entry: PoolEntry, r: Omit<PoolTaskResult, 'id' | 'attempts' | 'durationMs' | 'history'> & { attempts?: number }): void {
+    entry.resolve({
+      id: entry.task.id,
+      attempts: r.attempts ?? entry.attempt,
+      durationMs: Date.now() - entry.startedAt,
+      history: entry.history,
+      ...r,
+    });
+  }
+
+  protected async admitSpawn(task: PoolTask, agent: LocalAgentId, attempt: number, stage: PoolStage): Promise<PoolAdmitDecision> {
+    if (!this.admit) return { allow: true };
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const timeout = new Promise<PoolAdmitDecision>((resolve) => {
+        timer = setTimeout(() => resolve({ allow: false, reason: `admit check timed out after ${this.admitTimeoutMs}ms` }), this.admitTimeoutMs);
+      });
+      const d = await Promise.race([Promise.resolve(this.admit({ task, agent, attempt, stage })), timeout]);
+      if (d && d.allow === true) return { allow: true };
+      return { allow: false, reason: (d && 'reason' in d && d.reason) || 'denied by admit gate' };
+    } catch (e) {
+      return { allow: false, reason: `admit check failed: ${(e as Error).message}` };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  protected noteAgentResult(agent: LocalAgentId, hardFailure: boolean): void {
+    if (!hardFailure) { this.failStreak.set(agent, 0); return; }
+    const n = (this.failStreak.get(agent) ?? 0) + 1;
+    this.failStreak.set(agent, n);
+    if (n >= this.maxConsecutiveFailures) this.benched.add(agent);
+  }
+
+  protected async execute(entry: PoolEntry, agent: LocalAgentId): Promise<void> {
+    const { task } = entry;
+    const stage: PoolStage = entry.attempt > 1 ? 'requeue' : 'run';
+    const decision = await this.admitSpawn(task, agent, entry.attempt, stage);
+    if (!decision.allow) {
+      this.finish(entry, { outcome: 'rejected', agent, output: '', reason: decision.reason });
+      return;
+    }
+    const t0 = Date.now();
+    const r = await this.deps.run(agent, task.prompt, {
+      model: task.model,
+      timeoutMs: clampTimeout(task.timeoutMs ?? this.defaultTimeoutMs),
+      maxChars: task.maxChars,
+    });
+    const durationMs = Date.now() - t0;
+    const record = (outcome: PoolAttemptRecord['outcome']): void => {
+      entry.history.push({ attempt: entry.attempt, stage, agent, outcome, durationMs });
+    };
+
+    if (r.timedOut) {
+      this.noteAgentResult(agent, false);
+      record('timed_out');
+      this.finish(entry, { outcome: 'timed_out', agent, output: r.output, error: r.error, notes: r.notes });
+      return;
+    }
+    if (!r.ok) {
+      this.noteAgentResult(agent, true);
+      record('failed');
+      this.finish(entry, { outcome: 'failed', agent, output: r.output, error: r.error, notes: r.notes });
+      return;
+    }
+    this.noteAgentResult(agent, false);
+    if (task.validate && !safeValidate(task.validate, r.output)) {
+      record('unusable');
+      this.finish(entry, { outcome: 'failed', agent, output: r.output, error: 'output failed validation' });
+      return;
+    }
+    record('ok');
+    this.finish(entry, { outcome: 'ok', agent, output: r.output });
+  }
+}
+
+function safeValidate(fn: (s: string) => boolean, s: string): boolean {
+  try { return !!fn(s); } catch { return false; }
+}
