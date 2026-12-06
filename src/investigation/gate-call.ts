@@ -43,13 +43,45 @@ export async function callGate<T>(fn: () => Promise<T>, timeoutMs: number): Prom
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype;
 
+/**
+ * Copies gate output into plain data, reading every property exactly once.
+ * A getter or Proxy that answers differently on a second read can then show
+ * the checks one value and the board another. Only plain objects, plain
+ * arrays and primitives are accepted, nested at most MAX_DEPTH deep (which
+ * also refuses cycles); anything else is a malformed result.
+ */
+const MAX_DEPTH = 8;
+function snapshotPlain(value: unknown, depth = 0): unknown {
+  if (value === null || typeof value !== 'object') {
+    if (typeof value === 'function' || typeof value === 'symbol' || typeof value === 'bigint') throw new ContentGateFailure('malformed');
+    return value;
+  }
+  if (depth >= MAX_DEPTH) throw new ContentGateFailure('malformed');
+  if (Array.isArray(value)) {
+    if (Object.getPrototypeOf(value) !== Array.prototype) throw new ContentGateFailure('malformed');
+    const length = value.length;
+    const copy: unknown[] = [];
+    for (let i = 0; i < length; i++) copy.push(snapshotPlain(value[i], depth + 1));
+    return copy;
+  }
+  if (Object.getPrototypeOf(value) !== Object.prototype) throw new ContentGateFailure('malformed');
+  const copy: Record<string, unknown> = {};
+  for (const key of Reflect.ownKeys(value)) {
+    // A symbol key is never valid in a verdict or view; keeping it as a marker makes the key checks refuse it.
+    if (typeof key === 'symbol') throw new ContentGateFailure('malformed');
+    copy[key] = snapshotPlain((value as Record<string, unknown>)[key], depth + 1);
+  }
+  return copy;
+}
+
 const hasExactly = (value: Record<string, unknown>, keys: readonly string[]): boolean => {
   const own = Reflect.ownKeys(value);
   return own.length === keys.length && keys.every((key) => Object.hasOwn(value, key));
 };
 
 /** Accepts exactly { action: 'allow', text: string } or { action: 'reject', reason: string }. */
-export function checkWriteVerdict(verdict: unknown): BoardWriteVerdict {
+export function checkWriteVerdict(raw: unknown): BoardWriteVerdict {
+  const verdict = snapshotPlain(raw);
   if (isPlainObject(verdict)) {
     if (verdict.action === 'allow' && hasExactly(verdict, ['action', 'text']) && typeof verdict.text === 'string') {
       return { action: 'allow', text: verdict.text };
@@ -62,7 +94,8 @@ export function checkWriteVerdict(verdict: unknown): BoardWriteVerdict {
 }
 
 /** Accepts exactly { action: 'allow', view } (view checked separately) or { action: 'reject', reason: string }. */
-export function checkReadVerdictShape(verdict: unknown): { action: 'allow'; view: unknown } | { action: 'reject'; reason: string } {
+export function checkReadVerdictShape(raw: unknown): { action: 'allow'; view: unknown } | { action: 'reject'; reason: string } {
+  const verdict = snapshotPlain(raw);
   if (isPlainObject(verdict)) {
     if (verdict.action === 'allow' && hasExactly(verdict, ['action', 'view'])) {
       return { action: 'allow', view: verdict.view };
@@ -104,7 +137,8 @@ function sameFields(candidate: Record<string, unknown>, original: object, skip: 
  * the reason lock, and shorten node labels. It may not add ids, change any
  * other field, add keys, or lengthen text. The result is deep-frozen.
  */
-export function checkReadView(original: BoardView, candidate: unknown): BoardView {
+export function checkReadView(original: BoardView, rawCandidate: unknown): BoardView {
+  const candidate = snapshotPlain(rawCandidate);
   if (!isPlainObject(candidate)) malformed();
   if (!onlyKeys(candidate, new Set(VIEW_KEYS)) || !VIEW_REQUIRED.every((key) => Object.hasOwn(candidate, key))) malformed();
   if (candidate.missionId !== original.missionId || candidate.generatedAt !== original.generatedAt || candidate.contentGate !== original.contentGate) {
