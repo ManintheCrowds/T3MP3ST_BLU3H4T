@@ -6,7 +6,7 @@
  *   2. The intent's tool goes through the existing RiskTierGate
  *      (low: allow, med: scope check, high or unknown: approval needed).
  *   3. Approval needed goes to the HITL gate. No HITL gate, a denial,
- *      a timeout or an error all refuse the claim.
+ *      a timeout (default 15 minutes) or an error all refuse the claim.
  *
  * This composes the existing controls. It does not replace or loosen them.
  */
@@ -42,7 +42,15 @@ export interface ClaimGateOptions {
   riskTiers?: RiskTierGate;
   /** Human approval for high-tier claims. Without it, high-tier claims are refused. */
   hitl?: HITLGateManager;
+  /**
+   * How long a claim waits for a human answer before it is refused and the
+   * prompt withdrawn. Default 15 minutes. Applies even when the HITL
+   * manager itself has no timeout.
+   */
+  approvalTimeoutMs?: number;
 }
+
+export const DEFAULT_APPROVAL_TIMEOUT_MS = 15 * 60_000;
 
 /**
  * Builds the human-facing approval text from structured, grammar-checked
@@ -59,11 +67,15 @@ export class ClaimGate {
   private readonly hitl?: HITLGateManager;
   /** Intents with an approval prompt in flight. At most one prompt per intent at a time. */
   private readonly approvalsInFlight = new Set<string>();
+  private readonly approvalTimeoutMs: number;
 
   constructor(options: ClaimGateOptions) {
     this.scope = [...options.scope];
     this.riskTiers = options.riskTiers ?? new RiskTierGate([...options.scope]);
     this.hitl = options.hitl;
+    const timeout = options.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS;
+    if (!Number.isFinite(timeout) || timeout <= 0) throw new RangeError('approvalTimeoutMs must be a positive number');
+    this.approvalTimeoutMs = timeout;
   }
 
   /** True when `target` is inside the mission scope. Used at proposal time too. */
@@ -120,19 +132,34 @@ export class ClaimGate {
       return { allowed: false, tier: gate.tier, humanApproved: false, reason: 'approval already pending for this intent' };
     }
     this.approvalsInFlight.add(flightKey);
+    const description = approvalDescription(request);
+    const hitl = this.hitl;
+    let requestId: string | undefined;
+    const noteRequest = ({ request: raised }: { request: { id: string; operatorId: string; action: string } }) => {
+      if (requestId === undefined && raised.operatorId === request.worker && raised.action === description) requestId = raised.id;
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
     let approved = false;
+    hitl.on('governance:approval_needed', noteRequest);
     try {
+      const answer = hitl.requestApproval(request.worker, request.workerArchetype ?? 'board-worker', request.tool, description, gate.tier);
+      const deadline = new Promise<false>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve(false);
+        }, this.approvalTimeoutMs);
+        timer.unref?.();
+      });
       // Only a literal true approves. Truthy values ("yes", 1, {}) refuse.
-      approved = (await this.hitl.requestApproval(
-        request.worker,
-        request.workerArchetype ?? 'board-worker',
-        request.tool,
-        approvalDescription(request),
-        gate.tier,
-      )) === true;
+      approved = (await Promise.race([answer, deadline])) === true;
     } catch {
       approved = false;
     } finally {
+      if (timer) clearTimeout(timer);
+      hitl.off('governance:approval_needed', noteRequest);
+      // An unanswered prompt is withdrawn so a late click cannot look like it approved anything.
+      if (timedOut && requestId !== undefined) hitl.deny(requestId, 'claim approval timed out');
       this.approvalsInFlight.delete(flightKey);
     }
     return approved

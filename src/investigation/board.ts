@@ -94,6 +94,8 @@ export interface BoardOptions {
   assetIds?: readonly string[];
   riskTiers?: RiskTierGate;
   hitl?: HITLGateManager;
+  /** How long a high-tier claim waits for a human before it is refused. Default 15 minutes. */
+  approvalTimeoutMs?: number;
   claimTtlMs?: number;
   reasonTtlMs?: number;
   clock?: Clock;
@@ -234,7 +236,7 @@ export class InvestigationBoard {
     this.#graph = new InvestigationGraph(options.assetIds ?? []);
     this.#claims = new LeaseTable({ ttlMs: options.claimTtlMs ?? DEFAULT_CLAIM_TTL_MS, clock: this.#clock });
     this.#reasonLock = new LeaseTable({ ttlMs: options.reasonTtlMs ?? DEFAULT_REASON_TTL_MS, clock: this.#clock });
-    this.#gate = new ClaimGate({ scope: options.scope, riskTiers: options.riskTiers, hitl: options.hitl });
+    this.#gate = this.#newClaimGate(options);
     const gate = options.contentGate;
     if (!gate || typeof gate.inspectWrite !== 'function' || typeof gate.inspectRead !== 'function') {
       throw new BoardError('bad_input', 'a contentGate is required (use UNSAFE_NO_CONTENT_GATE to opt out explicitly)');
@@ -605,6 +607,14 @@ export class InvestigationBoard {
       intents: [...this.#intents.values()].map((record) => this.#intentState(record)),
       reason: reason ? this.#reasonState(reason) : undefined,
     };
+  }
+
+  #newClaimGate(options: BoardOptions): ClaimGate {
+    try {
+      return new ClaimGate({ scope: options.scope, riskTiers: options.riskTiers, hitl: options.hitl, approvalTimeoutMs: options.approvalTimeoutMs });
+    } catch {
+      throw new BoardError('bad_input', 'approvalTimeoutMs must be a positive number');
+    }
   }
 
   /** Accepts only principals minted by this board's authority, optionally of one kind. */
