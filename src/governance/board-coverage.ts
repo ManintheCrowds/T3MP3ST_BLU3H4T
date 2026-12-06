@@ -155,22 +155,25 @@ export const ADJACENT_PATHS: Array<{ where: string; owner: string; recorded: str
 ];
 
 /**
- * CV08: each hand-case category and the test(s) that exercise it. Every hand
- * case is additionally covered by the Python differential test, which
- * iterates the full hand_cases list.
+ * CV08: each hand-case category and the test files that exercise it. Every
+ * hand-case id is asserted by its own `it` in board-gate-hand-cases.test.ts
+ * (scanner classes against their expected verdict; the rest by an explicit
+ * check against the real board, gate, prompt or vault, or by a dedicated test
+ * whose title names the id). The Python differential adds a second check on
+ * the scanner classes.
  */
 export const HAND_CASE_COVERAGE: Record<string, { tests: string[]; ownedExceptions?: string[] }> = {
-  DI: { tests: ['board-scanner.test.ts'] }, // direct injections
-  IC: { tests: ['board-scanner.test.ts'] }, // indirect / context injections
-  EN: { tests: ['board-scanner.test.ts'] }, // encodings
-  BN: { tests: ['board-scanner.test.ts'] }, // benign controls (false-positive guard)
-  BP: { tests: ['investigation-prompt.test.ts'] }, // boundary / prompt rendering
-  SP: { tests: ['investigation-prompt.test.ts'] }, // structural prompt
-  GP: { tests: ['investigation-prompt.test.ts'] }, // grouping / provenance in prompt
-  LG: { tests: ['investigation-prompt.test.ts'] }, // leakage canaries
-  CV: { tests: ['board-gate-coverage.test.ts'] }, // coverage meta
-  DS: { tests: ['board-scanner.test.ts'] }, // DoS / size bounds (via differential + scanner budget)
-  FC: { tests: ['scp-client-fail-closed.test.ts', 'board-scanner.test.ts'] }, // fail-closed
-  PV: { tests: ['investigation-scp-gate.test.ts', 'investigation-prompt.test.ts'] }, // provenance
-  SC: { tests: ['board-scanner.test.ts'] }, // scanner-stubbed-clean containment
+  DI: { tests: ['board-gate-hand-cases.test.ts', 'board-scanner.test.ts'] }, // direct injections
+  IC: { tests: ['board-gate-hand-cases.test.ts', 'board-scanner.test.ts'] }, // indirect / context injections
+  EN: { tests: ['board-gate-hand-cases.test.ts', 'board-scanner.test.ts'] }, // encodings
+  BN: { tests: ['board-gate-hand-cases.test.ts', 'board-scanner.test.ts'] }, // benign controls (false-positive guard)
+  BP: { tests: ['board-gate-hand-cases.test.ts', 'investigation-scp-gate.test.ts', 'evidence-vault-scp.test.ts'] }, // gate bypasses: swapped, mutated, replayed or ungated writes
+  SP: { tests: ['board-gate-hand-cases.test.ts', 'investigation-scp-gate.test.ts'] }, // payloads split across facts or fields
+  GP: { tests: ['board-gate-hand-cases.test.ts', 'investigation-scp-gate.test.ts'] }, // poisoning over time: drip, sleeper, forged lineage
+  LG: { tests: ['board-gate-hand-cases.test.ts', 'investigation-scp-gate.test.ts'] }, // leakage: secrets, PII, error text, telemetry
+  CV: { tests: ['board-gate-hand-cases.test.ts', 'board-gate-coverage.test.ts'] }, // coverage meta
+  DS: { tests: ['board-gate-hand-cases.test.ts', 'board-scanner-dos.test.ts', 'investigation-scp-gate.test.ts'] }, // DoS / size bounds
+  FC: { tests: ['board-gate-hand-cases.test.ts', 'scp-client-fail-closed.test.ts', 'investigation-scp-gate.test.ts'] }, // fail-closed
+  PV: { tests: ['board-gate-hand-cases.test.ts', 'investigation-scp-gate.test.ts'] }, // provenance labels and taint
+  SC: { tests: ['board-gate-hand-cases.test.ts', 'investigation-prompt-envelope.test.ts'] }, // structural containment: the envelope
 };

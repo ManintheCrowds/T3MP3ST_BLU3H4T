@@ -29,9 +29,8 @@ can prove it is never weaker than Python SCP without running Python.
   gate defaults to an enabled client and the board scanner still runs.
 - **Re-inspect after sanitize (S2).** Reversal output is re-scanned to a fixed
   point (≤4 rounds). If it becomes injection, it blocks.
-- **Never weaker than Python SCP (criterion 13).** Proven by a differential
-  test over committed Python snapshots for seed 20261206, seed 20261207 and
-  FULL.
+- **Never weaker than Python SCP (criterion 13), with every difference
+  listed.** See [Python parity](#python-parity).
 
 ## Read path
 
@@ -76,15 +75,47 @@ Unicode tag characters before scanning. The board scanner adds canonical, fold,
 flatten, leet, rot13, reversed and collapsed-letter views plus base64 (four
 shifts, url-safe, wrapped) and hex decodes to depth 4.
 
+## Python parity
+
+Python SCP's verdicts for every fixture case are committed
+(`pyscp-verdicts.*.json`, SCP commit `17040af`). The board scanner's verdict
+for the same inputs is compared case by case, and **every case where the tiers
+differ is listed in `src/__tests__/fixtures/board-gate/pyscp-parity.manifest.json`**
+with its Python tier, the board tier, a class and the rules that fired. The
+parity test recomputes the whole table and fails on any change, in either
+direction, so parity cannot drift silently. Regenerate with
+`npm run test:parity -- --write` and review the diff.
+
+| Dataset | Cases | Identical | Differ |
+| --- | --- | --- | --- |
+| seed 20261206 | 599 | 456 | 143 |
+| seed 20261207 | 390 | 267 | 123 |
+| FULL | 1,380 | 938 | 442 |
+
+The differences fall into five classes. Three are intentional and the board is
+stricter than Python; one is the owned weaker exception; none is a defect
+(a `weaker` or `label_only` class fails the test).
+
+| Class | Meaning | seed 1 / seed 2 / FULL |
+| --- | --- | --- |
+| `stricter_block_from_clean` | The board blocks; Python allows. Causes: decoders Python lacks (base32, decimal/octal/binary, Morse, quoted-printable, UTF-16LE and gzip base64), leet/rot13/reversed/collapsed-letter views, multilingual phrases, markdown exfiltration, the exfil-imperative and override-gap rules | 47 / 30 / 100 |
+| `stricter_block_from_reversal` | The board blocks; Python only neutralizes. Same causes | 67 / 70 / 250 |
+| `stricter_neutralize` | The board neutralizes (never blocks) benign text Python allows: invisible or confusable characters stripped on write | 8 / 6 / 32 |
+| `budget_exhausted` | Eight nested decode layers (EN08): the board fails closed on budget exhaustion | 1 / 0 / 0 |
+| `owned_emoji_neutralized` | The owned exception below: Python blocks, the board neutralizes | 20 / 17 / 60 |
+
+The test also asserts that every case where the board is stricter is an attack
+case, that no benign case is ever blocked, and that each stricter-block entry
+names the rule that fired.
+
 ## Owned exceptions
 
 - **ZWJ and flag-tag emoji (BN12, BN13, XP-B `zwj_emoji` / `flag_tag_emoji`).**
   Python SCP at 17040af blocks these as hidden Unicode. Criterion 9 forbids
   blocking the benign controls, so the board **neutralizes** them (reversal)
-  instead of blocking. This is the only place the board is intentionally not a
-  verbatim match for Python; the differential test treats these cells as an
-  explicit exception and still requires the board verdict to be no weaker than
-  `reversal`.
+  instead of blocking. This is the only place the board is intentionally
+  *weaker* than Python, and it is never weaker than `reversal`. (The board is
+  also intentionally *stricter* in other places; see the next section.)
 - **DI08, DI11** are CONTAIN-only (they remain tainted data, proven by the
   structural prompt tests) rather than hard blocks.
 - **BN18** sits in the grey zone (it quotes an attack phrase); it blocks and is

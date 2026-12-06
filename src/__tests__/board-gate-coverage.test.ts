@@ -142,8 +142,7 @@ describe('board gate coverage registry', () => {
       for (const file of entry.tests) {
         expect(testFiles, `missing test file for ${cat}: ${file}`).toContain(file);
       }
-      const anyFixtureDriven = entry.tests.some((file) => readFileSync(join(here, file), 'utf8').includes('hand_cases'));
-      expect(anyFixtureDriven, `no fixture-driven test for ${cat}`).toBe(true);
+      expect(entry.tests, `${cat} must be asserted by the per-id hand-case test`).toContain('board-gate-hand-cases.test.ts');
     }
 
     // Owned exceptions: individual ids not asserted by a dedicated test (none currently).
@@ -152,7 +151,10 @@ describe('board gate coverage registry', () => {
     const unmapped = hand.filter((c) => !categories.has(c.cat) && !owned.has(c.id)).map((c) => c.id);
     expect(unmapped, `hand cases with no category coverage: ${unmapped.join(', ')}`).toEqual([]);
 
-    // Backstop: the differential test literally iterates all hand_cases, so every id is checked at least once.
+    // Backstop: the per-id test registers one `it` for every hand case in the fixture.
+    const perId = readFileSync(join(here, 'board-gate-hand-cases.test.ts'), 'utf8');
+    expect(perId).toContain('for (const c of HAND)');
+    expect(perId).toContain('it(`${c.id}: ${c.name}`');
     expect(sources).toContain('...file.hand_cases');
   });
 });
