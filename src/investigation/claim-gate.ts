@@ -113,13 +113,14 @@ export class ClaimGate {
 
     let approved = false;
     try {
-      approved = await this.hitl.requestApproval(
+      // Only a literal true approves. Truthy values ("yes", 1, {}) refuse.
+      approved = (await this.hitl.requestApproval(
         request.worker,
         request.workerArchetype ?? 'board-worker',
         request.tool,
         approvalDescription(request),
         gate.tier,
-      );
+      )) === true;
     } catch {
       approved = false;
     }
