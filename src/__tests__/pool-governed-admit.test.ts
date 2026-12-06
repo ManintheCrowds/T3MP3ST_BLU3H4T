@@ -5,7 +5,7 @@
  * Placeholder hosts only (.invalid, RFC 5737 documentation addresses).
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { WorkerPool, createGovernedAdmit, extractPromptTargets, assessWork, approvalText, spawnDigest } from '../agent/local-agents.js';
+import { WorkerPool, createGovernedAdmit, extractPromptTargets, assessWork, approvalText, spawnDigest, poolScopeCheck } from '../agent/local-agents.js';
 import { RiskTierGate } from '../governance/risk-tiers.js';
 import { HITLGateManager } from '../governance/hitl.js';
 import type { AgentDetection, LocalAgentId, PoolTask, WorkerPoolDeps } from '../agent/local-agents.js';
@@ -237,5 +237,31 @@ describe('only a strict true from the approval channel approves (Auditor #10 NIT
     }
     const ok = new WorkerPool({ admit: createGovernedAdmit({ gate: new RiskTierGate(['.example.invalid']), hitl: { requestApproval: async () => true } }), deps: { run: async () => ({ ok: true, latencyMs: 1, output: '' }), detect } });
     expect((await ok.submit({ id: 'y', prompt: 'test the form', work: { tool: 'sqli_scan', target: 'a.example.invalid' } })).outcome).toBe('ok');
+  });
+});
+
+describe('scope bypass shapes at admit (TW #10 S1, shared with #9)', () => {
+  // the shapes from probe TW_SCOPE; placeholders only
+  const SHAPES: [string, string][] = [
+    ['.corp.example.invalid', 'evil.invalid foo.corp.example.invalid'],
+    ['.corp.example.invalid', 'evil.invalid;x.corp.example.invalid'],
+    ['.corp.example.invalid', '$(id).corp.example.invalid'],
+    ['app.example.invalid', 'x@app.example.invalid'],
+  ];
+
+  it('the pool admit already denies every shape before the scope matcher (BAD_TARGET), with no spawn', async () => {
+    for (const [scope, target] of SHAPES) {
+      const { pool, calls } = setup([scope]);
+      const r = await pool.submit({ id: 't', prompt: 'look up the host', work: { tool: 'dns_lookup', target } });
+      expect(r.outcome).toBe('rejected');
+      expect(r.reason).toMatch(/^BAD_TARGET/);
+      expect(calls).toHaveLength(0);
+    }
+  });
+
+  // The matcher itself (scope-match.ts, reached through poolScopeCheck -> RiskTierGate.isInScope) is fixed on
+  // #9 as M8; this branch must not duplicate it. Un-skip when #9 M8 lands.
+  it.skip('pending #9 M8: poolScopeCheck itself rejects whitespace, separators, substitutions and userinfo', () => {
+    for (const [scope, target] of SHAPES) expect(poolScopeCheck(new RiskTierGate([scope]), target)).toBe(false);
   });
 });
