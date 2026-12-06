@@ -114,6 +114,26 @@ describe.skipIf(!posix)('cli-swarm worker pool with a fake codex', () => {
     expect(r.transcript.clean_lenses).toEqual(['Crypto / secrets']); // the lost lens is not listed clean
     expect(r.out).not.toMatch(/SALVAGED after/);
     expect(r.out).not.toMatch(/CLEAN —/);
+    // 1 of 2 calls lost = at the degraded threshold: INVALID_DEGRADED with its own exit code (Auditor #10 N3)
+    expect(r.transcript.verdict).toBe('INVALID_DEGRADED');
+    expect(r.status).toBe(4);
+  });
+
+  it('one timeout-lost lens in a run of three is CLEAN_PARTIAL with exit 5, below the degraded threshold (Auditor #10 N3)', () => {
+    const r = swarm({ FAKE_INJECTION: 'hang-silent', FAKE_CONCLUDE: '[]' }, ['--lenses', 'injection,crypto-secrets,path-traversal']);
+    expect(r.transcript.pool.lost).toBe(1);
+    expect(r.transcript.backend.fails).toBe(1);
+    expect(r.transcript.backend.calls).toBe(3);
+    expect(r.transcript.verdict).toBe('CLEAN_PARTIAL');
+    expect(r.transcript.clean_lenses).not.toContain('Injection');
+    expect(r.out).not.toMatch(/✅ CLEAN —/);
+    expect(r.status).toBe(5);
+  });
+
+  it('with every lens answering, the same three-lens run is a plain CLEAN with exit 0 (control)', () => {
+    const r = swarm({ FAKE_INJECTION: 'json', FAKE_INJECTION_REPLY: '[]' }, ['--lenses', 'injection,crypto-secrets,path-traversal']);
+    expect(r.transcript.verdict).toBe('CLEAN');
+    expect(r.status).toBe(0);
   });
 
   it('a rate-limited lens in a run of three is CLEAN_PARTIAL, never CLEAN (TW #10 M1)', () => {
