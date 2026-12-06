@@ -35,7 +35,7 @@ import { exportBoard, type BoardExportFormat } from './export.js';
 import { ContentGateFailure, DEFAULT_CONTENT_GATE_TIMEOUT_MS, callGate, checkReadVerdictShape, checkReadView, checkWriteVerdict, deepFreeze } from './gate-call.js';
 import { ARCHETYPE_FIELD, FINDING_REF_FIELD, FieldError, ID_FIELD, TOOL_FIELD, canonicalIntentTarget, checkField } from './fields.js';
 import { InvestigationGraph, MAX_HINT_LENGTH } from './index.js';
-import { WriteRate, applyReadBudget, resolveLimits, resolveReadBudget, type BoardLimits, type ReadBudget } from './limits.js';
+import { WriteRate, applyReadBudget, effectiveReserve, resolveLimits, resolveReadBudget, type BoardLimits, type ReadBudget } from './limits.js';
 import { LeaseError, LeaseTable, monotonicClock, monotonicNow, type Clock, type Lease } from './lease.js';
 import { BoardAuthority, principalKey, type Principal } from './principals.js';
 import { BoardStoreError, MAX_JOURNAL_LINE_BYTES, validateBoardEvent, type BoardStore } from './store.js';
@@ -219,6 +219,18 @@ function summarizeEvent(event: BoardEvent): BoardEventSummary {
   return Object.freeze(copy) as BoardEventSummary;
 }
 
+/**
+ * Which budget an event draws on. Worker lifecycle and write events stop
+ * short of the caps; human events and housekeeping (expiry, lease drops,
+ * the ungated marker) may use the reserve.
+ */
+function eventClass(event: BoardEvent): 'human' | 'worker' | 'system' {
+  if (event.type === 'intent_expired' || event.type === 'reason_expired') return 'system';
+  const by = (event as { by?: PrincipalRef }).by;
+  if (!by) return 'system';
+  return by.kind === 'human' ? 'human' : 'worker';
+}
+
 const ref = (principal: Principal): PrincipalRef => ({ kind: principal.kind, id: principal.id });
 const refKey = (principal: PrincipalRef): string => `${principal.kind}:${principal.id}`;
 const sameRef = (a: PrincipalRef | undefined, b: PrincipalRef): boolean => !!a && a.kind === b.kind && a.id === b.id;
@@ -251,6 +263,8 @@ export class InvestigationBoard {
   readonly #policyVersion?: string;
   readonly #verdictCache = new Map<string, BoardView>();
   #nodeCount = 0;
+  /** Journal records this board's journal holds, including quarantined ones the store still has. */
+  #eventTotal = 0;
   #textBytes = 0;
   #ungatedJournaled = false;
 
@@ -354,6 +368,7 @@ export class InvestigationBoard {
       if (event.type === 'reason_acquired') reasonHolder = { ...event.by };
       if (event.type === 'reason_released' || event.type === 'reason_expired') reasonHolder = undefined;
     }
+    this.#eventTotal = records.length;
     this.#store = store;
     const stillClaimed = [...this.#intents.values()].filter((record) => record.status === 'claimed').map((record) => record.id);
     if (stillClaimed.length > 0) {
@@ -535,6 +550,7 @@ export class InvestigationBoard {
     return this.#exclusive(() => {
       const record = this.#requireIntent(intentId);
       this.#reapLocked();
+      this.#assertEventRoom(by.kind);
       this.#leaseOp(() => this.#claims.release(record.id, principalKey(by)));
       this.#commit({ type: 'intent_released', intentId: record.id, by: ref(by) });
       return this.#intentState(record);
@@ -547,6 +563,7 @@ export class InvestigationBoard {
     return this.#exclusive(() => {
       const record = this.#requireIntent(intentId);
       this.#requireLiveClaim(record, by);
+      this.#assertEventRoom(by.kind);
       this.#claims.release(record.id, principalKey(by));
       this.#commit({ type: 'intent_finished', intentId: record.id, by: ref(by) });
       return this.#intentState(record);
@@ -643,6 +660,7 @@ export class InvestigationBoard {
     this.#takeWrite(by);
     await this.#exclusive(() => {
       this.#reapLocked();
+      this.#assertEventRoom(by.kind);
       this.#leaseOp(() => this.#reasonLock.release(this.missionId, principalKey(by)));
       this.#commit({ type: 'reason_released', by: ref(by) });
     });
@@ -736,14 +754,32 @@ export class InvestigationBoard {
     }
   }
 
-  /** Refuses a node-creating event that would pass the node or text caps. */
+  /**
+   * Refuses an event that would pass the node, text or journal-event caps.
+   * Worker events stop short of each cap, so human hints and goals (and
+   * housekeeping such as lease expiry) still fit after a worker has used
+   * everything it is allowed. A refusal is a plain limit_reached: it throws
+   * before anything is applied or journaled and does not latch the board.
+   */
   #checkCapacity(event: BoardEvent): void {
+    this.#assertEventRoom(eventClass(event));
     if (!NODE_EVENTS.has(event.type)) return;
+    const worker = eventClass(event) === 'worker';
     const text = (event as { text?: string }).text;
-    if (this.#nodeCount + 1 > this.#limits.maxNodes) throw new BoardError('limit_reached', 'board node limit reached');
-    if (text !== undefined && this.#textBytes + Buffer.byteLength(text) > this.#limits.maxTextBytes) {
+    const nodeCap = this.#limits.maxNodes - (worker ? effectiveReserve(this.#limits.humanNodeReserve, this.#limits.maxNodes) : 0);
+    if (this.#nodeCount + 1 > nodeCap) throw new BoardError('limit_reached', 'board node limit reached');
+    const textCap = this.#limits.maxTextBytes - (worker ? Math.floor(this.#limits.maxTextBytes / 10) : 0);
+    if (text !== undefined && this.#textBytes + Buffer.byteLength(text) > textCap) {
       throw new BoardError('limit_reached', 'board text limit reached');
     }
+  }
+
+  /** Throws limit_reached when no journal room is left for `who`. Call before changing any state. */
+  #assertEventRoom(who: 'human' | 'worker' | 'system'): void {
+    const storeCap = this.#store?.maxEvents;
+    const cap = storeCap === undefined ? this.#limits.maxEvents : Math.min(this.#limits.maxEvents, storeCap);
+    const reserve = who === 'worker' ? effectiveReserve(this.#limits.humanEventReserve, cap) : 0;
+    if (this.#eventTotal + 1 > cap - reserve) throw new BoardError('limit_reached', 'board event limit reached');
   }
 
   #snapshot(): BoardView {
@@ -879,6 +915,7 @@ export class InvestigationBoard {
     this.#checkCapacity(event);
     this.#apply(event);
     this.#journal.push(event);
+    this.#eventTotal++;
     if (this.#store) this.#unflushed.push(event);
     return event;
   }

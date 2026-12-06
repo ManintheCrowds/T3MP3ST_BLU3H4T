@@ -43,6 +43,8 @@ export interface BoardStore {
   load(): Promise<JournalRecord[]>;
   /** Releases any lock or handle the store holds. Optional. */
   close?(): Promise<void>;
+  /** Most events this store will hold. Optional: the board never writes past it, so a full store is a refusal, not a latch. */
+  readonly maxEvents?: number;
 }
 
 export class BoardStoreError extends Error {

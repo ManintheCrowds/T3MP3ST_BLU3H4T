@@ -36,9 +36,20 @@ describe('journal size and event caps', () => {
     const board = await InvestigationBoard.open(options(), await store(file, { maxEvents: 2 }));
     await board.addHint({ by: op, text: 'a' });
     await board.addHint({ by: op, text: 'b' });
-    await expect(board.addHint({ by: op, text: 'c' })).rejects.toMatchObject({ code: 'store_failed' });
+    // The board knows the store's cap and refuses first, without latching.
+    await expect(board.addHint({ by: op, text: 'c' })).rejects.toMatchObject({ code: 'limit_reached' });
+    await expect(board.addHint({ by: op, text: 'd' })).rejects.toMatchObject({ code: 'limit_reached' });
+    expect(await board.read(op)).toBeDefined();
     const reopened = await InvestigationBoard.open(options(), await store(file, { maxEvents: 2 }));
     expect(reopened.events()).toHaveLength(2);
+  });
+
+  it('the store itself still refuses an append past maxEvents', async () => {
+    const file = journalPath();
+    const raw = await store(file, { maxEvents: 1 });
+    const event = (seq: number) => ({ v: 1, seq, at: '2026-12-06T12:00:00.000Z', missionId: 'mission-1', type: 'reason_acquired', by: { kind: 'worker', id: 'w1' } }) as never;
+    await raw.append([event(1)]);
+    await expect(raw.append([event(2)])).rejects.toThrow(/event limit/);
   });
 
   it('refuses to load a journal holding more events than maxEvents', async () => {
