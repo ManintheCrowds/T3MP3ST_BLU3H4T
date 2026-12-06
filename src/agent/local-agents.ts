@@ -458,7 +458,7 @@ export function runLocalAgent(
     }, timeoutMs);
     child.stdout?.on('data', (d) => { out = appendCapped(out, d, 1_000_000); });
     child.stderr?.on('data', (d) => { errOut = appendCapped(errOut, d, 100_000); });
-    child.on('error', (e) => finish({ ok: false, latencyMs: Date.now() - t0, output: '', error: (e as Error).message }));
+    child.on('error', (e) => finish({ ok: false, latencyMs: Date.now() - t0, output: '', error: `spawn error (${(e as NodeJS.ErrnoException)?.code || 'error'})` }));
     child.on('close', (code) => {
       const latencyMs = Date.now() - t0;
       const output = out.trim().slice(0, maxChars);
@@ -784,6 +784,17 @@ interface PoolEntry {
 }
 
 const POOL_MAX_ATTEMPTS = 5;
+const REASON_CODE_RE = /^[A-Z][A-Z0-9_]{2,39}: /;
+/**
+ * Every pool reason is `CODE: text` (TW #10 L5). Text from an admit callback or a gate is reduced to one
+ * line of printable characters and capped; text without a code gets DENIED. Exception messages are never
+ * copied in: a caught error becomes a fixed code and sentence.
+ */
+export function poolReason(raw: unknown, fallbackCode = 'DENIED'): string {
+  const text = stripControl(typeof raw === 'string' ? raw : '').replace(/\s+/g, ' ').trim().slice(0, 200);
+  if (!text) return `${fallbackCode}: denied by admit gate`;
+  return REASON_CODE_RE.test(text) ? text : `${fallbackCode}: ${text}`;
+}
 const SALVAGE_PROMPT_CAP = 4000;
 
 const POOL_MAX_TIMEOUT_MS = 3_600_000;
@@ -1023,14 +1034,14 @@ export class WorkerPool {
       const timeout = new Promise<PoolAdmitDecision>((resolve) => {
         timer = setTimeout(() => {
           ac.abort(); // withdraws a pending human request so a late approval cannot act on it
-          resolve({ allow: false, reason: `admit check timed out after ${this.admitTimeoutMs}ms` });
+          resolve({ allow: false, reason: `ADMIT_TIMEOUT: admit check timed out after ${this.admitTimeoutMs}ms` });
         }, this.admitTimeoutMs);
       });
       const d = await Promise.race([Promise.resolve(this.admit({ ...req, signal: ac.signal, timeoutMs: this.admitTimeoutMs })), timeout]);
       if (d && d.allow === true) return { allow: true };
-      return { allow: false, reason: (d && 'reason' in d && d.reason) || 'denied by admit gate' };
+      return { allow: false, reason: poolReason(d && typeof d === 'object' && 'reason' in d ? d.reason : '') };
     } catch (e) {
-      return { allow: false, reason: `admit check failed: ${(e as Error).message}` };
+      return { allow: false, reason: 'ADMIT_ERROR: admit check failed' }; // never the exception text
     } finally {
       if (timer) clearTimeout(timer);
       ac.abort(); // nothing may stay pending after the decision (a no-op for an answered request)
@@ -1358,7 +1369,7 @@ export function createGovernedAdmit(opts: GovernedAdmitOptions): PoolAdmit {
       return { allow: false, reason: 'OUT_OF_SCOPE: target not in authorized scope' };
     }
     const g = await opts.gate.checkGate(tool, target);
-    if (!g.allowed && !g.requiresApproval) return { allow: false, reason: `GATE_BLOCKED: ${g.reason || 'blocked by risk-tier gate'}` };
+    if (!g.allowed && !g.requiresApproval) return { allow: false, reason: poolReason(`GATE_BLOCKED: ${typeof g.reason === 'string' && g.reason ? g.reason : 'blocked by risk-tier gate'}`) };
     if (tier !== 'high' && g.allowed) return { allow: true };
     if (!opts.hitl) return { allow: false, reason: 'NO_APPROVAL_CHANNEL: the work needs human approval and no approval channel is wired' };
     const action = approvalText(req, tool, target, tier);

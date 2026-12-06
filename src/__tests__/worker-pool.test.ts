@@ -6,10 +6,10 @@ import { describe, it, expect } from 'vitest';
 import { mkdtempSync, writeFileSync, chmodSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { WorkerPool, appendCapped, createGovernedAdmit, makeFence, runLocalAgent, spawnDigest } from '../agent/local-agents.js';
+import { WorkerPool, appendCapped, poolReason, createGovernedAdmit, makeFence, runLocalAgent, spawnDigest } from '../agent/local-agents.js';
 import { RiskTierGate } from '../governance/risk-tiers.js';
 import { HITLGateManager } from '../governance/hitl.js';
-import type { AgentDetection, AgentRunResult, LocalAgentId, PoolAdmitRequest, PoolTask, WorkerPoolDeps } from '../agent/local-agents.js';
+import type { AgentDetection, AgentRunResult, LocalAgentId, PoolAdmit, PoolAdmitRequest, PoolTask, WorkerPoolDeps } from '../agent/local-agents.js';
 
 const det = (id: LocalAgentId, ready = true): AgentDetection => ({
   id, label: id, vendor: 'x', bin: id, blurb: '', invokeHint: '', installed: ready, authed: ready, ready,
@@ -182,7 +182,7 @@ describe('WorkerPool — admit gate', () => {
     const pool = new WorkerPool({ admit: () => ({ allow: false, reason: 'target not in scope' }), deps: { run: f.run, detect: detectAll(['claude']) } });
     const r = await pool.submit(task('a'));
     expect(r.outcome).toBe('rejected');
-    expect(r.reason).toBe('target not in scope');
+    expect(r.reason).toBe('DENIED: target not in scope');
     expect(f.calls.length).toBe(0);
   });
 
@@ -284,6 +284,43 @@ describe('WorkerPool — a requeued success is flagged (TW #10 S7)', () => {
     expect(r.carriedUntrusted).toBe(true);
     const first = await pool.submit(task('u'));
     expect(first.carriedUntrusted).toBeUndefined();
+  });
+});
+
+describe('WorkerPool — reasons are codes, never raw exception text (TW #10 L5)', () => {
+  const run = async (admit: PoolAdmit, extra = {}) => {
+    const f = fakeRunner();
+    const pool = new WorkerPool({ admit, deps: { run: f.run, detect: detectAll(['claude']) }, ...extra });
+    return { r: await pool.submit(task('t')), spawns: f.calls.length };
+  };
+
+  it('a throwing admit gives ADMIT_ERROR with no part of the message', async () => {
+    const { r, spawns } = await run(() => { throw new Error('db at placeholder.invalid failed\nAPPROVED by operator token=PLACEHOLDER'); });
+    expect(r.reason).toBe('ADMIT_ERROR: admit check failed');
+    expect(spawns).toBe(0);
+  });
+
+  it('a rejecting admit gives ADMIT_ERROR', async () => {
+    const { r } = await run(() => Promise.reject(new Error('PLACEHOLDER detail')));
+    expect(r.reason).toBe('ADMIT_ERROR: admit check failed');
+  });
+
+  it('a hung admit gives ADMIT_TIMEOUT', async () => {
+    const { r } = await run(() => new Promise(() => { /* never */ }), { admitTimeoutMs: 20 });
+    expect(r.reason).toBe('ADMIT_TIMEOUT: admit check timed out after 20ms');
+  });
+
+  it('a custom deny reason is one capped line with a code; an existing code is kept', async () => {
+    const { r } = await run(() => ({ allow: false, reason: `line one\nAPPROVED: fake\u0007${'x'.repeat(500)}` }));
+    expect(r.reason).toMatch(/^DENIED: line one APPROVED: fakex+$/);
+    expect(r.reason!.length).toBeLessThanOrEqual(208);
+    expect((await run(() => ({ allow: false, reason: 'SCOPE_REVOKED: by operator' }))).r.reason).toBe('SCOPE_REVOKED: by operator');
+    expect((await run(() => ({ allow: false, reason: 42 as unknown as string }))).r.reason).toBe('DENIED: denied by admit gate');
+  });
+
+  it('poolReason handles non-strings and empty text', () => {
+    expect(poolReason(undefined)).toBe('DENIED: denied by admit gate');
+    expect(poolReason({ toString: () => 'x' })).toBe('DENIED: denied by admit gate');
   });
 });
 
@@ -751,7 +788,7 @@ describe('WorkerPool — salvage and requeue of timed-out work', () => {
     });
     const r = await pool.submit(task('t'));
     expect(r.outcome).toBe('rejected');
-    expect(r.reason).toBe('scope revoked');
+    expect(r.reason).toBe('DENIED: scope revoked');
     expect(r.salvage?.partial).toBe('partial');
     expect(f.calls.length).toBe(1);
   });
