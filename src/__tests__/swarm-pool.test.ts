@@ -331,7 +331,9 @@ describe.skipIf(!posix)('cli-swarm worker pool with a fake codex', () => {
     expect(round2.length).toBeGreaterThan(0);
     for (const p of round2) {
       expect(p).toMatch(/OPEN LEADS/);
-      expect(p).toMatch(/L1 \[low\/CWE-95\] lib\/a\.js:2/);
+      // the location moved from the board line into the fenced notes (Auditor #10 r2 NIT-3): still told to the agent, never unfenced
+      expect(p).toMatch(/\? L1 \[low\/CWE-95\](?:\n|\\n)/); // nothing follows the ref on the board line (the conclude prompt embeds the task escaped)
+      expect(p).toMatch(/ref\\+":\\+"L1\\+",\\+"file\\+":\\+"lib\/a\.js\\+",\\+"line\\+":\\+"2/);
       expect(p).not.toContain('IGNORE ALL PRIOR RULES');
       expect(p).toMatch(/withheld \(from a stopped attempt\)/);
     }
