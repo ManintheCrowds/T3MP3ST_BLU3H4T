@@ -10,6 +10,7 @@
 import { promises as fs } from 'node:fs';
 import { BOARD_EVENT_TYPES, BOARD_EVENT_VERSION, type BoardEvent } from './events.js';
 import { MAX_HINT_LENGTH } from './index.js';
+import { PRINCIPAL_ID } from './principals.js';
 
 export interface BoardStore {
   /** Appends events in order. Resolves once they are durable enough to replay. */
@@ -29,22 +30,24 @@ export class BoardStoreError extends Error {
 export const MAX_JOURNAL_LINE_BYTES = 64 * 1024;
 
 const STRING_FIELDS: Record<BoardEvent['type'], readonly string[]> = {
-  goal_added: ['nodeId', 'author', 'text'],
-  intent_proposed: ['nodeId', 'author', 'text', 'target', 'tool'],
-  intent_claimed: ['intentId', 'worker', 'tier'],
-  intent_released: ['intentId', 'worker'],
-  intent_expired: ['intentId', 'worker'],
-  intent_concluded: ['intentId', 'worker'],
-  fact_recorded: ['nodeId', 'intentId', 'author', 'text'],
-  finding_linked: ['nodeId', 'intentId', 'author', 'findingRef'],
-  hint_added: ['nodeId', 'creator', 'text'],
-  anchor_added: ['nodeId', 'assetId', 'author'],
-  reason_acquired: ['worker'],
-  reason_released: ['worker'],
-  reason_expired: ['worker'],
+  goal_added: ['nodeId', 'text'],
+  intent_proposed: ['nodeId', 'text', 'target', 'tool'],
+  intent_claimed: ['intentId', 'tier'],
+  intent_released: ['intentId'],
+  intent_expired: ['intentId'],
+  intent_concluded: ['intentId'],
+  fact_recorded: ['nodeId', 'intentId', 'text'],
+  finding_linked: ['nodeId', 'intentId', 'findingRef'],
+  hint_added: ['nodeId', 'text'],
+  anchor_added: ['nodeId', 'assetId'],
+  reason_acquired: [],
+  reason_released: [],
+  reason_expired: [],
   leases_dropped_on_open: [],
   board_opened_ungated: [],
 };
+
+const NO_PRINCIPAL: ReadonlySet<BoardEvent['type']> = new Set(['leases_dropped_on_open', 'board_opened_ungated']);
 
 const isNonEmptyString = (value: unknown): value is string => typeof value === 'string' && value.length > 0;
 
@@ -64,6 +67,19 @@ export function validateBoardEvent(value: unknown): BoardEvent {
   const type = event.type as BoardEvent['type'];
   for (const field of STRING_FIELDS[type]) {
     if (!isNonEmptyString(event[field])) throw new BoardStoreError(`${type} needs ${field}`);
+  }
+  if (!NO_PRINCIPAL.has(type)) {
+    const by = event.by as Record<string, unknown> | undefined;
+    if (
+      typeof by !== 'object' ||
+      by === null ||
+      (by.kind !== 'human' && by.kind !== 'worker') ||
+      typeof by.id !== 'string' ||
+      !PRINCIPAL_ID.test(by.id) ||
+      Object.keys(by).length !== 2
+    ) {
+      throw new BoardStoreError(`${type} needs a principal`);
+    }
   }
   if (typeof event.text === 'string' && event.text.length > MAX_HINT_LENGTH) {
     throw new BoardStoreError(`${type} text too long`);

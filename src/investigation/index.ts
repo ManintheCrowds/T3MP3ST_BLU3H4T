@@ -111,6 +111,8 @@ export class InvestigationGraph {
     if (fields.label !== undefined) node.label = fields.label;
     if (fields.creator !== undefined) node.creator = fields.creator;
     if (fields.createdAt !== undefined) node.createdAt = fields.createdAt;
+    if (fields.origin !== undefined) node.origin = fields.origin;
+    if (fields.taint !== undefined) node.taint = fields.taint;
     this.nodes.set(id, node);
     return { ...node };
   }
@@ -154,4 +156,6 @@ export type {
   InvestigationKind,
   InvestigationNode,
   InvestigationNodeOptions,
+  NodeOrigin,
+  NodeTaint,
 } from './types.js';

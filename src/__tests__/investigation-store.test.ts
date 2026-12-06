@@ -6,6 +6,14 @@ import { BoardError, InvestigationBoard, type BoardOptions } from '../investigat
 import type { BoardEvent } from '../investigation/events.js';
 import { BoardStoreError, JsonlBoardStore, MemoryBoardStore, validateBoardEvent, type BoardStore } from '../investigation/store.js';
 import { allowAllGate } from './helpers/board-gates.js';
+import { BoardAuthority } from '../investigation/principals.js';
+
+const auth = new BoardAuthority();
+const op = auth.human('operator-a');
+const reasoner = auth.worker('reasoner');
+const workerA = auth.worker('worker-a');
+const workerB = auth.worker('worker-b');
+const reader = auth.worker('reader');
 
 const dirs: string[] = [];
 function journalPath(): string {
@@ -21,6 +29,7 @@ let now = Date.parse('2026-12-06T12:00:00.000Z');
 const options = (): BoardOptions => ({
   missionId: 'mission-1',
   scope: ['app.example.invalid'],
+  authority: auth,
   assetIds: ['asset-1'],
   claimTtlMs: 1000,
   reasonTtlMs: 1000,
@@ -29,14 +38,14 @@ const options = (): BoardOptions => ({
 });
 
 async function populate(board: InvestigationBoard) {
-  const goal = await board.addGoal({ author: 'operator-a', text: 'is the login spike hostile' });
-  await board.acquireReason('reasoner');
-  const intent = await board.proposeIntent({ author: 'reasoner', text: 'resolve the host', target: 'app.example.invalid', tool: 'dns_lookup', from: [goal.id] });
-  await board.releaseReason('reasoner');
-  await board.claimIntent({ intentId: intent.id, worker: 'worker-a' });
-  const fact = await board.recordFact({ intentId: intent.id, worker: 'worker-a', text: 'resolves to 192.0.2.10' });
-  await board.addHint({ creator: 'operator-a', text: 'compare with the backup window', about: fact.id });
-  await board.anchor({ nodeId: fact.id, assetId: 'asset-1', author: 'worker-a' });
+  const goal = await board.addGoal({ by: op, text: 'is the login spike hostile' });
+  await board.acquireReason(reasoner);
+  const intent = await board.proposeIntent({ by: reasoner, text: 'resolve the host', target: 'app.example.invalid', tool: 'dns_lookup', from: [goal.id] });
+  await board.releaseReason(reasoner);
+  await board.claimIntent({ intentId: intent.id, by: workerA });
+  const fact = await board.recordFact({ intentId: intent.id, by: workerA, text: 'resolves to 192.0.2.10' });
+  await board.addHint({ by: op, text: 'compare with the backup window', about: fact.id });
+  await board.anchor({ nodeId: fact.id, assetId: 'asset-1', by: workerA });
   return { goal, intent, fact };
 }
 
@@ -55,16 +64,16 @@ describe('board journal: JSONL store', () => {
     const file = journalPath();
     const first = await InvestigationBoard.open(options(), new JsonlBoardStore(file));
     const { intent } = await populate(first);
-    const before = await first.read('reader');
+    const before = await first.read(reader);
 
     const second = await InvestigationBoard.open(options(), new JsonlBoardStore(file));
-    const after = await second.read('reader');
+    const after = await second.read(reader);
     expect(after.nodes).toEqual(before.nodes);
     expect(after.edges).toEqual(before.edges);
     expect(after.anchors).toEqual(before.anchors);
     expect(after.intents).toEqual([{ id: intent.id, target: 'app.example.invalid', tool: 'dns_lookup', status: 'open' }]);
     expect(second.events().at(-1)).toMatchObject({ type: 'leases_dropped_on_open', intentIds: [intent.id] });
-    expect((await second.claimIntent({ intentId: intent.id, worker: 'worker-b' })).ok).toBe(true);
+    expect((await second.claimIntent({ intentId: intent.id, by: workerB })).ok).toBe(true);
 
     const third = await InvestigationBoard.open(options(), new JsonlBoardStore(file));
     expect(third.events().map((e) => e.seq)).toEqual(third.events().map((_, i) => i + 1));
@@ -74,9 +83,9 @@ describe('board journal: JSONL store', () => {
     const file = journalPath();
     const first = await InvestigationBoard.open(options(), new JsonlBoardStore(file));
     const { intent } = await populate(first);
-    await first.concludeIntent(intent.id, 'worker-a');
+    await first.concludeIntent(intent.id, workerA);
     const second = await InvestigationBoard.open(options(), new JsonlBoardStore(file));
-    expect((await second.read('reader')).intents[0].status).toBe('concluded');
+    expect((await second.read(reader)).intents[0].status).toBe('concluded');
     expect(second.events().some((e) => e.type === 'leases_dropped_on_open')).toBe(false);
   });
 
@@ -88,7 +97,7 @@ describe('board journal: JSONL store', () => {
   it('skips an unterminated final line left by a crash', async () => {
     const file = journalPath();
     const board = await InvestigationBoard.open(options(), new JsonlBoardStore(file));
-    await board.addHint({ creator: 'operator-a', text: 'kept' });
+    await board.addHint({ by: op, text: 'kept' });
     appendFileSync(file, '{"v":1,"seq":2,"at":"2026-12-06T12:00:00.000Z","missionId":"mission-1","type":"hint_ad');
     const reopened = await InvestigationBoard.open(options(), new JsonlBoardStore(file));
     expect(reopened.events()).toHaveLength(1);
@@ -97,27 +106,29 @@ describe('board journal: JSONL store', () => {
   it('fails closed on a corrupt line in the middle', async () => {
     const file = journalPath();
     const board = await InvestigationBoard.open(options(), new JsonlBoardStore(file));
-    await board.addHint({ creator: 'operator-a', text: 'first' });
+    await board.addHint({ by: op, text: 'first' });
     appendFileSync(file, 'not json\n');
-    await board.addHint({ creator: 'operator-a', text: 'second' });
+    await board.addHint({ by: op, text: 'second' });
     await expect(new JsonlBoardStore(file).load()).rejects.toThrow(/line 2 is not JSON/);
   });
 
   it('rejects events with unknown types, bad versions or oversized text', () => {
-    const good = { v: 1, seq: 1, at: '2026-12-06T12:00:00.000Z', missionId: 'mission-1', type: 'hint_added', nodeId: 'n1', creator: 'operator-a', text: 'x' };
+    const good = { v: 1, seq: 1, at: '2026-12-06T12:00:00.000Z', missionId: 'mission-1', type: 'hint_added', nodeId: 'n1', by: op, text: 'x' };
     expect(() => validateBoardEvent(good)).not.toThrow();
     expect(() => validateBoardEvent({ ...good, type: 'shell_exec' })).toThrow(BoardStoreError);
     expect(() => validateBoardEvent({ ...good, v: 2 })).toThrow(/version/);
     expect(() => validateBoardEvent({ ...good, seq: 0 })).toThrow(/seq/);
-    expect(() => validateBoardEvent({ ...good, creator: '' })).toThrow(/creator/);
+    expect(() => validateBoardEvent({ ...good, by: { kind: 'human', id: '' } })).toThrow(/principal/);
+    expect(() => validateBoardEvent({ ...good, by: { kind: 'admin', id: 'x' } })).toThrow(/principal/);
+    expect(() => validateBoardEvent({ ...good, by: { kind: 'human', id: 'x', extra: 1 } })).toThrow(/principal/);
     expect(() => validateBoardEvent({ ...good, text: 'a'.repeat(5000) })).toThrow(/too long/);
-    expect(() => validateBoardEvent({ ...good, type: 'intent_claimed', intentId: 'i', worker: 'w', tier: 'none', humanApproved: false })).toThrow(/tier/);
+    expect(() => validateBoardEvent({ ...good, type: 'intent_claimed', intentId: 'i', by: { kind: 'worker', id: 'w' }, tier: 'none', humanApproved: false })).toThrow(/tier/);
   });
 
   it('refuses a journal from another mission', async () => {
     const file = journalPath();
     const board = await InvestigationBoard.open(options(), new JsonlBoardStore(file));
-    await board.addHint({ creator: 'operator-a', text: 'x' });
+    await board.addHint({ by: op, text: 'x' });
     const err = await InvestigationBoard.open({ ...options(), missionId: 'mission-2' }, new JsonlBoardStore(file)).catch((e) => e);
     expect(err).toBeInstanceOf(BoardError);
     expect(err.code).toBe('replay_failed');
@@ -125,14 +136,14 @@ describe('board journal: JSONL store', () => {
 
   it('refuses a journal whose events do not apply', async () => {
     const file = journalPath();
-    const orphan: BoardEvent = { v: 1, seq: 1, at: '2026-12-06T12:00:00.000Z', missionId: 'mission-1', type: 'intent_claimed', intentId: 'missing', worker: 'w', tier: 'low', humanApproved: false };
+    const orphan: BoardEvent = { v: 1, seq: 1, at: '2026-12-06T12:00:00.000Z', missionId: 'mission-1', type: 'intent_claimed', intentId: 'missing', by: { kind: 'worker', id: 'w' }, tier: 'low', humanApproved: false };
     writeFileSync(file, `${JSON.stringify(orphan)}\n`);
     await expect(InvestigationBoard.open(options(), new JsonlBoardStore(file))).rejects.toThrow(/does not apply/);
   });
 
   it('refuses out-of-order sequence numbers', async () => {
     const store = new MemoryBoardStore();
-    const base = { v: 1 as const, at: '2026-12-06T12:00:00.000Z', missionId: 'mission-1', type: 'hint_added' as const, creator: 'operator-a', text: 'x' };
+    const base = { v: 1 as const, at: '2026-12-06T12:00:00.000Z', missionId: 'mission-1', type: 'hint_added' as const, by: { kind: 'human' as const, id: 'operator-a' }, text: 'x' };
     await store.append([{ ...base, seq: 2, nodeId: 'a' }, { ...base, seq: 2, nodeId: 'b' }]);
     await expect(InvestigationBoard.open(options(), store)).rejects.toThrow(/out of order/);
   });
@@ -150,12 +161,12 @@ describe('board journal: store failures', () => {
       },
     };
     const board = await InvestigationBoard.open(options(), flaky);
-    await board.addHint({ creator: 'operator-a', text: 'saved' });
+    await board.addHint({ by: op, text: 'saved' });
     fail = true;
-    const err = await board.addHint({ creator: 'operator-a', text: 'lost' }).catch((e) => e);
+    const err = await board.addHint({ by: op, text: 'lost' }).catch((e) => e);
     expect(err.code).toBe('store_failed');
     fail = false;
-    const again = await board.addHint({ creator: 'operator-a', text: 'refused' }).catch((e) => e);
+    const again = await board.addHint({ by: op, text: 'refused' }).catch((e) => e);
     expect(again.code).toBe('store_failed');
     expect(await inner.load()).toHaveLength(1);
   });

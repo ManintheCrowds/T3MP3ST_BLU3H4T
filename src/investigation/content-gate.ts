@@ -7,7 +7,8 @@
  * one constructor argument, not every board method.
  */
 
-import type { InvestigationEdge, InvestigationAnchor, InvestigationKind, InvestigationNode } from './types.js';
+import type { PrincipalKind } from './principals.js';
+import type { InvestigationEdge, InvestigationAnchor, InvestigationKind, InvestigationNode, NodeOrigin } from './types.js';
 import type { RiskTier } from '../governance/risk-tiers.js';
 
 /** Mirrors the subset of SCPSink values the board uses. */
@@ -19,8 +20,12 @@ export interface BoardWrite {
   missionId: string;
   /** The node kind being written. */
   kind: InvestigationKind;
-  /** Worker or human id behind the write. */
+  /** Id of the principal behind the write (same as principal.id). */
   author: string;
+  /** The authenticated principal behind the write. */
+  principal: { kind: PrincipalKind; id: string };
+  /** Where the content comes from, set by the board, never by input. */
+  origin: NodeOrigin;
   text: string;
   /** Structured, non-free-text fields for context (intent target and tool). Read-only for the gate. */
   fields?: Readonly<Record<string, string>>;
@@ -35,7 +40,9 @@ export interface IntentState {
   target: string;
   tool: string;
   status: 'open' | 'claimed' | 'concluded';
+  /** Id of the claim holder. */
   worker?: string;
+  workerKind?: PrincipalKind;
   claimedAt?: string;
   lastHeartbeatAt?: string;
   expiresAt?: string;
@@ -46,6 +53,7 @@ export interface IntentState {
 
 export interface ReasonLockState {
   holder: string;
+  holderKind: PrincipalKind;
   acquiredAt: string;
   lastHeartbeatAt: string;
   expiresAt: string;
@@ -67,8 +75,9 @@ export interface BoardView {
 export interface BoardRead {
   sink: 'llm_context';
   missionId: string;
-  /** Worker or human id asking to read. */
+  /** Id of the principal asking to read. */
   reader: string;
+  principal: { kind: PrincipalKind; id: string };
   view: BoardView;
 }
 

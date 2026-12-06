@@ -6,9 +6,12 @@
  * they work, and deposit facts. Humans steer at any time with hints.
  *
  * Controls that stay in force:
+ *   - Callers act through Principal handles minted by the board's
+ *     BoardAuthority. Only human principals add goals and hints.
+ *   - Every node carries an origin and a taint label set by the board.
  *   - Intent targets must be in mission scope when proposed and again when
  *     claimed. Claims also pass the risk-tier gate and, for high tier, HITL.
- *   - Only one worker may hold the mission's reason lock, and only the
+ *   - Only one principal may hold the mission's reason lock, and only the
  *     holder may propose new intents.
  *   - Every free-text write and every read goes through one BoardContentGate.
  *
@@ -27,12 +30,13 @@ import {
   type IntentState,
   type ReasonLockState,
 } from './content-gate.js';
-import { BOARD_EVENT_VERSION, type BoardEvent, type BoardEventBody } from './events.js';
+import { BOARD_EVENT_VERSION, type BoardEvent, type BoardEventBody, type PrincipalRef } from './events.js';
 import { exportBoard, type BoardExportFormat } from './export.js';
 import { InvestigationGraph, MAX_HINT_LENGTH } from './index.js';
 import { LeaseError, LeaseTable, type Clock, type Lease } from './lease.js';
+import { BoardAuthority, principalKey, type Principal } from './principals.js';
 import type { BoardStore } from './store.js';
-import type { InvestigationKind, InvestigationNode } from './types.js';
+import type { InvestigationKind, InvestigationNode, NodeOrigin, NodeTaint } from './types.js';
 
 export const DEFAULT_CLAIM_TTL_MS = 5 * 60_000;
 export const DEFAULT_REASON_TTL_MS = 5 * 60_000;
@@ -41,6 +45,7 @@ export const MAX_BOARD_TEXT_LENGTH = MAX_HINT_LENGTH;
 export type BoardErrorCode =
   | 'bad_input'
   | 'not_found'
+  | 'not_authorized'
   | 'out_of_scope'
   | 'not_held'
   | 'expired'
@@ -65,6 +70,8 @@ export interface BoardOptions {
   missionId: string;
   /** Authorized scope patterns for this mission. Empty scope refuses every intent. */
   scope: readonly string[];
+  /** Mints the principals this board accepts. Keep it with operator-facing code. */
+  authority: BoardAuthority;
   /** Asset ids that nodes may be anchored to. */
   assetIds?: readonly string[];
   riskTiers?: RiskTierGate;
@@ -81,7 +88,7 @@ export interface BoardOptions {
 
 export interface ProposeIntentInput {
   /** Must hold the mission's reason lock. */
-  author: string;
+  by: Principal;
   text: string;
   target: string;
   tool: string;
@@ -91,7 +98,7 @@ export interface ProposeIntentInput {
 
 export interface ClaimInput {
   intentId: string;
-  worker: string;
+  by: Principal;
   workerArchetype?: string;
 }
 
@@ -104,7 +111,7 @@ interface IntentRecord {
   target: string;
   tool: string;
   status: IntentState['status'];
-  worker?: string;
+  holder?: PrincipalRef;
   claimedAt?: string;
   concludedAt?: string;
   tier?: IntentState['tier'];
@@ -118,6 +125,11 @@ function requireText(value: unknown, what: string): string {
   return value.trim();
 }
 
+const ref = (principal: Principal): PrincipalRef => ({ kind: principal.kind, id: principal.id });
+const refKey = (principal: PrincipalRef): string => `${principal.kind}:${principal.id}`;
+const sameRef = (a: PrincipalRef | undefined, b: PrincipalRef): boolean => !!a && a.kind === b.kind && a.id === b.id;
+const worst = (...taints: (NodeTaint | undefined)[]): NodeTaint => (taints.every((t) => t === 'trusted') ? 'trusted' : 'tainted');
+
 export class InvestigationBoard {
   readonly missionId: string;
   protected graph: InvestigationGraph;
@@ -128,6 +140,7 @@ export class InvestigationBoard {
   protected readonly content: BoardContentGate;
   protected readonly clock: Clock;
   protected readonly journal: BoardEvent[] = [];
+  private readonly authority: BoardAuthority;
   private seq = 0;
   private tail: Promise<void> = Promise.resolve();
   private store?: BoardStore;
@@ -138,6 +151,10 @@ export class InvestigationBoard {
 
   constructor(options: BoardOptions) {
     this.missionId = requireText(options.missionId, 'missionId');
+    if (!(options.authority instanceof BoardAuthority)) {
+      throw new BoardError('bad_input', 'a BoardAuthority is required');
+    }
+    this.authority = options.authority;
     this.clock = options.clock ?? Date.now;
     this.graph = new InvestigationGraph(options.assetIds ?? []);
     this.claims = new LeaseTable({ ttlMs: options.claimTtlMs ?? DEFAULT_CLAIM_TTL_MS, clock: this.clock });
@@ -195,15 +212,16 @@ export class InvestigationBoard {
   // Writes
   // ---------------------------------------------------------------------------
 
-  async addGoal(input: { author: string; text: string }): Promise<InvestigationNode> {
-    const author = requireText(input.author, 'author');
-    const text = await this.screenWrite('goal', author, input.text);
-    const event = await this.exclusive(() => this.commit({ type: 'goal_added', nodeId: randomUUID(), author, text }));
+  /** Goals come from human operators only. */
+  async addGoal(input: { by: Principal; text: string }): Promise<InvestigationNode> {
+    const by = this.requirePrincipal(input.by, 'human');
+    const text = await this.screenWrite('goal', by, 'operator_human', input.text);
+    const event = await this.exclusive(() => this.commit({ type: 'goal_added', nodeId: randomUUID(), by: ref(by), text }));
     return this.nodeFor(event);
   }
 
   async proposeIntent(input: ProposeIntentInput): Promise<InvestigationNode> {
-    const author = requireText(input.author, 'author');
+    const by = this.requirePrincipal(input.by);
     const target = requireText(input.target, 'target');
     const tool = requireText(input.tool, 'tool');
     if (!Array.isArray(input.from) || input.from.length === 0) {
@@ -212,37 +230,38 @@ export class InvestigationBoard {
     if (!this.gate.inScope(target)) {
       throw new BoardError('out_of_scope', `target "${target}" not in authorized scope`);
     }
-    const text = await this.screenWrite('intent', author, input.text, { target, tool });
+    const origin: NodeOrigin = by.kind === 'human' ? 'operator_human' : 'llm_worker';
+    const text = await this.screenWrite('intent', by, origin, input.text, { target, tool });
     const event = await this.exclusive(() => {
-      this.requireReasonHolder(author);
+      this.requireReasonHolder(by);
       const from = input.from.map((nodeId) => {
         const node = this.graph.getNode(nodeId);
         if (node?.kind === 'goal') return { nodeId, edge: 'spawns' as const };
         if (node?.kind === 'fact') return { nodeId, edge: 'derived_from' as const };
         throw new BoardError('illegal', 'an intent can only come from a goal or a fact');
       });
-      return this.commit({ type: 'intent_proposed', nodeId: randomUUID(), author, text, target, tool, from });
+      return this.commit({ type: 'intent_proposed', nodeId: randomUUID(), by: ref(by), text, target, tool, from });
     });
     return this.nodeFor(event);
   }
 
   /**
-   * Claims an open intent for `worker`. Scope, risk tier and (for high tier)
-   * human approval are checked first; the claim is then re-validated under
-   * the board lock so a racing worker cannot double-claim.
+   * Claims an open intent. Scope, risk tier and (for high tier) human
+   * approval are checked first; the claim is then re-validated under the
+   * board lock so a racing worker cannot double-claim.
    */
   async claimIntent(input: ClaimInput): Promise<ClaimResult> {
-    const worker = requireText(input.worker, 'worker');
+    const by = this.requirePrincipal(input.by);
     const before = await this.exclusive(() => {
       this.reapLocked();
-      return this.claimable(input.intentId, worker);
+      return this.claimable(input.intentId, by);
     });
     if (typeof before === 'string') return { ok: false, reason: before };
 
     const decision = await this.gate.check({
       missionId: this.missionId,
       intentId: before.id,
-      worker,
+      worker: by.id,
       workerArchetype: input.workerArchetype,
       target: before.target,
       tool: before.tool,
@@ -253,87 +272,90 @@ export class InvestigationBoard {
 
     return this.exclusive(() => {
       this.reapLocked();
-      const record = this.claimable(input.intentId, worker);
+      const record = this.claimable(input.intentId, by);
       if (typeof record === 'string') return { ok: false as const, reason: record, decision };
       if (!this.gate.inScope(record.target)) {
         return { ok: false as const, reason: `target "${record.target}" not in authorized scope`, decision };
       }
-      this.claims.acquire(record.id, worker);
-      this.commit({ type: 'intent_claimed', intentId: record.id, worker, tier: decision.tier, humanApproved: decision.humanApproved });
+      this.claims.acquire(record.id, principalKey(by));
+      this.commit({ type: 'intent_claimed', intentId: record.id, by: ref(by), tier: decision.tier, humanApproved: decision.humanApproved });
       return { ok: true as const, intent: this.intentState(record), decision };
     });
   }
 
-  async heartbeatIntent(intentId: string, worker: string): Promise<IntentState> {
+  async heartbeatIntent(intentId: string, byInput: Principal): Promise<IntentState> {
+    const by = this.requirePrincipal(byInput);
     return this.exclusive(() => {
       const record = this.requireIntent(intentId);
-      this.requireLiveClaim(record, worker);
-      this.leaseOp(() => this.claims.heartbeat(record.id, worker));
+      this.requireLiveClaim(record, by);
+      this.leaseOp(() => this.claims.heartbeat(record.id, principalKey(by)));
       return this.intentState(record);
     });
   }
 
-  async releaseIntent(intentId: string, worker: string): Promise<IntentState> {
+  async releaseIntent(intentId: string, byInput: Principal): Promise<IntentState> {
+    const by = this.requirePrincipal(byInput);
     return this.exclusive(() => {
       const record = this.requireIntent(intentId);
       this.reapLocked();
-      this.leaseOp(() => this.claims.release(record.id, worker));
-      this.commit({ type: 'intent_released', intentId: record.id, worker });
+      this.leaseOp(() => this.claims.release(record.id, principalKey(by)));
+      this.commit({ type: 'intent_released', intentId: record.id, by: ref(by) });
       return this.intentState(record);
     });
   }
 
-  async concludeIntent(intentId: string, worker: string): Promise<IntentState> {
+  async concludeIntent(intentId: string, byInput: Principal): Promise<IntentState> {
+    const by = this.requirePrincipal(byInput);
     return this.exclusive(() => {
       const record = this.requireIntent(intentId);
-      this.requireLiveClaim(record, worker);
-      this.claims.release(record.id, worker);
-      this.commit({ type: 'intent_concluded', intentId: record.id, worker });
+      this.requireLiveClaim(record, by);
+      this.claims.release(record.id, principalKey(by));
+      this.commit({ type: 'intent_concluded', intentId: record.id, by: ref(by) });
       return this.intentState(record);
     });
   }
 
-  /** Deposits a fact yielded by an intent. Only the worker holding a live claim may do this. */
-  async recordFact(input: { intentId: string; worker: string; text: string }): Promise<InvestigationNode> {
-    const worker = requireText(input.worker, 'worker');
-    const text = await this.screenWrite('fact', worker, input.text);
+  /** Deposits a fact yielded by an intent. Only the principal holding a live claim may do this. */
+  async recordFact(input: { intentId: string; by: Principal; text: string }): Promise<InvestigationNode> {
+    const by = this.requirePrincipal(input.by);
+    const text = await this.screenWrite('fact', by, 'tool', input.text);
     const event = await this.exclusive(() => {
       const record = this.requireIntent(input.intentId);
-      this.requireLiveClaim(record, worker);
-      return this.commit({ type: 'fact_recorded', nodeId: randomUUID(), intentId: record.id, author: worker, text });
+      this.requireLiveClaim(record, by);
+      return this.commit({ type: 'fact_recorded', nodeId: randomUUID(), intentId: record.id, by: ref(by), text });
     });
     return this.nodeFor(event);
   }
 
   /** Links an evidence-vault finding id to the intent that proved it. Verification stays with the quote gate. */
-  async linkFinding(input: { intentId: string; author: string; findingRef: string }): Promise<InvestigationNode> {
-    const author = requireText(input.author, 'author');
+  async linkFinding(input: { intentId: string; by: Principal; findingRef: string }): Promise<InvestigationNode> {
+    const by = this.requirePrincipal(input.by);
     const findingRef = requireText(input.findingRef, 'findingRef');
     const event = await this.exclusive(() => {
       const record = this.requireIntent(input.intentId);
-      return this.commit({ type: 'finding_linked', nodeId: randomUUID(), intentId: record.id, author, findingRef });
+      return this.commit({ type: 'finding_linked', nodeId: randomUUID(), intentId: record.id, by: ref(by), findingRef });
     });
     return this.nodeFor(event);
   }
 
-  /** Human judgment, any time. Never waits on a claim, a lease or the reason lock. */
-  async addHint(input: { creator: string; text: string; about?: string }): Promise<InvestigationNode> {
-    const creator = requireText(input.creator, 'creator');
-    const text = await this.screenWrite('hint', creator, input.text);
+  /** Human judgment, any time. Human principals only. Never waits on a claim, a lease or the reason lock. */
+  async addHint(input: { by: Principal; text: string; about?: string }): Promise<InvestigationNode> {
+    const by = this.requirePrincipal(input.by, 'human');
+    const text = await this.screenWrite('hint', by, 'operator_human', input.text);
     const event = await this.exclusive(() => {
       if (input.about !== undefined) {
         const target = this.graph.getNode(input.about);
         if (!target || target.kind === 'hint') throw new BoardError('illegal', 'hint target rejected');
       }
-      return this.commit({ type: 'hint_added', nodeId: randomUUID(), creator, text, about: input.about });
+      return this.commit({ type: 'hint_added', nodeId: randomUUID(), by: ref(by), text, about: input.about });
     });
     return this.nodeFor(event);
   }
 
-  async anchor(input: { nodeId: string; assetId: string; author: string }): Promise<void> {
-    const author = requireText(input.author, 'author');
+  async anchor(input: { nodeId: string; assetId: string; by: Principal }): Promise<void> {
+    const by = this.requirePrincipal(input.by);
     await this.exclusive(() => {
-      this.commit({ type: 'anchor_added', nodeId: input.nodeId, assetId: input.assetId, author });
+      this.commit({ type: 'anchor_added', nodeId: input.nodeId, assetId: input.assetId, by: ref(by) });
     });
   }
 
@@ -341,32 +363,34 @@ export class InvestigationBoard {
   // Reason lock (one per mission)
   // ---------------------------------------------------------------------------
 
-  async acquireReason(worker: string): Promise<ReasonLockState> {
-    const holder = requireText(worker, 'worker');
+  async acquireReason(byInput: Principal): Promise<ReasonLockState> {
+    const by = this.requirePrincipal(byInput);
     return this.exclusive(() => {
       this.reapLocked();
       const current = this.reasonLock.get(this.missionId);
-      if (current && current.holder !== holder) {
-        throw new BoardError('reason_lock', 'another worker holds the reason lock for this mission');
+      if (current && current.holder !== principalKey(by)) {
+        throw new BoardError('reason_lock', 'another principal holds the reason lock for this mission');
       }
-      const lease = this.reasonLock.acquire(this.missionId, holder);
-      if (!current) this.commit({ type: 'reason_acquired', worker: holder });
+      const lease = this.reasonLock.acquire(this.missionId, principalKey(by));
+      if (!current) this.commit({ type: 'reason_acquired', by: ref(by) });
       return this.reasonState(lease);
     });
   }
 
-  async heartbeatReason(worker: string): Promise<ReasonLockState> {
+  async heartbeatReason(byInput: Principal): Promise<ReasonLockState> {
+    const by = this.requirePrincipal(byInput);
     return this.exclusive(() => {
-      this.requireReasonHolder(worker, 'not_held');
-      return this.reasonState(this.leaseOp(() => this.reasonLock.heartbeat(this.missionId, worker)));
+      this.requireReasonHolder(by, 'not_held');
+      return this.reasonState(this.leaseOp(() => this.reasonLock.heartbeat(this.missionId, principalKey(by))));
     });
   }
 
-  async releaseReason(worker: string): Promise<void> {
+  async releaseReason(byInput: Principal): Promise<void> {
+    const by = this.requirePrincipal(byInput);
     await this.exclusive(() => {
       this.reapLocked();
-      this.leaseOp(() => this.reasonLock.release(this.missionId, worker));
-      this.commit({ type: 'reason_released', worker });
+      this.leaseOp(() => this.reasonLock.release(this.missionId, principalKey(by)));
+      this.commit({ type: 'reason_released', by: ref(by) });
     });
   }
 
@@ -379,23 +403,23 @@ export class InvestigationBoard {
   // Reads
   // ---------------------------------------------------------------------------
 
-  /** The board as `reader` may see it, after the content gate. Use this for agent prompts. */
-  async read(reader: string): Promise<BoardView> {
-    const who = requireText(reader, 'reader');
+  /** The board as `by` may see it, after the content gate. Use this for agent prompts. */
+  async read(byInput: Principal): Promise<BoardView> {
+    const by = this.requirePrincipal(byInput);
     const view = await this.exclusive(() => {
       this.reapLocked();
       return this.snapshot();
     });
-    const verdict = await this.content.inspectRead({ sink: 'llm_context', missionId: this.missionId, reader: who, view });
+    const verdict = await this.content.inspectRead({ sink: 'llm_context', missionId: this.missionId, reader: by.id, principal: ref(by), view });
     if (verdict.action !== 'allow') {
       throw new BoardError('content_rejected', `board read refused: ${verdict.reason}`);
     }
     return verdict.view;
   }
 
-  /** Exports the graph as `reader` may see it. Goes through read(), so the content gate applies. */
-  async export(reader: string, format: BoardExportFormat = 'json'): Promise<string> {
-    return exportBoard(await this.read(reader), format);
+  /** Exports the graph as `by` may see it. Goes through read(), so the content gate applies. */
+  async export(by: Principal, format: BoardExportFormat = 'json'): Promise<string> {
+    return exportBoard(await this.read(by), format);
   }
 
   /** Copies of every journaled event, in order. */
@@ -421,10 +445,36 @@ export class InvestigationBoard {
     };
   }
 
-  private async screenWrite(kind: InvestigationKind, author: string, raw: unknown, fields?: Record<string, string>): Promise<string> {
+  /** Accepts only principals minted by this board's authority, optionally of one kind. */
+  private requirePrincipal(principal: unknown, kind?: Principal['kind']): Principal {
+    if (!this.authority.owns(principal)) {
+      throw new BoardError('not_authorized', 'caller is not a principal of this board');
+    }
+    if (kind && principal.kind !== kind) {
+      throw new BoardError('not_authorized', `only ${kind} principals may do this`);
+    }
+    return principal;
+  }
+
+  private async screenWrite(
+    kind: InvestigationKind,
+    by: Principal,
+    origin: NodeOrigin,
+    raw: unknown,
+    fields?: Record<string, string>,
+  ): Promise<string> {
     const text = requireText(raw, `${kind} text`);
     if (text.length > MAX_BOARD_TEXT_LENGTH) throw new BoardError('bad_input', `${kind} text too long`);
-    const verdict = await this.content.inspectWrite({ sink: 'state', missionId: this.missionId, kind, author, text, fields });
+    const verdict = await this.content.inspectWrite({
+      sink: 'state',
+      missionId: this.missionId,
+      kind,
+      author: by.id,
+      principal: ref(by),
+      origin,
+      text,
+      fields,
+    });
     if (verdict.action !== 'allow') {
       throw new BoardError('content_rejected', `board write refused: ${verdict.reason}`);
     }
@@ -494,34 +544,47 @@ export class InvestigationBoard {
     return { v: BOARD_EVENT_VERSION, seq: this.seq + 1, at: new Date(this.clock()).toISOString(), missionId: this.missionId, ...body } as BoardEvent;
   }
 
-  /** Applies an event to graph and intent state. Lease tables are live-only and handled by callers. */
+  /** Origin of a node written by `by`: humans are operator_human, workers llm_worker. */
+  private originOf(by: PrincipalRef): NodeOrigin {
+    return by.kind === 'human' ? 'operator_human' : 'llm_worker';
+  }
+
+  /** Taint for a node: tainted on an ungated board, for non-human origins, or when any source is tainted. */
+  private taintOf(origin: NodeOrigin, sources: (string | undefined)[] = []): NodeTaint {
+    if (this.ungated || origin !== 'operator_human') return 'tainted';
+    return worst(...sources.map((id) => (id === undefined ? 'trusted' : this.graph.getNode(id)?.taint ?? 'tainted')));
+  }
+
+  /**
+   * Applies an event to graph and intent state. Origin and taint are derived
+   * here from the principal kind, node kind and sources, never read from the
+   * event. Lease tables are live-only and handled by callers.
+   */
   protected apply(event: BoardEvent): void {
     this.seq = Math.max(this.seq, event.seq);
     switch (event.type) {
-      case 'goal_added':
-        this.graph.restoreNode({ id: event.nodeId, kind: 'goal', label: event.text, creator: event.author, createdAt: event.at });
+      case 'goal_added': {
+        if (event.by.kind !== 'human') throw new BoardError('not_authorized', 'goals come from human principals');
+        this.graph.restoreNode({ id: event.nodeId, kind: 'goal', label: event.text, creator: event.by.id, createdAt: event.at, origin: 'operator_human', taint: this.taintOf('operator_human') });
         return;
+      }
       case 'intent_proposed': {
-        this.graph.restoreNode({ id: event.nodeId, kind: 'intent', label: event.text, creator: event.author, createdAt: event.at });
+        const origin = this.originOf(event.by);
+        const taint = this.taintOf(origin, event.from.map((source) => source.nodeId));
+        this.graph.restoreNode({ id: event.nodeId, kind: 'intent', label: event.text, creator: event.by.id, createdAt: event.at, origin, taint });
         for (const source of event.from) this.graph.link(source.nodeId, event.nodeId, source.edge);
         this.intents.set(event.nodeId, { id: event.nodeId, target: event.target, tool: event.tool, status: 'open' });
         return;
       }
       case 'intent_claimed': {
         const record = this.requireIntent(event.intentId);
-        Object.assign(record, { status: 'claimed', worker: event.worker, claimedAt: event.at, tier: event.tier, humanApproved: event.humanApproved });
+        Object.assign(record, { status: 'claimed', holder: { ...event.by }, claimedAt: event.at, tier: event.tier, humanApproved: event.humanApproved });
         return;
       }
       case 'intent_released':
       case 'intent_expired': {
         const record = this.requireIntent(event.intentId);
-        if (record.status === 'claimed') {
-          record.status = 'open';
-          delete record.worker;
-          delete record.claimedAt;
-          delete record.tier;
-          delete record.humanApproved;
-        }
+        if (record.status === 'claimed') this.reopen(record);
         return;
       }
       case 'intent_concluded': {
@@ -531,15 +594,19 @@ export class InvestigationBoard {
         return;
       }
       case 'fact_recorded':
-        this.graph.restoreNode({ id: event.nodeId, kind: 'fact', label: event.text, creator: event.author, createdAt: event.at });
+        // Facts are derived from tool output about the target: always tainted.
+        this.graph.restoreNode({ id: event.nodeId, kind: 'fact', label: event.text, creator: event.by.id, createdAt: event.at, origin: 'tool', taint: 'tainted' });
         this.graph.link(event.intentId, event.nodeId, 'yields');
         return;
-      case 'finding_linked':
-        this.graph.restoreNode({ id: event.nodeId, kind: 'finding', ref: event.findingRef, creator: event.author, createdAt: event.at });
+      case 'finding_linked': {
+        const origin = this.originOf(event.by);
+        this.graph.restoreNode({ id: event.nodeId, kind: 'finding', ref: event.findingRef, creator: event.by.id, createdAt: event.at, origin, taint: this.taintOf(origin, [event.intentId]) });
         this.graph.link(event.intentId, event.nodeId, 'proves');
         return;
+      }
       case 'hint_added':
-        this.graph.restoreNode({ id: event.nodeId, kind: 'hint', label: event.text, creator: event.creator, createdAt: event.at });
+        if (event.by.kind !== 'human') throw new BoardError('not_authorized', 'hints come from human principals');
+        this.graph.restoreNode({ id: event.nodeId, kind: 'hint', label: event.text, creator: event.by.id, createdAt: event.at, origin: 'operator_human', taint: this.taintOf('operator_human') });
         if (event.about !== undefined) this.graph.link(event.nodeId, event.about, 'informs');
         return;
       case 'anchor_added':
@@ -548,13 +615,7 @@ export class InvestigationBoard {
       case 'leases_dropped_on_open':
         for (const id of event.intentIds) {
           const record = this.requireIntent(id);
-          if (record.status === 'claimed') {
-            record.status = 'open';
-            delete record.worker;
-            delete record.claimedAt;
-            delete record.tier;
-            delete record.humanApproved;
-          }
+          if (record.status === 'claimed') this.reopen(record);
         }
         return;
       case 'reason_acquired':
@@ -569,27 +630,40 @@ export class InvestigationBoard {
     }
   }
 
+  private reopen(record: IntentRecord): void {
+    record.status = 'open';
+    delete record.holder;
+    delete record.claimedAt;
+    delete record.tier;
+    delete record.humanApproved;
+  }
+
   protected reapLocked(): string[] {
     const reopened: string[] = [];
     for (const lease of this.claims.reap()) {
       const record = this.intents.get(lease.key);
-      if (record?.status === 'claimed' && record.worker === lease.holder) {
-        this.commit({ type: 'intent_expired', intentId: lease.key, worker: lease.holder });
+      if (record?.status === 'claimed' && record.holder && refKey(record.holder) === lease.holder) {
+        this.commit({ type: 'intent_expired', intentId: lease.key, by: { ...record.holder } });
         reopened.push(lease.key);
       }
     }
     for (const lease of this.reasonLock.reap()) {
-      this.commit({ type: 'reason_expired', worker: lease.holder });
+      this.commit({ type: 'reason_expired', by: this.refFromKey(lease.holder) });
     }
     return reopened;
   }
 
-  private claimable(intentId: string, worker: string): IntentRecord | string {
+  private refFromKey(key: string): PrincipalRef {
+    const at = key.indexOf(':');
+    return { kind: key.slice(0, at) as PrincipalRef['kind'], id: key.slice(at + 1) };
+  }
+
+  private claimable(intentId: string, by: Principal): IntentRecord | string {
     const record = this.intents.get(intentId);
     if (!record) return 'intent not found';
     if (record.status === 'concluded') return 'intent already concluded';
     const lease = this.claims.get(record.id);
-    if (lease && lease.holder !== worker) return 'intent is claimed by another worker';
+    if (lease && lease.holder !== principalKey(by)) return 'intent is claimed by another worker';
     if (lease) return 'intent is already claimed by this worker';
     return record;
   }
@@ -601,27 +675,27 @@ export class InvestigationBoard {
   }
 
   /** Reaps first, so a claim whose heartbeat went stale is reported as expired and reopened. */
-  private requireLiveClaim(record: IntentRecord, worker: string): void {
+  private requireLiveClaim(record: IntentRecord, by: Principal): void {
     if (record.status === 'concluded') throw new BoardError('concluded', 'intent already concluded');
     const reopened = this.reapLocked();
     if (reopened.includes(record.id) && !this.claims.get(record.id)) {
       throw new BoardError('expired', 'claim on this intent expired');
     }
     const lease = this.claims.get(record.id);
-    if (!lease || lease.holder !== worker) {
-      throw new BoardError('not_held', 'worker does not hold a live claim on this intent');
+    if (!lease || lease.holder !== principalKey(by) || !sameRef(record.holder, ref(by))) {
+      throw new BoardError('not_held', 'principal does not hold a live claim on this intent');
     }
   }
 
-  private requireReasonHolder(worker: string, code: BoardErrorCode = 'reason_lock'): void {
+  private requireReasonHolder(by: Principal, code: BoardErrorCode = 'reason_lock'): void {
     const stale = this.reasonLock.reap();
-    for (const lease of stale) this.commit({ type: 'reason_expired', worker: lease.holder });
-    if (stale.some((lease) => lease.holder === worker)) {
+    for (const lease of stale) this.commit({ type: 'reason_expired', by: this.refFromKey(lease.holder) });
+    if (stale.some((lease) => lease.holder === principalKey(by))) {
       throw new BoardError('expired', 'reason lock expired');
     }
     const lease = this.reasonLock.get(this.missionId);
-    if (!lease || lease.holder !== worker) {
-      throw new BoardError(code, 'worker does not hold the reason lock for this mission');
+    if (!lease || lease.holder !== principalKey(by)) {
+      throw new BoardError(code, 'principal does not hold the reason lock for this mission');
     }
   }
 
@@ -645,7 +719,10 @@ export class InvestigationBoard {
   private intentState(record: IntentRecord): IntentState {
     const state: IntentState = { id: record.id, target: record.target, tool: record.tool, status: record.status };
     const lease = record.status === 'claimed' ? this.claims.get(record.id) : undefined;
-    if (record.worker !== undefined) state.worker = record.worker;
+    if (record.holder !== undefined) {
+      state.worker = record.holder.id;
+      state.workerKind = record.holder.kind;
+    }
     if (record.claimedAt !== undefined) state.claimedAt = record.claimedAt;
     if (lease) {
       state.lastHeartbeatAt = new Date(lease.lastHeartbeatAt).toISOString();
@@ -658,8 +735,10 @@ export class InvestigationBoard {
   }
 
   private reasonState(lease: Lease): ReasonLockState {
+    const holder = this.refFromKey(lease.holder);
     return {
-      holder: lease.holder,
+      holder: holder.id,
+      holderKind: holder.kind,
       acquiredAt: new Date(lease.acquiredAt).toISOString(),
       lastHeartbeatAt: new Date(lease.lastHeartbeatAt).toISOString(),
       expiresAt: new Date(lease.expiresAt).toISOString(),
