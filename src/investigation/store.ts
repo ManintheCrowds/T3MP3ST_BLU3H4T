@@ -160,7 +160,20 @@ export class MemoryBoardStore implements BoardStore {
   }
 }
 
+export interface JsonlBoardStoreOptions {
+  /** Largest journal file accepted, in bytes. Default 64 MiB. */
+  maxBytes?: number;
+  /** Most events the journal may hold. Default 100 000. */
+  maxEvents?: number;
+}
+
+export const DEFAULT_JOURNAL_MAX_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_JOURNAL_MAX_EVENTS = 100_000;
+
 export class JsonlBoardStore implements BoardStore {
+  readonly maxBytes: number;
+  readonly maxEvents: number;
+  #eventCount?: number;
   #tailChecked = false;
   #locked = false;
   #closed = false;
@@ -170,8 +183,16 @@ export class JsonlBoardStore implements BoardStore {
    * mission input, agent output or a request: the store trusts it as the
    * place to write. Symlinks are refused and the file is kept private.
    */
-  constructor(readonly path: string) {
+  constructor(
+    readonly path: string,
+    options: JsonlBoardStoreOptions = {},
+  ) {
     if (!path) throw new BoardStoreError('journal path is required');
+    this.maxBytes = options.maxBytes ?? DEFAULT_JOURNAL_MAX_BYTES;
+    this.maxEvents = options.maxEvents ?? DEFAULT_JOURNAL_MAX_EVENTS;
+    if (!Number.isSafeInteger(this.maxBytes) || this.maxBytes <= 0 || !Number.isSafeInteger(this.maxEvents) || this.maxEvents <= 0) {
+      throw new BoardStoreError('journal limits must be positive integers');
+    }
   }
 
   /**
@@ -282,10 +303,16 @@ export class JsonlBoardStore implements BoardStore {
       await this.#repairTail();
       this.#tailChecked = true;
     }
+    if (this.#eventCount === undefined) this.#eventCount = (await this.load()).length;
+    if (this.#eventCount + lines.length > this.maxEvents) throw new BoardStoreError('journal event limit reached');
+    const payload = lines.join('');
     const handle = await this.#open(fsc.O_WRONLY | fsc.O_APPEND | fsc.O_CREAT);
     try {
-      await handle.appendFile(lines.join(''), 'utf8');
+      const { size } = await handle.stat();
+      if (size + Buffer.byteLength(payload) > this.maxBytes) throw new BoardStoreError('journal size limit reached');
+      await handle.appendFile(payload, 'utf8');
       await handle.sync();
+      this.#eventCount += lines.length;
     } finally {
       await handle.close();
     }
@@ -332,6 +359,8 @@ export class JsonlBoardStore implements BoardStore {
     }
     let raw: string;
     try {
+      const { size } = await handle.stat();
+      if (size > this.maxBytes) throw new BoardStoreError('journal is larger than its size limit');
       raw = await handle.readFile('utf8');
     } finally {
       await handle.close();
@@ -343,8 +372,10 @@ export class JsonlBoardStore implements BoardStore {
     const events: BoardEvent[] = [];
     lines.forEach((line, index) => {
       if (line.trim() === '') return;
+      if (events.length >= this.maxEvents) throw new BoardStoreError('journal holds more events than its limit');
       events.push(parseLine(line, index + 1));
     });
+    this.#eventCount = events.length;
     return events;
   }
 }
