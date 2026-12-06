@@ -144,6 +144,8 @@ interface IntentRecord {
   tool: string;
   status: IntentState['status'];
   holder?: PrincipalRef;
+  /** Whoever claimed this intent most recently. Kept after release, expiry and conclusion. */
+  lastHolder?: PrincipalRef;
   claimedAt?: string;
   concludedAt?: string;
   tier?: IntentState['tier'];
@@ -429,6 +431,19 @@ export class InvestigationBoard {
         if (record.status !== 'claimed' || !sameRef(record.holder, event.by)) return { reason: 'not_held' };
         break;
       }
+      case 'finding_linked': {
+        const record = this.#intents.get(event.intentId);
+        if (!record) break;
+        if (event.by.kind !== 'human' && !sameRef(record.lastHolder, event.by)) return { reason: 'not_held' };
+        break;
+      }
+      case 'anchor_added': {
+        if (event.by.kind === 'human') break;
+        const owner = this.#intentOfNode(event.nodeId);
+        const record = owner === undefined ? undefined : this.#intents.get(owner);
+        if (!record || !sameRef(record.lastHolder, event.by)) return { reason: 'not_authorized' };
+        break;
+      }
       case 'leases_dropped_on_open': {
         const intentIds = event.intentIds.filter((id) => !lost.has(id));
         return { event: { ...event, intentIds } };
@@ -596,7 +611,10 @@ export class InvestigationBoard {
     return this.#nodeFor(event);
   }
 
-  /** Links an evidence-vault finding id to the intent that proved it. Verification stays with the quote gate. */
+  /**
+   * Links an evidence-vault finding id to the intent that proved it. Verification stays with the quote gate.
+   * Only a human principal, or the intent's last holder (who may still link after releasing or concluding it), may link.
+   */
   async linkFinding(rawInput: { intentId: string; by: Principal; findingRef: string }): Promise<InvestigationNode> {
     const input = snapshotInput(rawInput);
     const by = this.#requirePrincipal(input.by);
@@ -605,6 +623,7 @@ export class InvestigationBoard {
     const findingRef = field(() => checkField(input.findingRef, FINDING_REF_FIELD, 'findingRef'));
     const event = await this.#exclusive(() => {
       const record = this.#requireIntent(intentId);
+      this.#requireCurator(record, by);
       return this.#commit({ type: 'finding_linked', nodeId: randomUUID(), intentId: record.id, by: ref(by), findingRef });
     });
     return this.#nodeFor(event);
@@ -627,6 +646,7 @@ export class InvestigationBoard {
     return this.#nodeFor(event);
   }
 
+  /** Anchors a node to a known asset. Same rule as linkFinding: a human, or the last holder of the node's intent. */
   async anchor(rawInput: { nodeId: string; assetId: string; by: Principal }): Promise<void> {
     const input = snapshotInput(rawInput);
     const by = this.#requirePrincipal(input.by);
@@ -634,7 +654,18 @@ export class InvestigationBoard {
     const nodeId = field(() => checkField(input.nodeId, ID_FIELD, 'nodeId'));
     const assetId = field(() => checkField(input.assetId, ID_FIELD, 'assetId'));
     await this.#exclusive(() => {
-      this.#commit({ type: 'anchor_added', nodeId, assetId, by: ref(by) });
+      if (!this.#graph.getNode(nodeId)) throw new BoardError('not_found', 'no such node');
+      if (by.kind !== 'human') {
+        const owner = this.#intentOfNode(nodeId);
+        this.#requireCurator(owner === undefined ? undefined : this.#intents.get(owner), by);
+      }
+      try {
+        this.#commit({ type: 'anchor_added', nodeId, assetId, by: ref(by) });
+      } catch (err) {
+        // The graph refuses a node kind that cannot be anchored or an unknown asset. Nothing was journaled.
+        if (err instanceof Error && !(err instanceof BoardError)) throw new BoardError('illegal', 'anchor rejected');
+        throw err;
+      }
     });
   }
 
@@ -923,7 +954,13 @@ export class InvestigationBoard {
       throw err;
     }
     this.#checkCapacity(event);
-    this.#apply(event);
+    const previousSeq = this.#seq;
+    try {
+      this.#apply(event);
+    } catch (err) {
+      this.#seq = previousSeq; // a refused event does not consume its sequence number
+      throw err;
+    }
     this.#journal.push(event);
     this.#eventTotal++;
     if (this.#store) this.#unflushed.push(event);
@@ -999,7 +1036,7 @@ export class InvestigationBoard {
       }
       case 'intent_claimed': {
         const record = this.#requireIntent(event.intentId);
-        Object.assign(record, { status: 'claimed', holder: { ...event.by }, claimedAt: event.at, tier: event.tier, humanApproved: event.humanApproved });
+        Object.assign(record, { status: 'claimed', holder: { ...event.by }, lastHolder: { ...event.by }, claimedAt: event.at, tier: event.tier, humanApproved: event.humanApproved });
         return;
       }
       case 'intent_released':
@@ -1090,6 +1127,20 @@ export class InvestigationBoard {
     const record = this.#intents.get(intentId);
     if (record === undefined || record.status === 'concluded') return record ? 'intent is finished' : 'no such intent';
     return record;
+  }
+
+  /** A human may curate any intent; a worker only one it claimed last. */
+  #requireCurator(record: IntentRecord | undefined, by: Principal): void {
+    if (by.kind === 'human') return;
+    if (!record || !sameRef(record.lastHolder, ref(by))) {
+      throw new BoardError('not_held', 'principal is not the last holder of this intent');
+    }
+  }
+
+  /** The intent a node belongs to: itself, or the intent that yielded or proved it. Goals and hints belong to none. */
+  #intentOfNode(nodeId: string): string | undefined {
+    if (this.#intents.has(nodeId)) return nodeId;
+    return this.#graph.listEdges().find((edge) => edge.to === nodeId && (edge.kind === 'yields' || edge.kind === 'proves'))?.from;
   }
 
   #requireIntent(intentId: string): IntentRecord {

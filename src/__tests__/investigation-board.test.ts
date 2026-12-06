@@ -341,9 +341,11 @@ describe('investigation board: findings and anchors', () => {
   it('links a finding to its intent and anchors it to a known asset', async () => {
     const { board } = setup();
     const { intent } = await seededIntent(board);
+    // Linking and anchoring are for a human or the intent's last holder (see investigation-curation.test.ts).
+    expect((await board.claimIntent({ intentId: intent.id, by: workerA })).ok).toBe(true);
     const finding = await board.linkFinding({ intentId: intent.id, by: workerA, findingRef: 'finding-1' });
     await board.anchor({ nodeId: finding.id, assetId: 'asset-1', by: workerA });
-    expect(await codeOf(board.anchor({ nodeId: finding.id, assetId: 'asset-unknown', by: workerA }))).toBe('other: Error: anchor rejected');
+    expect(await codeOf(board.anchor({ nodeId: finding.id, assetId: 'asset-unknown', by: workerA }))).toBe('illegal');
     const view = await board.read(reader);
     expect(view.edges).toContainEqual({ from: intent.id, to: finding.id, kind: 'proves' });
     expect(view.anchors).toEqual([{ nodeId: finding.id, assetId: 'asset-1' }]);
