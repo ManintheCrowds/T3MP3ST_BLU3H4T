@@ -67,7 +67,7 @@ describe('WorkerPool — priority ordering', () => {
 describe('WorkerPool — caps and agent selection', () => {
   it('honours the global concurrency cap and per-agent maxRunning', async () => {
     const f = fakeRunner(async () => { await sleep(15); return { ok: true, latencyMs: 15, output: 'x' }; });
-    const pool = new WorkerPool({ admit: allowAll, concurrency: 3, agents: { claude: { maxRunning: 2 }, codex: { maxRunning: 1 }, hermes: { maxRunning: 1 } }, deps: { run: f.run, detect: detectAll() } });
+    const pool = new WorkerPool({ admit: allowAll, concurrency: 3, agents: { claude: { maxRunning: 2 }, codex: { maxRunning: 1 }, hermes: { maxRunning: 1 } }, allowUnrestrictedAgents: ['hermes'], deps: { run: f.run, detect: detectAll() } });
     await pool.runAll(Array.from({ length: 10 }, (_, i) => task(`t${i}`)));
     expect(f.maxLive()).toBeLessThanOrEqual(3);
     expect(f.maxByAgent('claude')).toBeLessThanOrEqual(2);
@@ -86,9 +86,54 @@ describe('WorkerPool — caps and agent selection', () => {
 
   it('honours an agent priority override', async () => {
     const f = fakeRunner();
-    const pool = new WorkerPool({ admit: allowAll, agents: { hermes: { priority: 99 } }, deps: { run: f.run, detect: detectAll() } });
+    const pool = new WorkerPool({ admit: allowAll, agents: { codex: { priority: 99 } }, deps: { run: f.run, detect: detectAll() } });
     await pool.submit(task('a'));
-    expect(f.calls[0].agent).toBe('hermes');
+    expect(f.calls[0].agent).toBe('codex');
+    // an integrator who allows hermes explicitly can still prioritise it
+    const f2 = fakeRunner();
+    const pool2 = new WorkerPool({ admit: allowAll, agents: { hermes: { priority: 99 } }, allowUnrestrictedAgents: ['hermes'], deps: { run: f2.run, detect: detectAll() } });
+    await pool2.submit(task('a'));
+    expect(f2.calls[0].agent).toBe('hermes');
+  });
+});
+
+describe('WorkerPool — unrestricted agents are never an automatic fallback (TW #10 r2 N-4)', () => {
+  it('with only hermes ready, an unpinned task is refused, not sent to the unrestricted agent', async () => {
+    const f = fakeRunner();
+    const pool = new WorkerPool({ admit: allowAll, deps: { run: f.run, detect: detectAll(['hermes']) } });
+    const r = await pool.submit(task('a'));
+    expect(r.outcome).toBe('failed');
+    expect(r.error).toMatch(/no ready agent with tool and sandbox restrictions/);
+    expect(f.calls).toHaveLength(0);
+    expect(pool.eligibleAgents()).toEqual([]);
+  });
+
+  it('a task pinned to hermes is refused unless allowUnrestrictedAgents lists it', async () => {
+    const f = fakeRunner();
+    const pool = new WorkerPool({ admit: allowAll, deps: { run: f.run, detect: detectAll() } });
+    const r = await pool.submit(task('a', { agent: 'hermes' }));
+    expect(r.outcome).toBe('failed');
+    expect(r.error).toMatch(/refused unless allowUnrestrictedAgents lists it/);
+    expect(f.calls).toHaveLength(0);
+    const f2 = fakeRunner();
+    const ok = new WorkerPool({ admit: allowAll, allowUnrestrictedAgents: ['hermes'], deps: { run: f2.run, detect: detectAll() } });
+    expect((await ok.submit(task('a', { agent: 'hermes' }))).outcome).toBe('ok');
+    expect(f2.calls[0].agent).toBe('hermes');
+  });
+
+  it('claude and codex are unaffected, and a mixed pool never picks hermes for an unpinned task', async () => {
+    const f = fakeRunner();
+    const pool = new WorkerPool({ admit: allowAll, concurrency: 8, agents: { hermes: { priority: 999 } }, deps: { run: f.run, detect: detectAll() } });
+    await Promise.all(Array.from({ length: 12 }, (_, i) => pool.submit(task(`t${i}`))));
+    expect(f.calls.length).toBe(12);
+    expect(f.calls.every((c) => c.agent === 'claude' || c.agent === 'codex')).toBe(true);
+    expect(pool.eligibleAgents()).not.toContain('hermes');
+  });
+
+  it('a not-ready pinned hermes still reports not ready', async () => {
+    const f = fakeRunner();
+    const pool = new WorkerPool({ admit: allowAll, allowUnrestrictedAgents: ['hermes'], deps: { run: f.run, detect: detectAll(['claude']) } });
+    expect((await pool.submit(task('a', { agent: 'hermes' }))).error).toMatch(/not ready/);
   });
 });
 

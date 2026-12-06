@@ -118,7 +118,7 @@ echo '["fine"]'
   it('the worker pool never passes hermes --yolo, even with T3MP3ST_HERMES_YOLO=1', async () => {
     process.env.T3MP3ST_HERMES_YOLO = '1';
     const det = (id: LocalAgentId): AgentDetection => ({ id, label: id, vendor: 'x', bin: id, blurb: '', invokeHint: '', installed: id === 'hermes', authed: id === 'hermes', ready: id === 'hermes' });
-    const pool = new WorkerPool({ admit: () => ({ allow: true }), deps: { detect: async () => (['claude', 'codex', 'hermes'] as LocalAgentId[]).map(det) } });
+    const pool = new WorkerPool({ admit: () => ({ allow: true }), allowUnrestrictedAgents: ['hermes'], deps: { detect: async () => (['claude', 'codex', 'hermes'] as LocalAgentId[]).map(det) } });
     const r = await pool.submit({ id: 'h', prompt: 'hello', timeoutMs: 5000 });
     expect(r.outcome).toBe('ok');
     const d = only();

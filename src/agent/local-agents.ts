@@ -824,6 +824,12 @@ export interface WorkerPoolOptions {
     /** build the conclude prompt; the default asks the agent to restate only what the partial output supports */
     buildPrompt?: (ctx: SalvageContext) => string;
   };
+  /**
+   * Agents the pool may use although their CLI gets no tool or sandbox restriction flag from `leastPrivilegeFlags`
+   * (today only hermes: its documented one-shot has none). Default: none. An unpinned task never falls back to
+   * such an agent; a task pinned to one is refused unless it is listed here (TW #10 r2 N-4).
+   */
+  allowUnrestrictedAgents?: LocalAgentId[];
   /** most tasks that may wait (queued, not yet running) at once; a submit past it is rejected QUEUE_FULL. Default 1000. */
   maxQueue?: number;
   /** test seam: replace spawning and detection */
@@ -877,6 +883,7 @@ export class WorkerPool {
   protected readonly maxAttempts: number;
   protected readonly requeueTimeoutFactor: number;
   protected readonly maxQueue: number;
+  protected readonly allowUnrestricted: ReadonlySet<LocalAgentId>;
   /** submits accepted but not yet in `pending` (waiting on the health check); they count toward maxQueue */
   protected submitting = 0;
   protected readonly salvageOpts: NonNullable<WorkerPoolOptions['salvage']>;
@@ -905,6 +912,7 @@ export class WorkerPool {
     this.maxAttempts = Math.min(POOL_MAX_ATTEMPTS, Math.max(1, Math.floor(finiteOr(opts.maxAttempts, 1))));
     this.requeueTimeoutFactor = Math.min(4, Math.max(1, finiteOr(opts.requeueTimeoutFactor, 1)));
     this.maxQueue = Math.max(1, Math.floor(finiteOr(opts.maxQueue, 1000)));
+    this.allowUnrestricted = new Set(Array.isArray(opts.allowUnrestrictedAgents) ? opts.allowUnrestrictedAgents : []);
     this.salvageOpts = opts.salvage ?? {};
     this.deps = {
       run: opts.deps?.run ?? ((id, prompt, o) => runLocalAgent(id, prompt, o)),
@@ -938,11 +946,16 @@ export class WorkerPool {
   /** Agents currently eligible for unpinned work (ready and not benched), best first. */
   eligibleAgents(): LocalAgentId[] {
     return [...(this.ready ?? [])]
-      .filter((id) => !this.benched.has(id))
+      .filter((id) => !this.benched.has(id) && this.isRestricted(id))
       .sort((a, b) => this.priorityOf(b) - this.priorityOf(a));
   }
 
   isBenched(id: LocalAgentId): boolean { return this.benched.has(id); }
+
+  /** true when the CLI gets tool/sandbox restriction flags, or the integrator explicitly allowed it without them */
+  protected isRestricted(id: LocalAgentId): boolean {
+    return leastPrivilegeFlags(id, 'work').length > 0 || this.allowUnrestricted.has(id);
+  }
 
   protected priorityOf(id: LocalAgentId): number { return this.sched.get(id)?.priority ?? 0; }
 
@@ -1032,6 +1045,7 @@ export class WorkerPool {
   protected pickAgent(task: Readonly<PoolTask>): LocalAgentId | null | 'none' {
     if (task.agent) {
       if (!this.sched.has(task.agent) || !this.ready?.has(task.agent) || this.benched.has(task.agent)) return 'none';
+      if (!this.isRestricted(task.agent)) return 'none';
       return this.agentHasSlot(task.agent) ? task.agent : null;
     }
     const eligible = this.eligibleAgents();
@@ -1046,7 +1060,14 @@ export class WorkerPool {
       const pick = this.pickAgent(entry.task);
       if (pick === 'none') {
         this.pending = this.pending.filter((e) => e !== entry);
-        const why = entry.task.agent ? `agent "${entry.task.agent}" is not ready or is benched` : 'no ready agent';
+        const pinned = entry.task.agent;
+        const why = pinned
+          ? (this.ready?.has(pinned) && !this.benched.has(pinned) && this.sched.has(pinned) && !this.isRestricted(pinned)
+            ? `agent "${pinned}" gets no tool or sandbox restriction flags; refused unless allowUnrestrictedAgents lists it`
+            : `agent "${pinned}" is not ready or is benched`)
+          : (this.ready && this.ready.size > 0 && !this.eligibleAgents().length && [...this.ready].some((a) => !this.benched.has(a))
+            ? 'no ready agent with tool and sandbox restrictions (unrestricted agents are never an automatic fallback)'
+            : 'no ready agent');
         this.finish(entry, { outcome: 'failed', output: '', error: why });
         continue;
       }
