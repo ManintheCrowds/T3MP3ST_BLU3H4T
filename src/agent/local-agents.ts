@@ -886,6 +886,10 @@ export class WorkerPool {
   protected readonly allowUnrestricted: ReadonlySet<LocalAgentId>;
   /** submits accepted but not yet in `pending` (waiting on the health check); they count toward maxQueue */
   protected submitting = 0;
+  /** tasks submitted but still waiting on the health check: drain() must reach them too (TW #10 r2 N-8) */
+  protected readonly awaitingHealth = new Set<{ task: Readonly<PoolTask>; resolve: (r: PoolTaskResult) => void }>();
+  /** set by drain(): a drained pool refuses new work instead of quietly running it (Auditor #10 r2 L1) */
+  protected drainedReason: string | undefined;
   protected readonly salvageOpts: NonNullable<WorkerPoolOptions['salvage']>;
   protected readonly deps: WorkerPoolDeps;
   protected readonly sched = new Map<LocalAgentId, { priority: number; maxRunning: number }>();
@@ -933,7 +937,8 @@ export class WorkerPool {
    */
   healthCheck(): Promise<AgentDetection[]> {
     if (!this.healthPromise) {
-      this.healthPromise = this.deps.detect()
+      const detected = this.deps.detect();
+      this.healthPromise = detected
         .catch(() => [] as AgentDetection[])
         .then((list) => {
           this.ready = new Set(list.filter((a) => a.ready).map((a) => a.id));
@@ -971,10 +976,16 @@ export class WorkerPool {
     if (this.pending.length + this.submitting >= this.maxQueue) {
       return Promise.resolve({ id: snap.id, outcome: 'rejected', attempts: 0, output: '', reason: `QUEUE_FULL: ${this.maxQueue} tasks already waiting`, durationMs: 0, history: [] });
     }
+    if (this.drainedReason !== undefined) {
+      return Promise.resolve({ id: snap.id, outcome: 'rejected', attempts: 0, output: '', reason: `DRAINED: the pool was drained (${this.drainedReason}) and takes no new work`, durationMs: 0, history: [] });
+    }
     this.submitting++;
     return new Promise<PoolTaskResult>((resolve) => {
+      const waiting = { task: snap, resolve };
+      this.awaitingHealth.add(waiting);
       void this.healthCheck().catch(() => undefined).then(() => {
         this.submitting--;
+        if (!this.awaitingHealth.delete(waiting)) return; // drain() already settled it
         this.enqueue({ task: snap, seq: ++this.seq, attempt: 1, history: [], startedAt: Date.now(), resolve });
         this.schedulePump();
       });
@@ -991,14 +1002,21 @@ export class WorkerPool {
    * marked stopped: they get no salvage pass and no requeue, so drain() means no new spawns for them.
    */
   drain(reason = 'drained'): number {
+    this.drainedReason = reason;
     for (const e of this.active) e.stopped = reason;
     const cancelled = this.pending;
     this.pending = [];
     for (const e of cancelled) {
       this.finish(e, { outcome: 'cancelled', output: '', reason });
     }
+    // tasks still in the health check: cancelled too, and the count includes them
+    const waiting = [...this.awaitingHealth];
+    this.awaitingHealth.clear();
+    for (const w of waiting) {
+      w.resolve({ id: w.task.id, outcome: 'cancelled', attempts: 0, output: '', reason, durationMs: 0, history: [] });
+    }
     this.notifyIdle();
-    return cancelled.length;
+    return cancelled.length + waiting.length;
   }
 
   /** Resolves when nothing is pending or running. */

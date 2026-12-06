@@ -930,3 +930,33 @@ describe('WorkerPool + createGovernedAdmit — salvaged and requeued work is re-
     expect(hitl.getResolvedRequests().map((q) => q.status)).toEqual(['approved', 'denied']);
   }, 15000);
 });
+
+describe('WorkerPool — drain reaches tasks still in the health check and ends intake (TW #10 r2 N-8, Auditor L1)', () => {
+  it('a task waiting on a slow health check is cancelled by drain() and counted', async () => {
+    let finish!: (l: AgentDetection[]) => void;
+    const f = fakeRunner();
+    const pool = new WorkerPool({ admit: allowAll, deps: { run: f.run, detect: () => new Promise<AgentDetection[]>((r) => { finish = r; }) } });
+    const a = pool.submit(task('a'));
+    const b = pool.submit(task('b'));
+    expect(pool.drain('kill switch')).toBe(2);
+    finish(await detectAll(['claude'])());
+    const [ra, rb] = await Promise.all([a, b]);
+    expect([ra.outcome, rb.outcome]).toEqual(['cancelled', 'cancelled']);
+    expect(ra.reason).toBe('kill switch');
+    await sleep(30);
+    expect(f.calls).toHaveLength(0); // the late health check did not revive them
+  });
+
+  it('after drain() the pool refuses new work with DRAINED and never spawns it', async () => {
+    const f = fakeRunner();
+    const pool = new WorkerPool({ admit: allowAll, deps: { run: f.run, detect: detectAll(['claude']) } });
+    expect((await pool.submit(task('before'))).outcome).toBe('ok');
+    pool.drain('operator stop');
+    const r = await pool.submit(task('after'));
+    expect(r.outcome).toBe('rejected');
+    expect(r.reason).toMatch(/^DRAINED: .*operator stop/);
+    const all = await pool.runAll([task('x'), task('y')]);
+    expect(all.every((x) => x.outcome === 'rejected')).toBe(true);
+    expect(f.calls).toHaveLength(1);
+  });
+});
