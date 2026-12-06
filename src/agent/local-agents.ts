@@ -87,6 +87,10 @@ interface AgentSpec {
   keychainService?: string;
   /** build the argv for a headless one-shot prompt */
   oneShot: (prompt: string, model?: string) => string[];
+  /** worker-pool scheduling: higher = preferred when a task does not pin an agent */
+  priority: number;
+  /** worker-pool scheduling: max concurrent one-shots this agent may run */
+  maxRunning: number;
 }
 
 const SPECS: AgentSpec[] = [
@@ -102,6 +106,8 @@ const SPECS: AgentSpec[] = [
     authArtifacts: ['~/.claude/.credentials.json', '~/.claude.json'],
     keychainService: 'Claude Code-credentials',
     oneShot: (p, m) => ['-p', p, '--output-format', 'text', ...(m ? ['--model', m] : [])],
+    priority: 30,
+    maxRunning: 2,
   },
   {
     id: 'codex',
@@ -114,6 +120,8 @@ const SPECS: AgentSpec[] = [
     parseVersion: (o) => (o.match(/[\d]+\.[\d]+(\.[\d]+)?/) || ['?'])[0],
     authArtifacts: ['~/.codex/auth.json', '~/.config/codex/auth.json'],
     oneShot: (p, m) => ['exec', ...(m ? ['-m', m] : []), p],
+    priority: 20,
+    maxRunning: 2,
   },
   {
     id: 'hermes',
@@ -126,6 +134,8 @@ const SPECS: AgentSpec[] = [
     parseVersion: (o) => (o.match(/v([\d]+\.[\d]+(\.[\d]+)?)/)?.[1]) || (o.match(/[\d]+\.[\d]+(\.[\d]+)?/) || ['?'])[0],
     authArtifacts: ['~/.hermes/.env'],
     oneShot: (p, m) => ['-z', p, ...(hermesYoloEnabled() ? ['--yolo'] : []), ...(m ? ['-m', m] : [])],
+    priority: 10,
+    maxRunning: 2,
   },
 ];
 
@@ -221,6 +231,31 @@ export interface AgentRunResult {
   latencyMs: number;
   output: string;
   error?: string;
+  /** true when the child was killed for exceeding timeoutMs (output is then PARTIAL) */
+  timedOut?: boolean;
+  /**
+   * Bounded, credential-scrubbed tail of the child's stderr, kept only on a timeout or failure so a
+   * salvage step has the agent's progress notes. Untrusted text: it may echo target content.
+   */
+  notes?: string;
+}
+
+const NOTES_MAX_CHARS = 2000;
+
+/** Best-effort scrub of obvious credential shapes, then keep only the tail. Never trusted as a full redactor. */
+export function scrubNotes(text: string, maxChars = NOTES_MAX_CHARS): string {
+  return String(text || '')
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [redacted]')
+    .replace(/\b(sk|pk|ghp|gho|xox[abp])[-_][A-Za-z0-9_-]{12,}/g, '[redacted]')
+    .replace(/\b([A-Za-z0-9_]*(?:key|token|secret|passw(?:or)?d)[A-Za-z0-9_]*)\s*[=:]\s*\S+/gi, '$1=[redacted]')
+    .trim()
+    .slice(-maxChars);
+}
+
+/** Scheduling metadata for one known agent (used by the worker pool). */
+export function getAgentSchedule(id: string): { priority: number; maxRunning: number } | undefined {
+  const spec = getSpec(id);
+  return spec ? { priority: spec.priority, maxRunning: spec.maxRunning } : undefined;
 }
 
 /**
@@ -249,7 +284,7 @@ export function runLocalAgent(
     const finish = (r: AgentRunResult): void => { if (!done) { done = true; clearTimeout(timer); resolve(r); } };
     const timer = setTimeout(() => {
       try { child.kill('SIGKILL'); } catch { /* noop */ }
-      finish({ ok: false, latencyMs: Date.now() - t0, output: out.trim().slice(0, maxChars), error: `timed out after ${timeoutMs}ms` });
+      finish({ ok: false, latencyMs: Date.now() - t0, output: out.trim().slice(0, maxChars), error: `timed out after ${timeoutMs}ms`, timedOut: true, notes: scrubNotes(errOut) });
     }, timeoutMs);
     child.stdout?.on('data', (d) => { if (out.length < 1_000_000) out += String(d); });
     child.stderr?.on('data', (d) => { if (errOut.length < 100_000) errOut += String(d); });
@@ -258,7 +293,7 @@ export function runLocalAgent(
       const latencyMs = Date.now() - t0;
       const output = out.trim().slice(0, maxChars);
       if (code === 0) finish({ ok: true, latencyMs, output });
-      else finish({ ok: false, latencyMs, output, error: (errOut.trim() || `exited with code ${code}`).slice(0, 300) });
+      else finish({ ok: false, latencyMs, output, error: (errOut.trim() || `exited with code ${code}`).slice(0, 300), notes: scrubNotes(errOut) });
     });
   });
 }
