@@ -24,6 +24,8 @@ const FORBIDDEN_URL = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u
 const LDH_LABEL = /^(?!-)[a-z0-9-]{1,63}(?<!-)$/;
 const PATH = /^\/[A-Za-z0-9._%/+=:-]{0,512}$/;
 const MAX_TARGET_LENGTH = 2048;
+/** URL schemes a target may carry; any other scheme (file:, ftp:, gopher:, ...) is not a network target we scope. */
+const URL_SCHEMES = new Set(['http', 'https']);
 
 /**
  * A path is the charset check plus: no "." or ".." segment, and no percent
@@ -121,7 +123,7 @@ function parseCidr(raw: string): CanonicalTarget | undefined {
 function parseUrl(raw: string): CanonicalTarget | undefined {
   if (FORBIDDEN_URL.test(raw)) return undefined;
   const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(raw);
-  if (!scheme) return undefined;
+  if (!scheme || !URL_SCHEMES.has((scheme[1] ?? '').toLowerCase())) return undefined;
   let url: URL;
   try {
     url = new URL(raw);
