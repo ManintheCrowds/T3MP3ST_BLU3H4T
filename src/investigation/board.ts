@@ -96,6 +96,8 @@ export interface BoardOptions {
   hitl?: HITLGateManager;
   /** How long a high-tier claim waits for a human before it is refused. Default 15 minutes. */
   approvalTimeoutMs?: number;
+  /** Most approval prompts waiting on a human at once, across intents. Default 5. */
+  maxPendingApprovals?: number;
   claimTtlMs?: number;
   reasonTtlMs?: number;
   clock?: Clock;
@@ -839,9 +841,9 @@ export class InvestigationBoard {
 
   #newClaimGate(options: BoardOptions): ClaimGate {
     try {
-      return new ClaimGate({ scope: options.scope, riskTiers: options.riskTiers, hitl: options.hitl, approvalTimeoutMs: options.approvalTimeoutMs });
+      return new ClaimGate({ scope: options.scope, riskTiers: options.riskTiers, hitl: options.hitl, approvalTimeoutMs: options.approvalTimeoutMs, maxPendingApprovals: options.maxPendingApprovals });
     } catch {
-      throw new BoardError('bad_input', 'approvalTimeoutMs must be a positive number');
+      throw new BoardError('bad_input', 'approvalTimeoutMs or maxPendingApprovals is malformed');
     }
   }
 
