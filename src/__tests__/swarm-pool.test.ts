@@ -18,11 +18,13 @@ const SCRIPT = resolve(__dirname, '../../scripts/cli-swarm.mjs');
 //   Crypto lens      -> "[]"
 //   skeptic          -> SURVIVES
 const FAKE = `#!/bin/sh
-out=""; prev=""; last=""
+out=""; prev=""
 for a in "$@"; do
   if [ "$prev" = "--output-last-message" ]; then out="$a"; fi
-  prev="$a"; last="$a"
+  prev="$a"
 done
+last=$(cat)   # the prompt arrives on stdin, never in argv (TW #10 S11)
+if [ -n "$FAKE_ARGVDUMP" ]; then printf '%s\n' "$@" > "$FAKE_ARGVDUMP"; printf '%s' "$last" > "$FAKE_ARGVDUMP.stdin"; fi
 reply() { if [ -n "$out" ]; then printf '%s' "$1" > "$out"; else printf '%s' "$1"; fi; }
 if [ -n "$FAKE_ENVDUMP" ]; then env > "$FAKE_ENVDUMP"; fi
 case "$last" in
@@ -57,7 +59,7 @@ describe.skipIf(!posix)('cli-swarm worker pool with a fake codex', () => {
 
   const finding = (code: string) => JSON.stringify([{ title: 'eval of input', file: 'lib/a.js', line: 2, cwe: 'CWE-95', vuln_class: 'injection', severity: 'high', confidence: 'high', summary: 's', reachability: 'userInput -> eval', exact_code: code, status: 'confirmed' }]);
 
-  const FAKE_VARS = 'FAKE_INJECTION,FAKE_INJECTION_REPLY,FAKE_CONCLUDE,FAKE_RL,FAKE_ENVDUMP';
+  const FAKE_VARS = 'FAKE_INJECTION,FAKE_INJECTION_REPLY,FAKE_CONCLUDE,FAKE_RL,FAKE_ENVDUMP,FAKE_ARGVDUMP';
   function swarm(env: Record<string, string>, extra: string[] = []) {
     const outDir = join(root, `out-${Math.random().toString(36).slice(2)}`);
     const r = spawnSync(process.execPath, [SCRIPT, '--repo', repo, '--rounds', '1', '--lenses', 'injection,crypto-secrets', '--triage', 'false',
@@ -138,6 +140,16 @@ describe.skipIf(!posix)('cli-swarm worker pool with a fake codex', () => {
     expect(env).not.toMatch(/GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|PLACEHOLDER-/);
     expect(env).toMatch(/^PATH=/m);
     expect(env).toMatch(/^HOME=/m);
+  });
+
+  it('the specialist prompt travels on stdin and codex is spawned by absolute path (TW #10 S11)', () => {
+    const dump = join(root, 'argv-dump.txt');
+    const r = swarm({ FAKE_INJECTION: 'json', FAKE_INJECTION_REPLY: '[]', FAKE_ARGVDUMP: dump }, ['--lenses', 'injection']);
+    expect(r.transcript).not.toBeNull();
+    const argv = readFileSync(dump, 'utf8');
+    expect(argv).not.toMatch(/specialist/);
+    expect(argv).toMatch(/--sandbox\nread-only/);
+    expect(readFileSync(`${dump}.stdin`, 'utf8')).toMatch(/specialist "Injection"/);
   });
 
   it('a normal run is unchanged: no salvage, a real finding, exit 0', () => {

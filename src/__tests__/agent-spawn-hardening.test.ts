@@ -7,13 +7,13 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { mkdtempSync, writeFileSync, chmodSync, rmSync, readdirSync, readFileSync, existsSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { WorkerPool, runLocalAgent, localAgentChat, childEnv, leastPrivilegeFlags } from '../agent/local-agents.js';
+import { WorkerPool, runLocalAgent, localAgentChat, childEnv, leastPrivilegeFlags, resolveAgentBin, isSafeModelName, hermesPromptArg } from '../agent/local-agents.js';
 import type { AgentDetection, LocalAgentId } from '../agent/local-agents.js';
 
 const posix = process.platform !== 'win32';
 const SECRETS = { GITHUB_TOKEN: 'PLACEHOLDER-gh-token', AWS_SECRET_ACCESS_KEY: 'PLACEHOLDER-aws-secret', OPENAI_API_KEY: 'PLACEHOLDER-openai-key' };
 
-interface Dump { cwd: string; argv: string[]; env: Record<string, string> }
+interface Dump { cwd: string; argv: string[]; env: Record<string, string>; stdin: string }
 
 describe.skipIf(!posix)('agent spawns: env allow-list, scratch cwd, least-privilege flags (TW #10 M3)', () => {
   let bin: string;
@@ -25,7 +25,7 @@ describe.skipIf(!posix)('agent spawns: env allow-list, scratch cwd, least-privil
     const p = join(dumps, d);
     const env: Record<string, string> = {};
     for (const line of readFileSync(join(p, 'env'), 'utf8').split('\n')) { const i = line.indexOf('='); if (i > 0) env[line.slice(0, i)] = line.slice(i + 1); }
-    return { cwd: readFileSync(join(p, 'cwd'), 'utf8').trim(), argv: readFileSync(join(p, 'argv'), 'utf8').split('\n').slice(0, -1), env };
+    return { stdin: readFileSync(join(p, 'stdin'), 'utf8'), cwd: readFileSync(join(p, 'cwd'), 'utf8').trim(), argv: readFileSync(join(p, 'argv'), 'utf8').split('\n').slice(0, -1), env };
   });
   const only = (): Dump => { const d = readDumps(); expect(d).toHaveLength(1); return d[0]; };
   const expectContained = (d: Dump): void => {
@@ -48,7 +48,8 @@ describe.skipIf(!posix)('agent spawns: env allow-list, scratch cwd, least-privil
 d="${dumps}/$(date +%s%N).$$"; mkdir -p "$d"; pwd -P > "$d/cwd"; : > "$d/argv"
 for a in "$@"; do printf '%s\\n' "$a" >> "$d/argv"; done
 env > "$d/env"
-case "$*" in *HANG-NOW*) echo partial-line; exec sleep 30 ;; esac
+in=""; [ -t 0 ] || in=$(cat); printf '%s' "$in" > "$d/stdin"
+case "$* $in" in *HANG-NOW*) echo partial-line; exec sleep 30 ;; esac
 echo '["fine"]'
 `);
       chmodSync(p, 0o755);
@@ -155,5 +156,72 @@ echo '["fine"]'
     for (const id of ['claude', 'codex', 'hermes'] as LocalAgentId[]) {
       for (const p of ['work', 'conclude'] as const) expect(leastPrivilegeFlags(id, p).join(' ')).not.toMatch(/yolo|dangerously|bypass|full-auto|danger-full-access/);
     }
+  });
+
+  // ── TW #10 S11: argv and binary resolution ──
+  const FLAG_PROMPT = '--dangerously-bypass-approvals-and-sandbox';
+
+  it('a flag-shaped prompt never reaches argv: claude and codex read the prompt from stdin', async () => {
+    for (const id of ['claude', 'codex'] as const) {
+      for (const d of readdirSync(dumps)) rmSync(join(dumps, d), { recursive: true, force: true });
+      const r = await runLocalAgent(id, FLAG_PROMPT, { timeoutMs: 5000 });
+      expect(r.ok, id).toBe(true);
+      const d = only();
+      expect(d.argv, id).not.toContain(FLAG_PROMPT);
+      expect(d.stdin, id).toBe(FLAG_PROMPT);
+    }
+  });
+
+  it('hermes gets a flag-shaped prompt only as the -z value, padded so it cannot parse as a flag', async () => {
+    const r = await runLocalAgent('hermes', '--yolo', { timeoutMs: 5000 });
+    expect(r.ok).toBe(true);
+    const d = only();
+    expect(d.argv[0]).toBe('-z');
+    expect(d.argv[1]).toBe(' --yolo');
+    expect(d.argv.filter((a) => a === '--yolo')).toHaveLength(0);
+    expect(hermesPromptArg('plain')).toBe('plain');
+  });
+
+  it('a model shaped like a flag is refused before any spawn', async () => {
+    for (const m of ['-c', '--sandbox', 'a b', 'x'.repeat(65), 'm\nx']) {
+      expect(isSafeModelName(m), m).toBe(false);
+      const r = await runLocalAgent('codex', 'hello', { model: m, timeoutMs: 5000 });
+      expect(r.ok).toBe(false);
+      expect(r.error).toBe('invalid model name');
+      await expect(localAgentChat('claude', 'hello', { model: m, timeoutMs: 5000 })).rejects.toThrow(/invalid model name/);
+    }
+    expect(readDumps()).toHaveLength(0);
+    for (const m of ['gpt-5.1', 'claude-sonnet-4-5', 'provider/model:tag']) expect(isSafeModelName(m), m).toBe(true);
+    await runLocalAgent('codex', 'hello', { model: 'gpt-5.1', timeoutMs: 5000 });
+    const d = only();
+    expect(d.argv[d.argv.indexOf('-m') + 1]).toBe('gpt-5.1');
+  });
+
+  it('agents are spawned by absolute path; relative PATH entries and writable or foreign binaries are refused', () => {
+    expect(resolveAgentBin('claude')).toBe(join(bin, 'claude'));
+    const odd = mkdtempSync(join(tmpdir(), 't3mp3st-oddbin-'));
+    try {
+      writeFileSync(join(odd, 'codex'), '#!/bin/sh\n'); chmodSync(join(odd, 'codex'), 0o777);
+      expect(resolveAgentBin('codex', odd)).toBeUndefined();
+      chmodSync(join(odd, 'codex'), 0o775); // group-writable, but the group is our own primary group (umask 002)
+      expect(resolveAgentBin('codex', odd)).toBe(join(odd, 'codex'));
+      chmodSync(join(odd, 'codex'), 0o644);
+      expect(resolveAgentBin('codex', odd)).toBeUndefined();
+      chmodSync(join(odd, 'codex'), 0o755);
+      expect(resolveAgentBin('codex', odd)).toBe(join(odd, 'codex'));
+      expect(resolveAgentBin('codex', `.:relative/dir:${odd}`)).toBe(join(odd, 'codex'));
+      expect(resolveAgentBin('codex', '.:relative/dir')).toBeUndefined();
+      expect(resolveAgentBin('../codex', odd)).toBeUndefined();
+    } finally { rmSync(odd, { recursive: true, force: true }); }
+  });
+
+  it('a spawn with no safe binary on PATH fails cleanly instead of running whatever PATH finds', async () => {
+    const savedPath = process.env.PATH;
+    process.env.PATH = '.';
+    try {
+      const r = await runLocalAgent('claude', 'hello', { timeoutMs: 5000 });
+      expect(r.ok).toBe(false);
+      expect(r.error).toBe('agent binary not found or unsafe (claude)');
+    } finally { process.env.PATH = savedPath; }
   });
 });

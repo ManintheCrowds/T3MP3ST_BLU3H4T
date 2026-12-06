@@ -48,8 +48,8 @@ describe.skipIf(!posix)('runLocalAgent — timeout keeps partial output and note
     dir = mkdtempSync(join(tmpdir(), 't3mp3st-fake-agent-'));
     const bin = join(dir, 'claude');
     // prints partial output + a note on stderr, then hangs (exec so SIGKILL reaches the sleeper)
-    // the mode rides in the prompt: the child env is an allow-list, so a FAKE_MODE variable would not reach it
-    writeFileSync(bin, '#!/bin/sh\ncase "$*" in *mode-ok*) echo done-output; exit 0 ;; esac\necho partial-finding-line\necho "progress note api_key=PLACEHOLDER" >&2\nexec sleep 30\n');
+    // the mode rides in the prompt (read from stdin): the child env is an allow-list, so a FAKE_MODE variable would not reach it
+    writeFileSync(bin, '#!/bin/sh\nin="$* $(cat)"\ncase "$in" in *mode-ok*) echo done-output; exit 0 ;; esac\necho partial-finding-line\necho "progress note api_key=PLACEHOLDER" >&2\nexec sleep 30\n');
     chmodSync(bin, 0o755);
     process.env.PATH = `${dir}:${savedPath}`;
   });

@@ -14,9 +14,9 @@
 
 import { execFile, execFileSync, spawn } from 'child_process';
 import { randomBytes } from 'crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs';
+import { accessSync, constants as fsConstants, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'fs';
 import { homedir, tmpdir, userInfo } from 'os';
-import { join } from 'path';
+import { isAbsolute, join } from 'path';
 import type { RiskTierGate } from '../governance/risk-tiers.js';
 import type { HITLGateManager } from '../governance/hitl.js';
 
@@ -123,6 +123,50 @@ export function leastPrivilegeFlags(id: LocalAgentId, profile: AgentProfile = 'w
   return [];
 }
 
+/**
+ * Model names reach argv, so they are validated: letters, digits and . _ : / - only, at most 64 characters,
+ * never starting with '-' (a model of '-c' would otherwise be parsed as a flag and eat the next token).
+ */
+export function isSafeModelName(model: string): boolean {
+  return /^[A-Za-z0-9._:/][A-Za-z0-9._:/-]{0,63}$/.test(model);
+}
+
+/**
+ * hermes takes its prompt as the value of '-z'. A value that starts with '-' could be read as another flag
+ * by the CLI's parser, so it gets a leading space (harmless for a natural-language prompt).
+ */
+export function hermesPromptArg(prompt: string): string {
+  return prompt.startsWith('-') ? ` ${prompt}` : prompt;
+}
+
+/**
+ * Resolve an agent binary to an absolute path from PATH, so the spawn never relies on a bare-name lookup.
+ * Skips relative PATH entries (like '.' or ''). On POSIX the target must be a regular executable file that
+ * is not world-writable, not writable by a group other than our primary group, and owned by us or root. Returns undefined otherwise.
+ * Resolved per spawn (cheap), so a PATH change is picked up; nothing is cached across spawns.
+ */
+export function resolveAgentBin(bin: string, pathEnv: string = process.env.PATH || ''): string | undefined {
+  if (process.platform === 'win32') return bin; // PATHEXT lookup: left to the OS
+  if (!/^[a-z][a-z0-9-]{0,31}$/.test(bin)) return undefined;
+  const uid = typeof process.getuid === 'function' ? process.getuid() : -1;
+  const gid = typeof process.getgid === 'function' ? process.getgid() : -1;
+  for (const dir of pathEnv.split(':')) {
+    if (!dir || !isAbsolute(dir)) continue;
+    const full = join(dir, bin);
+    try {
+      const st = statSync(full);
+      if (!st.isFile()) continue;
+      accessSync(full, fsConstants.X_OK);
+      if ((st.mode & 0o002) !== 0) continue;
+      // group-writable only when the group is our own primary group (umask 002 / user-private groups)
+      if ((st.mode & 0o020) !== 0 && st.gid !== gid) continue;
+      if (uid >= 0 && st.uid !== uid && st.uid !== 0) continue;
+      return full;
+    } catch { /* not here */ }
+  }
+  return undefined;
+}
+
 /** A private, empty working directory for one spawn, so the agent never starts inside the server's checkout. */
 function scratchDir(): string {
   return mkdtempSync(join(tmpdir(), 't3mp3st-agent-'));
@@ -145,7 +189,8 @@ interface AgentSpec {
   /** macOS keychain fallback service name */
   keychainService?: string;
   /** build the argv for a headless one-shot prompt */
-  oneShot: (prompt: string, model?: string, o?: { profile?: AgentProfile; allowYolo?: boolean }) => string[];
+  /** argv (never containing the prompt for claude/codex: they read it from stdin) plus the stdin payload */
+  oneShot: (prompt: string, model?: string, o?: { profile?: AgentProfile; allowYolo?: boolean }) => { args: string[]; stdin?: string };
   /** worker-pool scheduling: higher = preferred when a task does not pin an agent */
   priority: number;
   /** worker-pool scheduling: max concurrent one-shots this agent may run */
@@ -164,7 +209,7 @@ const SPECS: AgentSpec[] = [
     parseVersion: (o) => (o.match(/[\d]+\.[\d]+(\.[\d]+)?/) || ['?'])[0],
     authArtifacts: ['~/.claude/.credentials.json', '~/.claude.json'],
     keychainService: 'Claude Code-credentials',
-    oneShot: (p, m, o) => ['-p', p, '--output-format', 'text', ...leastPrivilegeFlags('claude', o?.profile), ...(m ? ['--model', m] : [])],
+    oneShot: (p, m, o) => ({ args: ['-p', '--output-format', 'text', ...leastPrivilegeFlags('claude', o?.profile), ...(m ? ['--model', m] : [])], stdin: p }),
     priority: 30,
     maxRunning: 2,
   },
@@ -178,7 +223,7 @@ const SPECS: AgentSpec[] = [
     versionArgs: ['--version'],
     parseVersion: (o) => (o.match(/[\d]+\.[\d]+(\.[\d]+)?/) || ['?'])[0],
     authArtifacts: ['~/.codex/auth.json', '~/.config/codex/auth.json'],
-    oneShot: (p, m, o) => ['exec', ...leastPrivilegeFlags('codex', o?.profile), ...(m ? ['-m', m] : []), p],
+    oneShot: (p, m, o) => ({ args: ['exec', ...leastPrivilegeFlags('codex', o?.profile), ...(m ? ['-m', m] : [])], stdin: p }),
     priority: 20,
     maxRunning: 2,
   },
@@ -192,7 +237,7 @@ const SPECS: AgentSpec[] = [
     versionArgs: ['--version'],
     parseVersion: (o) => (o.match(/v([\d]+\.[\d]+(\.[\d]+)?)/)?.[1]) || (o.match(/[\d]+\.[\d]+(\.[\d]+)?/) || ['?'])[0],
     authArtifacts: ['~/.hermes/.env'],
-    oneShot: (p, m, o) => ['-z', p, ...(o?.allowYolo !== false && hermesYoloEnabled() ? ['--yolo'] : []), ...(m ? ['-m', m] : [])],
+    oneShot: (p, m, o) => ({ args: ['-z', hermesPromptArg(p), ...(o?.allowYolo !== false && hermesYoloEnabled() ? ['--yolo'] : []), ...(m ? ['-m', m] : [])] }),
     priority: 10,
     maxRunning: 2,
   },
@@ -228,14 +273,6 @@ export interface AgentDetection {
   ready: boolean;      // installed && authed
 }
 
-function resolvePath(bin: string): string | undefined {
-  try {
-    return execFileSync('command', ['-v', bin], { shell: '/bin/bash', encoding: 'utf8' }).trim() || undefined;
-  } catch {
-    try { return execFileSync('which', [bin], { encoding: 'utf8' }).trim() || undefined; } catch { return undefined; }
-  }
-}
-
 function authState(spec: AgentSpec): { authed: boolean; method?: string } {
   for (const a of spec.authArtifacts) {
     if (existsSync(expand(a))) return { authed: true, method: 'file' };
@@ -254,8 +291,11 @@ function detectOne(spec: AgentSpec): Promise<AgentDetection> {
     id: spec.id, label: spec.label, vendor: spec.vendor, bin: spec.bin,
     blurb: spec.blurb, invokeHint: spec.invokeHint,
   };
+  const binPath = resolveAgentBin(spec.bin);
+  // a binary that is missing, relative-PATH-only or unsafe (writable by others, foreign owner) is "not installed"
+  if (!binPath) return Promise.resolve({ ...base, installed: false, authed: false, ready: false });
   return new Promise((resolve) => {
-    execFile(spec.bin, spec.versionArgs, { timeout: 8000 }, (err, stdout) => {
+    execFile(binPath, spec.versionArgs, { timeout: 8000, env: childEnv() }, (err, stdout) => {
       if (err && (err as NodeJS.ErrnoException).code === 'ENOENT') {
         resolve({ ...base, installed: false, authed: false, ready: false });
         return;
@@ -266,7 +306,7 @@ function detectOne(spec: AgentSpec): Promise<AgentDetection> {
       resolve({
         ...base,
         installed: true,
-        path: resolvePath(spec.bin),
+        path: binPath,
         version,
         authed: auth.authed,
         authMethod: auth.method,
@@ -345,7 +385,10 @@ export function runLocalAgent(
   const spec = getSpec(id);
   const t0 = Date.now();
   if (!spec) return Promise.resolve({ ok: false, latencyMs: 0, output: '', error: `unknown agent: ${id}` });
-  const args = spec.oneShot(prompt, opts.model, { profile: opts.profile, allowYolo: opts.allowYolo });
+  if (opts.model !== undefined && opts.model !== '' && !isSafeModelName(opts.model)) return Promise.resolve({ ok: false, latencyMs: 0, output: '', error: 'invalid model name' });
+  const binPath = resolveAgentBin(spec.bin);
+  if (!binPath) return Promise.resolve({ ok: false, latencyMs: 0, output: '', error: `agent binary not found or unsafe (${spec.bin})` });
+  const { args, stdin } = spec.oneShot(prompt, opts.model || undefined, { profile: opts.profile, allowYolo: opts.allowYolo });
   const timeoutMs = opts.timeoutMs ?? 120000;
   const maxChars = opts.maxChars ?? 4000;
   // child env: allow-list only + HOME pinned to the real agent home (see childEnv).
@@ -353,11 +396,12 @@ export function runLocalAgent(
   return new Promise((resolve) => {
     let cwd: string | undefined;
     const cleanup = (): void => { if (cwd) { try { rmSync(cwd, { recursive: true, force: true }); } catch { /* noop */ } cwd = undefined; } };
-    // stdin:'ignore' so the agent doesn't stall waiting on piped input (e.g. `claude -p`'s 3s stdin wait).
+    // claude/codex read the prompt from stdin (written and closed below, so neither waits for EOF);
+    // hermes gets stdin:'ignore'. The prompt never sits in argv where it could be parsed as a flag.
     let child: ReturnType<typeof spawn>;
     try {
       cwd = scratchDir();
-      child = spawn(spec.bin, args, { env, cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+      child = spawn(binPath, args, { env, cwd, stdio: [stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
     } catch (e) {
       // e.g. ERR_INVALID_ARG_VALUE for a NUL byte in argv: settle, never throw out of the executor
       cleanup();
@@ -381,6 +425,10 @@ export function runLocalAgent(
       if (code === 0) finish({ ok: true, latencyMs, output });
       else finish({ ok: false, latencyMs, output, error: (errOut.trim() || `exited with code ${code}`).slice(0, 300), notes: scrubNotes(errOut) });
     });
+    if (stdin !== undefined && child.stdin) {
+      child.stdin.on('error', () => { /* the child may exit before reading: EPIPE is not our failure */ });
+      child.stdin.end(stdin);
+    }
   });
 }
 
@@ -405,6 +453,9 @@ export function localAgentChat(id: string, prompt: string, opts: { model?: strin
   // child env: provider keys stripped + HOME pinned to the real agent home (see childEnv).
   const env = childEnv();
   const model = opts.model && opts.model !== 'codex-default' && opts.model !== id ? opts.model : undefined;
+  if (model !== undefined && !isSafeModelName(model)) return Promise.reject(new Error('invalid model name'));
+  const binPath = resolveAgentBin(spec.bin);
+  if (!binPath) return Promise.reject(new Error(`agent binary not found or unsafe (${spec.bin})`));
   const timeoutMs = opts.timeoutMs ?? 240000;
 
   let args: string[];
@@ -420,7 +471,7 @@ export function localAgentChat(id: string, prompt: string, opts: { model?: strin
     outFile = join(workDir, 'reply.txt');
     args = ['exec', ...leastPrivilegeFlags('codex'), '--output-last-message', outFile, ...(model ? ['-m', model] : [])];
   } else { // hermes — takes the prompt as an arg
-    args = ['-z', prompt, ...(hermesYoloEnabled() ? ['--yolo'] : []), ...(model ? ['-m', model] : [])];
+    args = ['-z', hermesPromptArg(prompt), ...(hermesYoloEnabled() ? ['--yolo'] : []), ...(model ? ['-m', model] : [])];
     viaStdin = false;
   }
 
@@ -428,7 +479,7 @@ export function localAgentChat(id: string, prompt: string, opts: { model?: strin
   return new Promise((resolve, reject) => {
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(spec.bin, args, { env, cwd, stdio: [viaStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+      child = spawn(binPath, args, { env, cwd, stdio: [viaStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
     } catch (e) {
       cleanup();
       reject(new Error(`spawn failed (${(e as NodeJS.ErrnoException).code || 'error'})`));
@@ -450,7 +501,7 @@ export function localAgentChat(id: string, prompt: string, opts: { model?: strin
         else reject(new Error((errOut.trim() || content || `exited with code ${code}`).slice(0, 800)));
       });
     });
-    if (viaStdin && child.stdin) { child.stdin.write(prompt); child.stdin.end(); }
+    if (viaStdin && child.stdin) { child.stdin.on('error', () => { /* EPIPE if the child exits first */ }); child.stdin.end(prompt); }
   });
 }
 

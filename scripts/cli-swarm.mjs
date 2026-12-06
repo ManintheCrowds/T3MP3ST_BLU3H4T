@@ -148,12 +148,37 @@ async function triagePass(repo, project, confirmed, commit) {
 const CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
 const stripControl = (t) => String(t ?? '').replace(CONTROL_RE, '');
 
-function codexArgs(outFile, prompt, model) {
-  prompt = stripControl(prompt); // argv cannot carry NUL; drop all C0 controls at the spawn boundary
+// The prompt is NOT in argv: it goes to codex on stdin (codex exec reads stdin when no prompt argument
+// is given), so a prompt shaped like a flag can never be parsed as one. Model names are validated.
+const SAFE_MODEL_RE = /^[A-Za-z0-9._:/][A-Za-z0-9._:/-]{0,63}$/;
+function codexArgs(outFile, model) {
+  if (model !== undefined && model !== null && model !== '' && !SAFE_MODEL_RE.test(String(model))) throw Object.assign(new Error('invalid model name'), { code: 'EINVALIDMODEL' });
   const args = ['exec', '--skip-git-repo-check', '-c', 'approval_policy="never"', '--sandbox', 'read-only', '--color', 'never', '--output-last-message', outFile];
-  if (model) args.push('-m', model);
-  args.push(prompt);
+  if (model) args.push('-m', String(model));
   return args;
+}
+// stdin payload for a spawn: C0 controls (NUL included) dropped at the boundary
+const codexStdin = (prompt) => stripControl(prompt);
+
+// Resolve a binary to an absolute path from PATH: absolute PATH entries only, a regular executable file,
+// not world-writable (group-writable only for our own primary group), owned by us or root. A bare-name spawn would let PATH order pick the program.
+function resolveBin(bin, pathEnv = process.env.PATH || '') {
+  if (process.platform === 'win32') return bin;
+  const uid = typeof process.getuid === 'function' ? process.getuid() : -1;
+  const gid = typeof process.getgid === 'function' ? process.getgid() : -1;
+  for (const dir of pathEnv.split(':')) {
+    if (!dir || !path.isAbsolute(dir)) continue;
+    const full = path.join(dir, bin);
+    try {
+      const st = fs.statSync(full);
+      if (!st.isFile() || (st.mode & 0o002) !== 0) continue;
+      if ((st.mode & 0o020) !== 0 && st.gid !== gid) continue; // group-writable only for our own primary group
+      fs.accessSync(full, fs.constants.X_OK);
+      if (uid >= 0 && st.uid !== uid && st.uid !== 0) continue;
+      return full;
+    } catch {}
+  }
+  return undefined;
 }
 
 // ── the child env: an ALLOW-list, never a copy of ours. GITHUB_TOKEN, cloud keys and provider keys stay
@@ -190,13 +215,16 @@ function runCodexAsync(repo, prompt, { model, label, timeoutMs = 10 * 60 * 1000 
     }
     const rmOut = () => { try { fs.rmSync(outDir, { recursive: true, force: true }); } catch {} };
     const outFile = path.join(outDir, 'last.txt');
-    const args = codexArgs(outFile, prompt, model);
-    // stdin:'ignore' is critical — an open stdin pipe makes `codex exec` wait on an
-    // EOF that never arrives and hang to the timeout. spawnSync closes stdin for us;
-    // async spawn does not, so we must.
+    // The prompt goes on stdin, which is written and CLOSED right after spawn: an open stdin pipe would
+    // make `codex exec` wait on an EOF that never arrives and hang to the timeout.
     let child;
     try {
-      child = spawn('codex', args, { cwd: repo, env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+      const args = codexArgs(outFile, model);
+      const bin = resolveBin('codex');
+      if (!bin) throw Object.assign(new Error('codex not found or unsafe'), { code: 'ENOBIN' });
+      child = spawn(bin, args, { cwd: repo, env: childEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
+      child.stdin.on('error', () => {});
+      child.stdin.end(codexStdin(prompt));
     } catch (e) {
       // e.g. ERR_INVALID_ARG_VALUE: settle as a lost call, never crash the run
       rmOut();
@@ -427,9 +455,9 @@ async function selfTest() {
 
   // ── one argv builder: a salvage / requeue spawn can never run looser than a first attempt ──
   { const forbidden = /dangerously|yolo|danger-full-access|workspace-write|bypass|never-ask/i;
-    const first = codexArgs('/tmp/o', 'prompt', 'm').join(' ');
-    const salv = codexArgs('/tmp/o', concludePrompt('orig', 'part', 'note', 'timeout')).join(' ');
-    ok('argv: read-only sandbox + approval never, no bypass flags (first attempt and conclude pass)', [first, salv].every((a) => /--sandbox read-only/.test(a) && /approval_policy="never"/.test(a) && !forbidden.test(a.replace(/<<<[\s\S]*$/, '')))); }
+    const first = codexArgs('/tmp/o', 'm').join(' ');
+    const salv = codexArgs('/tmp/o').join(' '); // the conclude prompt itself travels on stdin
+    ok('argv: read-only sandbox + approval never, no bypass flags (first attempt and conclude pass)', [first, salv].every((a) => /--sandbox read-only/.test(a) && /approval_policy="never"/.test(a) && !forbidden.test(a))); }
 
   // ── salvage ──
   const parse = extractFindings;
@@ -490,10 +518,18 @@ async function selfTest() {
   { const m = { run: async () => { throw Object.assign(new Error('bad arg'), { code: 'ERR_INVALID_ARG_VALUE' }); } };
     const r = await runWithSalvage({ run: m.run, parse, prompt: 'P', label: 'l', timeoutMs: 1, salvageTimeoutMs: 1 });
     ok('M6: a runner that throws is a lost call (ok:false), not an exception', !r.ok && /spawn failed \(ERR_INVALID_ARG_VALUE\)/.test(r.error)); }
-  ok('M6: codexArgs drops NUL and other C0 controls from the prompt', !codexArgs('/tmp/o', 'a\u0000b\u0007c\nd').some((x) => /[\u0000\u0007]/.test(x)) && codexArgs('/tmp/o', 'a\u0000b').at(-1) === 'ab');
+  ok('M6: the stdin prompt drops NUL and other C0 controls', codexStdin('a\u0000b\u0007c\nd') === 'abc\nd');
+  ok('S11: codexArgs never carries the prompt, so a flag-shaped prompt cannot become a flag', !codexArgs('/tmp/o').includes('--dangerously-bypass-approvals-and-sandbox') && codexArgs('/tmp/o').at(-1) === '/tmp/o');
+  ok('S11: a model shaped like a flag is refused', (() => { try { codexArgs('/tmp/o', '-c'); return false; } catch (e) { return e.code === 'EINVALIDMODEL'; } })() && codexArgs('/tmp/o', 'gpt-x.1').at(-1) === 'gpt-x.1');
+  { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-bin-'));
+    fs.writeFileSync(path.join(d, 'okbin'), '#!/bin/sh\n'); fs.chmodSync(path.join(d, 'okbin'), 0o755);
+    fs.writeFileSync(path.join(d, 'wwbin'), '#!/bin/sh\n'); fs.chmodSync(path.join(d, 'wwbin'), 0o777);
+    ok('S11: resolveBin returns an absolute path, skips relative PATH entries and refuses a world-writable binary',
+      process.platform === 'win32' || (resolveBin('okbin', `.:${d}`) === path.join(d, 'okbin') && resolveBin('wwbin', d) === undefined && resolveBin('okbin', '.') === undefined));
+    fs.rmSync(d, { recursive: true, force: true }); }
   { const e = childEnv({ PATH: '/bin', HOME: '/h', LC_ALL: 'C', GITHUB_TOKEN: 'PLACEHOLDER-gh', AWS_SECRET_ACCESS_KEY: 'PLACEHOLDER-aws', OPENAI_API_KEY: 'PLACEHOLDER-oa', FAKE_X: '1', T3MP3ST_AGENT_ENV_ALLOW: 'FAKE_X,OPENAI_API_KEY' });
     ok('M3: child env is an allow-list (no GITHUB_TOKEN / AWS / provider keys; PATH, HOME, LC_* and opted-in names kept)', !('GITHUB_TOKEN' in e) && !('AWS_SECRET_ACCESS_KEY' in e) && !('OPENAI_API_KEY' in e) && e.PATH === '/bin' && e.HOME === '/h' && e.LC_ALL === 'C' && e.FAKE_X === '1'); }
-  ok('M3: codexArgs keeps the read-only sandbox and approval never', (() => { const a = codexArgs('/tmp/o', 'p'); return a[a.indexOf('--sandbox') + 1] === 'read-only' && a.includes('approval_policy="never"') && !a.some((x) => /danger|bypass|full-auto|yolo/.test(x)); })());
+  ok('M3: codexArgs keeps the read-only sandbox and approval never', (() => { const a = codexArgs('/tmp/o'); return a[a.indexOf('--sandbox') + 1] === 'read-only' && a.includes('approval_policy="never"') && !a.some((x) => /danger|bypass|full-auto|yolo/.test(x)); })());
   ok('scrub: credential shapes are redacted and only the tail is kept', (() => { const t = scrubText('Authorization: Bearer abcdef1234567890 sk-PLACEHOLDER000000000 api_key=PLACEHOLDER ' + 'z'.repeat(20)); return !/abcdef1234567890|sk-PLACEHOLDER|=PLACEHOLDER/.test(t) && t.includes('[redacted]') && scrubText('a'.repeat(50) + 'END', 10).length === 10; })());
 
   // ── salvaged claims must quote real code ──
@@ -751,4 +787,4 @@ function extractObjects(text) {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) main();
 
-export { LENSES, childEnv, makeFence, verdictExitCode, codexArgs, pool, runWithSalvage, concludePrompt, continuationPrompt, quoteInRepo, scrubText, lensPriority, vetPriority, specialistPrompt, skepticPrompt, triagePrompt, triagePass, renderBoard, dedupKey, extractObjects, inScope, isRateLimited };
+export { LENSES, childEnv, resolveBin, codexStdin, makeFence, verdictExitCode, codexArgs, pool, runWithSalvage, concludePrompt, continuationPrompt, quoteInRepo, scrubText, lensPriority, vetPriority, specialistPrompt, skepticPrompt, triagePrompt, triagePass, renderBoard, dedupKey, extractObjects, inScope, isRateLimited };
