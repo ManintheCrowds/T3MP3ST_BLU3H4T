@@ -4,7 +4,7 @@
  *
  * Loading validates every line and fails closed on anything malformed,
  * except an unterminated final line, which is what a crash mid-append
- * leaves behind and is skipped.
+ * leaves behind: it is ignored on load and cut before the next append.
  */
 
 import { promises as fs } from 'node:fs';
@@ -158,6 +158,8 @@ export class MemoryBoardStore implements BoardStore {
 }
 
 export class JsonlBoardStore implements BoardStore {
+  #tailChecked = false;
+
   constructor(readonly path: string) {
     if (!path) throw new BoardStoreError('journal path is required');
   }
@@ -169,9 +171,43 @@ export class JsonlBoardStore implements BoardStore {
       if (Buffer.byteLength(line) > MAX_JOURNAL_LINE_BYTES) throw new BoardStoreError('event too large for the journal');
       return `${line}\n`;
     });
+    if (!this.#tailChecked) {
+      await this.#repairTail();
+      this.#tailChecked = true;
+    }
     const handle = await fs.open(this.path, 'a', 0o600);
     try {
       await handle.appendFile(lines.join(''), 'utf8');
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  }
+
+  /**
+   * A crash mid-append can leave a last line with no newline. It was never
+   * acknowledged, and appending after it would weld the next event onto it
+   * and corrupt both. Before the first append, cut the file back to its
+   * last newline.
+   */
+  async #repairTail(): Promise<void> {
+    let handle;
+    try {
+      handle = await fs.open(this.path, 'r+');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw err;
+    }
+    try {
+      const { size } = await handle.stat();
+      if (size === 0) return;
+      const window = Math.min(size, MAX_JOURNAL_LINE_BYTES + 1);
+      const buffer = Buffer.alloc(window);
+      await handle.read(buffer, 0, window, size - window);
+      if (buffer[window - 1] === 0x0a) return;
+      const lastNewline = buffer.lastIndexOf(0x0a);
+      if (lastNewline === -1 && window < size) throw new BoardStoreError('journal tail is too large to repair');
+      await handle.truncate(lastNewline === -1 ? 0 : size - window + lastNewline + 1);
       await handle.sync();
     } finally {
       await handle.close();
@@ -187,19 +223,14 @@ export class JsonlBoardStore implements BoardStore {
       throw err;
     }
     const lines = raw.split('\n');
-    const unterminated = lines.pop() ?? '';
+    // Whatever follows the last newline was never acknowledged (a crash
+    // mid-append). It is ignored here and cut before the next append.
+    lines.pop();
     const events: BoardEvent[] = [];
     lines.forEach((line, index) => {
       if (line.trim() === '') return;
       events.push(parseLine(line, index + 1));
     });
-    if (unterminated.trim() !== '') {
-      try {
-        events.push(parseLine(unterminated, lines.length + 1));
-      } catch {
-        // A crash mid-append leaves a partial last line. Skip it; it was never acknowledged.
-      }
-    }
     return events;
   }
 }
