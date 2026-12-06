@@ -6,7 +6,7 @@ import { describe, it, expect } from 'vitest';
 import { mkdtempSync, writeFileSync, chmodSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { WorkerPool, createGovernedAdmit, makeFence } from '../agent/local-agents.js';
+import { WorkerPool, createGovernedAdmit, makeFence, runLocalAgent } from '../agent/local-agents.js';
 import { RiskTierGate } from '../governance/risk-tiers.js';
 import { HITLGateManager } from '../governance/hitl.js';
 import type { AgentDetection, AgentRunResult, LocalAgentId, PoolTask, WorkerPoolDeps } from '../agent/local-agents.js';
@@ -226,6 +226,45 @@ describe('WorkerPool — admit gate', () => {
     expect(quick.outcome).toBe('ok');
     approve();
     expect((await slow).outcome).toBe('ok');
+  });
+});
+
+describe('WorkerPool — spawn errors always settle (TW #10 M6)', () => {
+  it('a runner that throws settles submit() as failed, with no unhandled rejection, and the pool stays usable', async () => {
+    const unhandled: unknown[] = [];
+    const h = (e: unknown): void => { unhandled.push(e); };
+    process.on('unhandledRejection', h);
+    try {
+      let n = 0;
+      const f = fakeRunner(() => { if (n++ === 0) throw Object.assign(new Error('bad'), { code: 'ERR_INVALID_ARG_VALUE' }); return { ok: true, latencyMs: 1, output: 'fine' }; });
+      const pool = new WorkerPool({ admit: () => ({ allow: true }), deps: { run: f.run, detect: detectAll(['claude']) } });
+      const r = await pool.submit(task('a'));
+      expect(r.outcome).toBe('failed');
+      expect(r.error).toBe('spawn failed (ERR_INVALID_ARG_VALUE)');
+      expect((await pool.submit(task('b'))).outcome).toBe('ok');
+      await pool.idle();
+      await sleep(20);
+      expect(unhandled).toHaveLength(0);
+    } finally { process.off('unhandledRejection', h); }
+  });
+
+  it('a runner returning garbage settles as failed', async () => {
+    const pool = new WorkerPool({ admit: () => ({ allow: true }), deps: { run: async () => undefined as unknown as AgentRunResult, detect: detectAll(['claude']) } });
+    expect((await pool.submit(task('a'))).outcome).toBe('failed');
+  });
+
+  it('NUL and other controls in captured output never reach the next prompt or the notes', async () => {
+    const f = fakeRunner((c) => (c.prompt.startsWith('p-') ? { ok: false, latencyMs: 1, output: 'part\u0000ial\u0007', error: 'timed out', timedOut: true, notes: 'no\u0000te' } : { ok: true, latencyMs: 1, output: '[]' }));
+    const pool = new WorkerPool({ admit: () => ({ allow: true }), deps: { run: f.run, detect: detectAll(['claude']) } });
+    const r = await pool.submit(task('t', { validate: (s) => s.startsWith('[') }));
+    expect(f.calls[1].prompt).not.toMatch(/[\u0000\u0007]/);
+    expect(r.salvage?.partial).toBe('partial');
+    expect(r.notes).toBe('note');
+  });
+
+  it.skipIf(process.platform === 'win32')('real runLocalAgent with a NUL in the prompt resolves with an error instead of throwing', async () => {
+    const r = await runLocalAgent('hermes', 'x\u0000y', { timeoutMs: 500 });
+    expect(r.ok).toBe(false);
   });
 });
 

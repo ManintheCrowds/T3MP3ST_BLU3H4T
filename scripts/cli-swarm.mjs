@@ -144,7 +144,12 @@ async function triagePass(repo, project, confirmed, commit) {
 // ── the ONE place the codex argv is built: read-only sandbox, never an approval bypass ──
 // Every spawn (specialist, requeue, salvage conclude pass, skeptic, triage) goes through this, so a
 // salvaged or requeued task can never run with looser flags than a first attempt.
+// eslint-disable-next-line no-control-regex
+const CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
+const stripControl = (t) => String(t ?? '').replace(CONTROL_RE, '');
+
 function codexArgs(outFile, prompt, model) {
+  prompt = stripControl(prompt); // argv cannot carry NUL; drop all C0 controls at the spawn boundary
   const args = ['exec', '--skip-git-repo-check', '-c', 'approval_policy="never"', '--sandbox', 'read-only', '--color', 'never', '--output-last-message', outFile];
   if (model) args.push('-m', model);
   args.push(prompt);
@@ -160,7 +165,13 @@ function runCodexAsync(repo, prompt, { model, label, timeoutMs = 10 * 60 * 1000 
     // stdin:'ignore' is critical — an open stdin pipe makes `codex exec` wait on an
     // EOF that never arrives and hang to the timeout. spawnSync closes stdin for us;
     // async spawn does not, so we must.
-    const child = spawn('codex', args, { cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] });
+    let child;
+    try {
+      child = spawn('codex', args, { cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e) {
+      // e.g. ERR_INVALID_ARG_VALUE: settle as a lost call, never crash the run
+      return resolve({ ok: false, text: '', error: `spawn failed (${e?.code || 'error'})`, label });
+    }
     let stdout = '', stderr = '';
     let killed = false;
     const timer = setTimeout(() => { killed = true; try { child.kill('SIGKILL'); } catch {} }, timeoutMs);
@@ -200,7 +211,7 @@ const SALVAGE_CAP = 6000;
 
 // best-effort scrub of obvious credential shapes in captured agent text, then keep only the tail
 function scrubText(text, max = SALVAGE_CAP) {
-  return String(text || '')
+  return stripControl(String(text || ''))
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [redacted]')
     .replace(/\b(sk|pk|ghp|gho|xox[abp])[-_][A-Za-z0-9_-]{12,}/g, '[redacted]')
     .replace(/\b([A-Za-z0-9_]*(?:key|token|secret|passw(?:or)?d)[A-Za-z0-9_]*)\s*[=:]\s*\S+/gi, '$1=[redacted]')
@@ -261,7 +272,9 @@ function continuationPrompt(prompt, partial, notes, kind) {
  *   ok:false                 lost (rate limit, spawn error, or still unrecoverable after maxAttempts)
  * A rate-limit reply is never salvaged or retried: it is an error message, not partial work.
  */
-async function runWithSalvage({ run, parse, prompt, label, timeoutMs, salvageTimeoutMs, maxAttempts = 1 }) {
+async function runWithSalvage({ run: rawRun, parse, prompt, label, timeoutMs, salvageTimeoutMs, maxAttempts = 1 }) {
+  // a runner that throws is a lost call, never an exception that takes the whole swarm down
+  const run = async (p, o) => { try { return (await rawRun(p, o)) || { ok: false, text: '', error: 'no result' }; } catch (e) { return { ok: false, text: '', error: `spawn failed (${e?.code || 'error'})` }; } };
   let carriedPartial = '', carriedNotes = '', lastKind = 'timeout', lastError = 'failed';
   const attemptsMax = Math.min(5, Math.max(1, maxAttempts | 0));
   for (let attempt = 1; attempt <= attemptsMax; attempt++) {
@@ -443,6 +456,10 @@ async function selfTest() {
     await runWithSalvage({ run: m3.run, parse, prompt: 'P', label: 'l', timeoutMs: 1, salvageTimeoutMs: 1 });
     ok('requeue: default is a single attempt (no retry)', m3.calls.filter((c) => !/:salvage$/.test(c.label)).length === 1); }
   ok('exit code: CLEAN_PARTIAL is 5, INVALID 4, CLEAN/FINDINGS 0, unknown never 0', verdictExitCode('CLEAN_PARTIAL') === 5 && verdictExitCode('INVALID_DEGRADED') === 4 && verdictExitCode('CLEAN') === 0 && verdictExitCode('FINDINGS') === 0 && verdictExitCode('constructor') === 4 && verdictExitCode(undefined) === 4);
+  { const m = { run: async () => { throw Object.assign(new Error('bad arg'), { code: 'ERR_INVALID_ARG_VALUE' }); } };
+    const r = await runWithSalvage({ run: m.run, parse, prompt: 'P', label: 'l', timeoutMs: 1, salvageTimeoutMs: 1 });
+    ok('M6: a runner that throws is a lost call (ok:false), not an exception', !r.ok && /spawn failed \(ERR_INVALID_ARG_VALUE\)/.test(r.error)); }
+  ok('M6: codexArgs drops NUL and other C0 controls from the prompt', !codexArgs('/tmp/o', 'a\u0000b\u0007c\nd').some((x) => /[\u0000\u0007]/.test(x)) && codexArgs('/tmp/o', 'a\u0000b').at(-1) === 'ab');
   ok('scrub: credential shapes are redacted and only the tail is kept', (() => { const t = scrubText('Authorization: Bearer abcdef1234567890 sk-PLACEHOLDER000000000 api_key=PLACEHOLDER ' + 'z'.repeat(20)); return !/abcdef1234567890|sk-PLACEHOLDER|=PLACEHOLDER/.test(t) && t.includes('[redacted]') && scrubText('a'.repeat(50) + 'END', 10).length === 10; })());
 
   // ── salvaged claims must quote real code ──
@@ -504,6 +521,9 @@ async function main() {
   let dryRounds = 0;
   let backendCalls = 0, backendFails = 0, rateLimited = false; // distinguish a real clean from a degraded/rate-limited non-run
 
+  // anything unexpected inside the rounds is caught so the transcript of the work so far is still written
+  let fatal = null;
+  try {
   for (let round = 1; round <= maxRounds; round++) {
     if (overBudget()) { console.log(`  ⏱  budget reached — stopping before round ${round}.`); break; }
     console.log(`\n──────── ROUND ${round}/${maxRounds}  (${now()}) ────────`);
@@ -599,10 +619,14 @@ async function main() {
     else if (newSignal === 0) { dryRounds++; if (dryRounds >= 2) { console.log(`  ◇ two dry rounds — the surface is exhausted. Stopping early.`); break; } }
     else dryRounds = 0;
   }
+  } catch (e) {
+    fatal = String(e?.code || e?.name || 'error').replace(/[^A-Za-z0-9_]/g, '').slice(0, 40) || 'error';
+    console.log(`  ⛔ swarm loop aborted (${fatal}); writing the transcript of the work done so far.`);
+  }
 
   // ── precision triage: cluster by root cause + classify (the overclaim gate) ──
   let triage = null;
-  if (state.confirmed.length && args.triage !== 'false') {
+  if (!fatal && state.confirmed.length && args.triage !== 'false') {
     console.log(`\n──────── TRIAGE (${now()}) — clustering ${state.confirmed.length} survivors by root cause + classifying ────────`);
     triage = await triagePass(repo, project, state.confirmed, commit);
     if (triage) {
@@ -623,9 +647,9 @@ async function main() {
   // INVALID only when failures DOMINATE (the assessment didn't meaningfully run). A few
   // rate-limited calls in an otherwise-complete run = partial coverage, NOT invalid —
   // over-flagging a substantially-complete run as "didn't execute" is its own false signal.
-  const degraded = backendCalls > 0 && backendFails / backendCalls >= 0.5;
+  const degraded = !!fatal || (backendCalls > 0 && backendFails / backendCalls >= 0.5);
   const partial = rateLimited && !degraded;
-  transcript.backend = { calls: backendCalls, fails: backendFails, rateLimited };
+  transcript.backend = { calls: backendCalls, fails: backendFails, rateLimited, ...(fatal ? { fatal } : {}) };
   transcript.pool = { ...poolStats, partialLenses: [...partialLenses], taskTimeoutMin: taskTimeoutMs / 60000, maxAttempts };
   // a sweep with ANY lost specialist call (timeout, unparseable, rate limit, spawn error) or any salvaged
   // answer is incomplete: it can never be called a plain CLEAN

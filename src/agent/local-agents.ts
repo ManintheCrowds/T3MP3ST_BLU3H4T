@@ -245,9 +245,15 @@ export interface AgentRunResult {
 
 const NOTES_MAX_CHARS = 2000;
 
+/** Remove C0 control characters (except tab, newline, carriage return) and DEL. NUL cannot reach argv or a prompt. */
+export function stripControl(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return String(text ?? '').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
+}
+
 /** Best-effort scrub of obvious credential shapes, then keep only the tail. Never trusted as a full redactor. */
 export function scrubNotes(text: string, maxChars = NOTES_MAX_CHARS): string {
-  return String(text || '')
+  return stripControl(String(text || ''))
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [redacted]')
     .replace(/\b(sk|pk|ghp|gho|xox[abp])[-_][A-Za-z0-9_-]{12,}/g, '[redacted]')
     .replace(/\b([A-Za-z0-9_]*(?:key|token|secret|passw(?:or)?d)[A-Za-z0-9_]*)\s*[=:]\s*\S+/gi, '$1=[redacted]')
@@ -280,7 +286,14 @@ export function runLocalAgent(
   const env = childEnv();
   return new Promise((resolve) => {
     // stdin:'ignore' so the agent doesn't stall waiting on piped input (e.g. `claude -p`'s 3s stdin wait).
-    const child = spawn(spec.bin, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(spec.bin, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e) {
+      // e.g. ERR_INVALID_ARG_VALUE for a NUL byte in argv: settle, never throw out of the executor
+      resolve({ ok: false, latencyMs: Date.now() - t0, output: '', error: `spawn failed (${(e as NodeJS.ErrnoException).code || 'error'})` });
+      return;
+    }
     let out = '';
     let errOut = '';
     let done = false;
@@ -341,7 +354,14 @@ export function localAgentChat(id: string, prompt: string, opts: { model?: strin
 
   const cleanup = () => { if (workDir) { try { rmSync(workDir, { recursive: true, force: true }); } catch { /* noop */ } } };
   return new Promise((resolve, reject) => {
-    const child = spawn(spec.bin, args, { env, stdio: [viaStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(spec.bin, args, { env, stdio: [viaStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+    } catch (e) {
+      cleanup();
+      reject(new Error(`spawn failed (${(e as NodeJS.ErrnoException).code || 'error'})`));
+      return;
+    }
     let out = '';
     let errOut = '';
     let done = false;
@@ -513,6 +533,8 @@ interface PoolEntry {
   prompt?: string;
   /** salvage report of the last stopped attempt, kept for the final result */
   lastSalvage?: SalvageReport;
+  /** set once the caller's promise has been resolved; a settled entry never runs again */
+  settled?: boolean;
 }
 
 const POOL_MAX_ATTEMPTS = 5;
@@ -672,6 +694,7 @@ export class WorkerPool {
 
   protected pump(): void {
     for (const entry of this.ordered()) {
+      if (entry.settled) { this.pending = this.pending.filter((e) => e !== entry); continue; }
       if (this.running >= this.concurrency) break;
       const pick = this.pickAgent(entry.task);
       if (pick === 'none') {
@@ -684,7 +707,11 @@ export class WorkerPool {
       this.pending = this.pending.filter((e) => e !== entry);
       this.running++;
       this.agentRunning.set(pick, (this.agentRunning.get(pick) ?? 0) + 1);
-      void this.execute(entry, pick).finally(() => {
+      void this.execute(entry, pick).catch(() => {
+        // last line of defence: an unexpected throw settles the task instead of hanging submit()
+        this.pending = this.pending.filter((e) => e !== entry);
+        this.finish(entry, { outcome: 'failed', agent: pick, output: '', error: 'internal pool error' });
+      }).finally(() => {
         this.running--;
         this.agentRunning.set(pick, (this.agentRunning.get(pick) ?? 1) - 1);
         this.pump();
@@ -695,6 +722,8 @@ export class WorkerPool {
   }
 
   protected finish(entry: PoolEntry, r: Omit<PoolTaskResult, 'id' | 'attempts' | 'durationMs' | 'history'> & { attempts?: number }): void {
+    if (entry.settled) return;
+    entry.settled = true;
     entry.resolve({
       id: entry.task.id,
       attempts: r.attempts ?? entry.attempt,
@@ -721,6 +750,17 @@ export class WorkerPool {
     }
   }
 
+  /** deps.run that can never throw or return garbage: a spawn error becomes a failed result */
+  protected async safeRun(agent: LocalAgentId, prompt: string, opts: { model?: string; timeoutMs?: number; maxChars?: number }): Promise<AgentRunResult> {
+    try {
+      const r = await this.deps.run(agent, prompt, opts);
+      if (!r || typeof r !== 'object') return { ok: false, latencyMs: 0, output: '', error: 'runner returned no result' };
+      return { ...r, output: stripControl(typeof r.output === 'string' ? r.output : ''), notes: r.notes === undefined ? undefined : stripControl(String(r.notes)) };
+    } catch (e) {
+      return { ok: false, latencyMs: 0, output: '', error: `spawn failed (${(e as NodeJS.ErrnoException)?.code || 'error'})` };
+    }
+  }
+
   protected noteAgentResult(agent: LocalAgentId, hardFailure: boolean): void {
     if (!hardFailure) { this.failStreak.set(agent, 0); return; }
     const n = (this.failStreak.get(agent) ?? 0) + 1;
@@ -739,7 +779,7 @@ export class WorkerPool {
     const baseTimeout = task.timeoutMs ?? this.defaultTimeoutMs;
     const timeoutMs = clampTimeout(baseTimeout * Math.pow(this.requeueTimeoutFactor, entry.attempt - 1));
     const t0 = Date.now();
-    const r = await this.deps.run(agent, entry.prompt ?? task.prompt, { model: task.model, timeoutMs, maxChars: task.maxChars });
+    const r = await this.safeRun(agent, entry.prompt ?? task.prompt, { model: task.model, timeoutMs, maxChars: task.maxChars });
     const durationMs = Date.now() - t0;
     const record = (outcome: PoolAttemptRecord['outcome']): void => {
       entry.history.push({ attempt: entry.attempt, stage, agent, outcome, durationMs });
@@ -824,7 +864,7 @@ export class WorkerPool {
     const ctx: SalvageContext = { task, kind, partial, notes };
     const prompt = (this.salvageOpts.buildPrompt ?? defaultConcludePrompt)(ctx);
     const t0 = Date.now();
-    const r = await this.deps.run(agent, prompt, {
+    const r = await this.safeRun(agent, prompt, {
       model: task.model,
       timeoutMs: clampTimeout(this.salvageOpts.concludeTimeoutMs ?? 30000),
       maxChars: task.maxChars,

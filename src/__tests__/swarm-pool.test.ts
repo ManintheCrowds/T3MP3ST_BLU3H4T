@@ -31,6 +31,7 @@ case "$last" in
      case "$FAKE_INJECTION" in
        hang) echo "partial: eval(userInput) in lib/a.js"; echo "looked at lib/a.js" >&2; exec sleep 30 ;;
        hang-silent) exec sleep 30 ;;
+       hang-nul) printf 'partial \\000 binary-ish\\n'; exec sleep 30 ;;
        *) reply "$FAKE_INJECTION_REPLY"; exit 0 ;;
      esac ;;
   *'specialist "Crypto / secrets"'*) reply '[]'; exit 0 ;;
@@ -113,6 +114,16 @@ describe.skipIf(!posix)('cli-swarm worker pool with a fake codex', () => {
     expect(r.out).not.toMatch(/✅ CLEAN —/);
     expect(r.transcript.clean_lenses).not.toContain('Path traversal');
     expect(r.status).toBe(5);
+  });
+
+  it('NUL bytes in partial output and in a lead title never crash the run; the transcript is written (TW #10 M6)', () => {
+    const lead = JSON.stringify([{ title: 'lead\u0000with nul', file: 'lib/a.js', line: 2, cwe: 'CWE-95', severity: 'low', confidence: 'low', summary: 's', reachability: 'r', exact_code: 'return eval(userInput);', status: 'lead' }]);
+    const r = swarm({ FAKE_INJECTION: 'hang-nul', FAKE_CONCLUDE: lead }, ['--rounds', '2']);
+    expect(r.transcript).not.toBeNull();
+    expect(r.transcript.rounds.length).toBe(2);
+    expect(r.transcript.open_leads).toHaveLength(1);
+    expect(r.out).not.toMatch(/ERR_INVALID_ARG_VALUE/);
+    expect([0, 5]).toContain(r.status);
   });
 
   it('a normal run is unchanged: no salvage, a real finding, exit 0', () => {
