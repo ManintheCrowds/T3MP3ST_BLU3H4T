@@ -242,6 +242,26 @@ describe.skipIf(!posix)('cli-swarm worker pool with a fake codex', () => {
     expect(r.status).toBe(0);
   });
 
+  it('a lens lost in round 1 runs first in round 2, ahead of lenses earlier in the list (Auditor #10 r2 L5, W21/W37/W38)', () => {
+    const log = join(root, `promptlog-${Math.random().toString(36).slice(2)}`);
+    // path-traversal crashes (a lost call) in both rounds; injection answers []. concurrency 1 makes the start order observable
+    const r = swarm({ FAKE_INJECTION: 'json', FAKE_INJECTION_REPLY: '[]', FAKE_RL: 'crash', FAKE_PROMPTLOG: log },
+      ['--rounds', '2', '--concurrency', '1', '--lenses', 'injection,path-traversal']);
+    const order = readFileSync(log, 'utf8').split('=====END=====').map((b) => /specialist "([^"]+)"/.exec(b)?.[1]).filter(Boolean);
+    expect(order).toEqual(['Injection', 'Path traversal', 'Path traversal', 'Injection']);
+    expect(r.transcript.rounds).toHaveLength(2);
+    expect(r.status).toBe(4); // one of two lenses never finished: INVALID_DEGRADED, never clean
+  });
+
+  it('control: with no lens lost, round 2 puts the lens holding a finding first, then the rest in list order', () => {
+    const log = join(root, `promptlog-${Math.random().toString(36).slice(2)}`);
+    // a finding keeps the swarm going to round 2 without a lost lens
+    swarm({ FAKE_INJECTION: 'json', FAKE_INJECTION_REPLY: finding('return eval(userInput);'), FAKE_PROMPTLOG: log },
+      ['--rounds', '2', '--concurrency', '1', '--lenses', 'injection,path-traversal']);
+    const order = readFileSync(log, 'utf8').split('=====END=====').map((b) => /specialist "([^"]+)"/.exec(b)?.[1]).filter(Boolean);
+    expect(order).toEqual(['Injection', 'Path traversal', 'Injection', 'Path traversal']);
+  });
+
   it('an unknown, empty or bare --lenses value exits 2 and never prints CLEAN (Auditor #10 r2 L4)', () => {
     for (const bad of [['--lenses', 'bogus'], ['--lenses', 'injection,bogus'], ['--lenses', ''], ['--lenses', ','], ['--lenses']]) {
       const r = spawnSync(process.execPath, [SCRIPT, '--repo', repo, '--rounds', '1', ...bad], { env: { ...process.env, PATH: `${bin}:${savedPath}` }, encoding: 'utf8', timeout: 20000 });
