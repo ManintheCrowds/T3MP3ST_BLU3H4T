@@ -5,7 +5,7 @@
  * Placeholder hosts only (.invalid, RFC 5737 documentation addresses).
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { WorkerPool, createGovernedAdmit, extractPromptTargets, assessWork, approvalText, spawnDigest, poolScopeCheck } from '../agent/local-agents.js';
+import { WorkerPool, createGovernedAdmit, extractPromptTargets, assessWork, approvalText, spawnDigest, poolScopeCheck, POOL_PROMPT_MAX_CHARS } from '../agent/local-agents.js';
 import { RiskTierGate } from '../governance/risk-tiers.js';
 import { HITLGateManager } from '../governance/hitl.js';
 import type { AgentDetection, LocalAgentId, PoolTask, WorkerPoolDeps } from '../agent/local-agents.js';
@@ -265,5 +265,28 @@ describe('scope bypass shapes at admit (TW #10 S1, shared with #9)', () => {
   // outlive the fix: when it trips, change `it.fails` to `it`. (A bare skip would stay green forever.)
   it.fails('pending #9 M8: poolScopeCheck itself rejects whitespace, separators, substitutions and userinfo', () => {
     for (const [scope, target] of SHAPES) expect(poolScopeCheck(new RiskTierGate([scope]), target)).toBe(false);
+  });
+});
+
+describe('prompt size and scan cost (TW #10 r2 N-3)', () => {
+  // runs that made the URL-scheme pattern quadratic: 100 KB took about 5 s
+  const SHAPES = ['a-', 'a.', 'a1-', 'ab.cd.', 'a.b-', 'a_', 'http://a.', 'a:', '1.1.1.', 'ab-ab.'];
+  const best = (f: () => unknown): number => { let b = Infinity; for (let i = 0; i < 3; i++) { const t0 = performance.now(); f(); b = Math.min(b, performance.now() - t0); } return b; };
+
+  it.each(SHAPES)('extractPromptTargets and assessWork over %j at the size cap stay under 100 ms', (u) => {
+    const text = u.repeat(Math.ceil(POOL_PROMPT_MAX_CHARS / u.length)).slice(0, POOL_PROMPT_MAX_CHARS);
+    const gate = new RiskTierGate(['.example.invalid']);
+    expect(best(() => extractPromptTargets(text))).toBeLessThan(100);
+    expect(best(() => assessWork(gate, { task: { id: 't', prompt: text, work: { tool: 'dns_lookup', target: 'a.example.invalid' } }, prompt: text }))).toBeLessThan(100);
+  });
+
+  it('submit() rejects a prompt over the cap as INVALID_TASK before admit, and accepts one at the cap', async () => {
+    let admits = 0;
+    const pool = new WorkerPool({ admit: () => { admits++; return { allow: true }; }, deps: { run: async () => ({ ok: true, latencyMs: 1, output: 'o' }), detect } });
+    const over = await pool.submit({ id: 'big', prompt: 'x'.repeat(POOL_PROMPT_MAX_CHARS + 1) });
+    expect(over.outcome).toBe('rejected');
+    expect(over.reason).toMatch(/^INVALID_TASK: prompt must be a string of at most 262144 characters/);
+    expect(admits).toBe(0);
+    expect((await pool.submit({ id: 'edge', prompt: 'x'.repeat(POOL_PROMPT_MAX_CHARS) })).outcome).toBe('ok');
   });
 });

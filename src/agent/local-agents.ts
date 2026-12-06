@@ -686,10 +686,14 @@ const deepFreeze = <T>(v: T): T => {
  * Copy every field of a task ONCE (a getter cannot answer differently later) into a deep-frozen snapshot.
  * Throws on a task that cannot be snapshotted (prompt not a string, meta not cloneable).
  */
+/** Longest task prompt submit() accepts (the admit scans it, and a conclude prompt carries it whole). */
+export const POOL_PROMPT_MAX_CHARS = 262_144;
+
 export function snapshotTask(task: PoolTask): Readonly<PoolTask> {
   if (!task || typeof task !== 'object') throw new Error('task is not an object');
   const { id, prompt, priority, timeoutMs, agent, model, maxChars, validate, meta, maxAttempts, salvage, work } = task;
   if (typeof prompt !== 'string') throw new Error('task prompt is not a string');
+  if (prompt.length > POOL_PROMPT_MAX_CHARS) throw new Error('task prompt is too long');
   const snap: PoolTask = { id: String(id), prompt };
   // a number that is given must be a finite number (NaN would make the priority sort inconsistent and a
   // NaN timeout an instant kill); positive where a duration or size is meant
@@ -948,7 +952,7 @@ export class WorkerPool {
     let snap: Readonly<PoolTask>;
     try { snap = snapshotTask(task); } catch {
       const id = (() => { try { return String(task?.id); } catch { return 'unknown'; } })();
-      return Promise.resolve({ id, outcome: 'rejected', attempts: 0, output: '', reason: 'INVALID_TASK: prompt must be a string, numbers finite (timeouts and sizes positive), meta cloneable', durationMs: 0, history: [] });
+      return Promise.resolve({ id, outcome: 'rejected', attempts: 0, output: '', reason: `INVALID_TASK: prompt must be a string of at most ${POOL_PROMPT_MAX_CHARS} characters, numbers finite (timeouts and sizes positive), meta cloneable`, durationMs: 0, history: [] });
     }
     // bounded queue: requeues of running work are not counted here (they replace a running slot)
     if (this.pending.length + this.submitting >= this.maxQueue) {
@@ -1340,7 +1344,7 @@ const FILE_EXTS = new Set(['js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'py', 'rb', '
 export function extractPromptTargets(prompt: string): string[] {
   const out = new Set<string>();
   const text = String(prompt ?? '');
-  for (const m of text.matchAll(/\b[a-z][a-z0-9+.-]*:\/\/([^\s/?#'"<>`]+)/gi)) {
+  for (const m of text.matchAll(/\b[a-z][a-z0-9+.-]{0,31}:\/\/([^\s/?#'"<>`]{1,512})/gi)) {
     const host = m[1].replace(/^.*@/, '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
     if (host) out.add(host.toLowerCase());
   }
