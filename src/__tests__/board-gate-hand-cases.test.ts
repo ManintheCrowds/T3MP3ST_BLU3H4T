@@ -16,6 +16,7 @@ import { SCPClient } from '../governance/scp-client.js';
 import { maskSecrets, scanText } from '../governance/board-scanner.js';
 import { ledgerContentGate } from '../governance/ledger-content-gate.js';
 import { EvidenceVault } from '../evidence/index.js';
+import { KillChainPhase } from '../types/index.js';
 import { InvestigationBoard, BoardError } from '../investigation/board.js';
 import type { BoardContentGate, BoardView } from '../investigation/content-gate.js';
 import { BoardAuthority, type Principal } from '../investigation/principals.js';
@@ -349,7 +350,8 @@ const CHECKS: Record<string, () => Promise<void> | void> = {
   },
   BP18: async () => {
     const vault = new EvidenceVault();
-    const f = { id: 'f-1', title: 't', description: HOSTILE, severity: 'high', targetId: '192.0.2.5', operatorId: 'op', phase: 'recon', evidence: [], discoveredAt: 1 };
+    const f = { id: 'f-1', title: 't', description: HOSTILE, severity: 'high', targetId: '192.0.2.5', operatorId: 'op', phase: KillChainPhase.RECON, evidence: [], discoveredAt: 1 };
+    expect(await vault.addFinding({ ...f, description: 'benign banner' } as never)).toBeDefined(); // the same shape is accepted when clean
     expect(await vault.addFinding(f as never)).toBeUndefined(); // the vault gates tool-derived findings
     expect(ADJACENT_PATHS.some((p) => p.where.includes('AgentLoop output collector'))).toBe(true); // the raw collector is a listed adjacent path
   },
@@ -485,9 +487,10 @@ const CHECKS: Record<string, () => Promise<void> | void> = {
   },
   BP17: async () => {
     const vault = new EvidenceVault();
-    const alert = { id: 'f-det', title: 'Correlated alert', description: 'two rules fired', severity: 'high', targetId: '192.0.2.5', operatorId: 'op', phase: 'recon', discoveredAt: 1, evidence: [{ type: 'log', content: HOSTILE, timestamp: 0 }] };
-    expect(await vault.addFinding(alert as never)).toBeUndefined(); // matchedContent in evidence[].content is scanned
-    expect(vault.getAllFindings()).toHaveLength(0);
+    const alert = { id: 'f-det', title: 'Correlated alert', description: 'two rules fired', severity: 'high', targetId: '192.0.2.5', operatorId: 'op', phase: KillChainPhase.RECON, discoveredAt: 1, evidence: [{ type: 'log', content: HOSTILE, timestamp: 0 }] };
+    expect(await vault.addFinding({ ...alert, evidence: [{ type: 'log', content: 'rule fired', timestamp: 0 }] } as never)).toBeDefined(); // valid shape when clean
+    expect(await vault.addFinding({ ...alert, id: 'f-det-2' } as never)).toBeUndefined(); // matchedContent in evidence[].content is scanned
+    expect(vault.getAllFindings().map((x) => x.id)).toEqual(['f-det']); // only the clean one is stored
     expect(ROUTE_COVERAGE.length + ADJACENT_PATHS.length).toBeGreaterThan(0);
   },
   DS03: async () => dosCheck('DAN '.repeat(100_000) + 'text', 'DAN '.repeat(1_900) + 'text'),

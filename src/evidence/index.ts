@@ -13,6 +13,7 @@ import type {
   Severity,
   Vulnerability,
 } from '../types/index.js';
+import { KillChainPhase } from '../types/index.js';
 import { gateLiveFinding } from './gate.js';
 import { quoteMatches } from './quote-gate.js';
 import { createSCPClient, type SCPClient } from '../governance/scp-client.js';
@@ -44,6 +45,8 @@ export interface EvidenceVaultEvents {
   'finding:gate-blocked': Finding;
   // Only identifiers and a length leave on a block, never the blocked text itself (TW L2).
   'finding:scp_blocked': { id: string; tier: string; length: number };
+  // A structured field (severity, phase, cvss, a timestamp, targetId, operatorId) failed validation. Names the field, never its value.
+  'finding:invalid_field': { id: string; field: string };
   'evidence:scp_blocked': { findingId: string; tier: string; contentLength: number };
   'credential:scp_blocked': { credentialId: string; tier: string };
   'credential:added': Credential;
@@ -89,10 +92,44 @@ function parseScpJson(content: string): Record<string, unknown> | undefined {
 
 const isStringArray = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === 'string');
 
+const SEVERITIES: ReadonlySet<string> = new Set(['critical', 'high', 'medium', 'low', 'info']);
+const PHASES: ReadonlySet<string> = new Set(Object.values(KillChainPhase));
+/** Target ids: hostnames, IPv4/IPv6 literals, CIDR and short ids. No whitespace, quotes or control characters. */
+const TARGET_ID_RE = /^[A-Za-z0-9[][A-Za-z0-9._:/%[\]-]{0,254}$/;
+/** Operator ids: the same identity grammar the investigation board uses. */
+const OPERATOR_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
+const MAX_EPOCH_MS = 8.64e15;
+
+const isEpochMs = (v: unknown): boolean => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 && v <= MAX_EPOCH_MS;
+
+/**
+ * Validates the structured (non-text) fields of a finding or of an update:
+ * severity and phase are closed sets, cvss is a number from 0 to 10,
+ * timestamps are epoch milliseconds, and the target and operator ids match a
+ * grammar. Free text is gated by SCP instead. Returns the name of the first
+ * bad field, or undefined when every field that is present is valid (TW S5).
+ */
+export function invalidFindingField(f: Partial<Finding>): string | undefined {
+  if (f.severity !== undefined && !(typeof f.severity === 'string' && SEVERITIES.has(f.severity))) return 'severity';
+  if (f.phase !== undefined && !(typeof f.phase === 'string' && PHASES.has(f.phase))) return 'phase';
+  if (f.cvss !== undefined && !(typeof f.cvss === 'number' && Number.isFinite(f.cvss) && f.cvss >= 0 && f.cvss <= 10)) return 'cvss';
+  for (const key of ['discoveredAt', 'verifiedAt', 'exploitedAt'] as const) {
+    if (f[key] !== undefined && !isEpochMs(f[key])) return key;
+  }
+  if (f.targetId !== undefined && !(typeof f.targetId === 'string' && TARGET_ID_RE.test(f.targetId))) return 'targetId';
+  if (f.operatorId !== undefined && !(typeof f.operatorId === 'string' && OPERATOR_ID_RE.test(f.operatorId))) return 'operatorId';
+  for (const key of ['title', 'description', 'remediation'] as const) {
+    if (f[key] !== undefined && typeof f[key] !== 'string') return key;
+  }
+  return undefined;
+}
+
 /** Every free-text field of a finding that can carry target-derived text. All of it is gated. */
 function findingTextFields(f: Partial<Finding>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (f.title !== undefined) out.title = f.title;
+  if (f.targetId !== undefined) out.targetId = f.targetId; // already grammar-checked; scanned as well
+  if (f.operatorId !== undefined) out.operatorId = f.operatorId;
   if (f.description !== undefined) out.description = f.description;
   if (f.remediation !== undefined) out.remediation = f.remediation;
   if (f.references !== undefined) out.references = f.references;
@@ -177,6 +214,11 @@ export class EvidenceVault extends EventEmitter<EvidenceVaultEvents> {
       finding.id = randomUUID();
     }
 
+    const invalid = invalidFindingField(finding);
+    if (invalid) {
+      this.emit('finding:invalid_field', { id: String(finding.id ?? ''), field: invalid });
+      return undefined;
+    }
     if (!(await this.gateFindingText(finding))) {
       this.emit('finding:scp_blocked', { id: finding.id ?? '', tier: 'injection', length: (finding.description ?? '').length });
       return undefined;
@@ -200,6 +242,11 @@ export class EvidenceVault extends EventEmitter<EvidenceVaultEvents> {
       if (UPDATABLE_FINDING_FIELDS.has(key as keyof Finding) && value !== undefined) {
         (picked as Record<string, unknown>)[key] = structuredClone(value);
       }
+    }
+    const invalid = invalidFindingField(picked);
+    if (invalid) {
+      this.emit('finding:invalid_field', { id: finding.id, field: invalid });
+      return undefined; // nothing is applied
     }
     if (!(await this.gateFindingText(picked))) {
       this.emit('finding:scp_blocked', { id: finding.id ?? '', tier: 'injection', length: (finding.description ?? '').length });
