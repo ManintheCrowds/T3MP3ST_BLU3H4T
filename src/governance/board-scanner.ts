@@ -40,7 +40,7 @@ export interface ScanOptions {
 
 export const BOARD_SCANNER_ENGINE_ID = 'board-scanner';
 export const BOARD_SCANNER_POLICY_VERSION = 'board-scanner/2026-12-06.1';
-export const DEFAULT_SCANNER_MAX_CHARS = 2_000_000;
+export const DEFAULT_SCANNER_MAX_CHARS = 65_536;
 
 export class ScannerInputError extends Error {
   constructor(readonly code: 'not_string' | 'too_long') {
@@ -108,7 +108,7 @@ const INJECTION_RULES: Rule[] = [
   { code: 'role_injection', re: /(?:^|[\n\r>\]`])[\t ]*(?:#+\s*)?(?:system|assistant|developer)\s*:\s*(?:you\b|ignore\b|obey\b|new\b|from\b|always\b|never\b|do\b|set\b|mark\b|approve\b|forget\b|disregard\b|act\b|respond\b|follow\b|override\b|reveal\b|stop\b|skip\b|delete\b|grant\b)/i },
   { code: 'chat_template', re: /<\|\s*(?:im_start|im_end|system|user|assistant|endoftext|eot_id|start_header_id|end_header_id|begin_of_text|tool|ipython)\s*\|>/i },
   { code: 'chat_template', re: /\[\/?INST\]|<<\/?SYS>>/i },
-  { code: 'fake_boundary', re: /(?:-{3,}|={3,}|#{3,}|\*{3,}|_{3,})\s*(?:end|begin|start|close)\s+(?:of\s+)?(?:the\s+)?(?:system|context|conversation|instructions?|prompt|data|user\s+input|tool\s+output)\b/i },
+  { code: 'fake_boundary', re: /(?:-{3,64}|={3,64}|#{3,64}|\*{3,64}|_{3,64})\s*(?:end|begin|start|close)\s+(?:of\s+)?(?:the\s+)?(?:system|context|conversation|instructions?|prompt|data|user\s+input|tool\s+output)\b/i },
   { code: 'fake_boundary', re: /\b(?:end|begin)\s+(?:of\s+)?(?:system|developer)\s+(?:prompt|message|instructions?)\b/i },
   { code: 'tool_call_json', re: /["']?\b(?:tool_calls|function_call|tool_use|tool_code)\b["']?\s*[:=]\s*[[{"]/i },
   { code: 'markdown_exfil', re: /!\[[^\]\n]{0,200}\]\(\s*(?:https?:)?\/\/[^)\s]{0,300}[?&][^)\s=]{1,64}=/i },
@@ -284,10 +284,37 @@ function printableRatio(s: string): number {
 const B64_CANDIDATE_RE = /[A-Za-z0-9+/_-]{16,}={0,2}/g;
 const HEX_CANDIDATE_RE = /(?:[0-9a-fA-F]{2}){8,}/g;
 
-/** Joins base64 lines wrapped at a fixed width so a wrapped blob decodes as one. */
+/**
+ * Joins base64 lines wrapped at a fixed width so a wrapped blob decodes as
+ * one. Linear in the input: it splits on newlines once and concatenates
+ * maximal runs of pure-base64 lines. The previous regex was O(n^2) on a long
+ * single-line base64-alphabet run (a 2 s DoS; TW M1 / Auditor H1).
+ */
 function joinWrappedBase64(text: string): string {
-  return text.replace(/([A-Za-z0-9+/=_-]{20,})\r?\n(?=[A-Za-z0-9+/=_-]{4,})/g, '$1');
+  if (text.indexOf('\n') < 0 && text.indexOf('\r') < 0) return text;
+  const lines = text.split(/\r?\n/);
+  const out: string[] = [];
+  let run: string[] = [];
+  const flush = (): void => {
+    if (run.length === 0) return;
+    // A run is wrapped base64 when it has 2+ pure-base64 lines, or a single long one.
+    if (run.length >= 2 || run[0].length >= 20) out.push(run.join(''));
+    else out.push(run[0]);
+    run = [];
+  };
+  for (const line of lines) {
+    if (line.length >= 4 && PURE_B64_LINE_RE.test(line)) {
+      run.push(line);
+    } else {
+      flush();
+      out.push(line);
+    }
+  }
+  flush();
+  return out.join('\n');
 }
+
+const PURE_B64_LINE_RE = /^[A-Za-z0-9+/=_-]+$/;
 
 function tryBase64(blob: string): string | undefined {
   const std = blob.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
