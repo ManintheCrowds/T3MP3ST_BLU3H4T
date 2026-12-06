@@ -591,8 +591,9 @@ async function main() {
   const partial = rateLimited && !degraded;
   transcript.backend = { calls: backendCalls, fails: backendFails, rateLimited };
   transcript.pool = { ...poolStats, partialLenses: [...partialLenses], taskTimeoutMin: taskTimeoutMs / 60000, maxAttempts };
-  // a sweep that was salvaged or lost to a timeout is incomplete: it can never be called a plain CLEAN
-  const incomplete = partialLenses.size > 0 || poolStats.lost > 0;
+  // a sweep with ANY lost specialist call (timeout, unparseable, rate limit, spawn error) or any salvaged
+  // answer is incomplete: it can never be called a plain CLEAN
+  const incomplete = backendFails > 0 || partialLenses.size > 0 || poolStats.lost > 0;
   transcript.verdict = degraded ? 'INVALID_DEGRADED' : (state.confirmed.length ? 'FINDINGS' : (incomplete ? 'CLEAN_PARTIAL' : 'CLEAN'));
   const outDir = args['out-dir'] && args['out-dir'] !== 'true' ? path.resolve(args['out-dir']) : path.join(REPO_ROOT, 'bench', 'wild-hunt', 'swarm');
   fs.mkdirSync(outDir, { recursive: true });
@@ -606,7 +607,7 @@ async function main() {
     console.log(`  ⛔ INVALID RUN — backend ${rateLimited ? 'RATE-LIMITED (usage limit)' : 'errored'} on ${backendFails}/${backendCalls} specialist calls.`);
     console.log(`     This is NOT a clean assessment — the hunt did not actually execute. Re-run when the backend is available (e.g. after the quota resets).`);
   } else if (state.confirmed.length === 0 && incomplete) {
-    console.log(`  ◐ NO SURVIVING FINDINGS, BUT COVERAGE IS INCOMPLETE — ${partialLenses.size + poolStats.lost} specialist sweep(s) were salvaged or lost to timeouts. This is NOT a clean result; re-run with a longer --task-timeout-min.`);
+    console.log(`  ◐ NO SURVIVING FINDINGS, BUT COVERAGE IS INCOMPLETE — ${partialLenses.size} specialist sweep(s) were salvaged and ${backendFails} specialist call(s) were lost (timeout, unparseable output, rate limit or spawn error). This is NOT a clean result; re-run with a longer --task-timeout-min.`);
   } else if (state.confirmed.length === 0) {
     console.log(`  ✅ CLEAN — ${lenses.length} specialists across ${transcript.rounds.length} round(s) found no surviving exploitable vulnerability.`);
     console.log(`     A deep, adversarially-refuted clean is a STRONG result on a hardened target.`);

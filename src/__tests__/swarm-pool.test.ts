@@ -34,6 +34,9 @@ case "$last" in
        *) reply "$FAKE_INJECTION_REPLY"; exit 0 ;;
      esac ;;
   *'specialist "Crypto / secrets"'*) reply '[]'; exit 0 ;;
+  *'specialist "Path traversal"'*)
+     if [ "$FAKE_RL" = "1" ]; then reply "ERROR: You've hit your usage limit. try again later"; exit 0; fi
+     reply '[]'; exit 0 ;;
 esac
 reply '[]'
 `;
@@ -100,6 +103,14 @@ describe.skipIf(!posix)('cli-swarm worker pool with a fake codex', () => {
     expect(r.transcript.clean_lenses).toEqual(['Crypto / secrets']); // the lost lens is not listed clean
     expect(r.out).not.toMatch(/SALVAGED after/);
     expect(r.out).not.toMatch(/CLEAN —/);
+  });
+
+  it('a rate-limited lens in a run of three is CLEAN_PARTIAL, never CLEAN (TW #10 M1)', () => {
+    const r = swarm({ FAKE_INJECTION: 'json', FAKE_INJECTION_REPLY: '[]', FAKE_RL: '1' }, ['--lenses', 'injection,crypto-secrets,path-traversal']);
+    expect(r.transcript.backend.fails).toBe(1);
+    expect(r.transcript.verdict).toBe('CLEAN_PARTIAL');
+    expect(r.out).not.toMatch(/✅ CLEAN —/);
+    expect(r.transcript.clean_lenses).not.toContain('Path traversal');
   });
 
   it('a normal run is unchanged: no salvage, a real finding, exit 0', () => {
