@@ -32,6 +32,7 @@ import {
 } from './content-gate.js';
 import { BOARD_EVENT_VERSION, type BoardEvent, type BoardEventBody, type PrincipalRef } from './events.js';
 import { exportBoard, type BoardExportFormat } from './export.js';
+import { ARCHETYPE_FIELD, FINDING_REF_FIELD, FieldError, ID_FIELD, TOOL_FIELD, canonicalIntentTarget, checkField } from './fields.js';
 import { InvestigationGraph, MAX_HINT_LENGTH } from './index.js';
 import { LeaseError, LeaseTable, type Clock, type Lease } from './lease.js';
 import { BoardAuthority, principalKey, type Principal } from './principals.js';
@@ -125,6 +126,16 @@ function requireText(value: unknown, what: string): string {
   return value.trim();
 }
 
+/** Runs a field check and converts a FieldError to a fixed-message BoardError. */
+function field<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (err) {
+    if (err instanceof FieldError) throw new BoardError('bad_input', err.message);
+    throw err;
+  }
+}
+
 const ref = (principal: Principal): PrincipalRef => ({ kind: principal.kind, id: principal.id });
 const refKey = (principal: PrincipalRef): string => `${principal.kind}:${principal.id}`;
 const sameRef = (a: PrincipalRef | undefined, b: PrincipalRef): boolean => !!a && a.kind === b.kind && a.id === b.id;
@@ -150,7 +161,7 @@ export class InvestigationBoard {
   private ungatedJournaled = false;
 
   constructor(options: BoardOptions) {
-    this.missionId = requireText(options.missionId, 'missionId');
+    this.missionId = field(() => checkField(options.missionId, ID_FIELD, 'missionId'));
     if (!(options.authority instanceof BoardAuthority)) {
       throw new BoardError('bad_input', 'a BoardAuthority is required');
     }
@@ -222,19 +233,20 @@ export class InvestigationBoard {
 
   async proposeIntent(input: ProposeIntentInput): Promise<InvestigationNode> {
     const by = this.requirePrincipal(input.by);
-    const target = requireText(input.target, 'target');
-    const tool = requireText(input.tool, 'tool');
-    if (!Array.isArray(input.from) || input.from.length === 0) {
-      throw new BoardError('bad_input', 'an intent needs at least one goal or fact to come from');
+    const target = field(() => canonicalIntentTarget(input.target));
+    const tool = field(() => checkField(input.tool, TOOL_FIELD, 'tool'));
+    if (!Array.isArray(input.from) || input.from.length === 0 || input.from.length > 16) {
+      throw new BoardError('bad_input', 'an intent needs one to 16 goals or facts to come from');
     }
+    const fromIds = input.from.map((id) => field(() => checkField(id, ID_FIELD, 'from')));
     if (!this.gate.inScope(target)) {
-      throw new BoardError('out_of_scope', `target "${target}" not in authorized scope`);
+      throw new BoardError('out_of_scope', 'target not in authorized scope');
     }
     const origin: NodeOrigin = by.kind === 'human' ? 'operator_human' : 'llm_worker';
     const text = await this.screenWrite('intent', by, origin, input.text, { target, tool });
     const event = await this.exclusive(() => {
       this.requireReasonHolder(by);
-      const from = input.from.map((nodeId) => {
+      const from = fromIds.map((nodeId) => {
         const node = this.graph.getNode(nodeId);
         if (node?.kind === 'goal') return { nodeId, edge: 'spawns' as const };
         if (node?.kind === 'fact') return { nodeId, edge: 'derived_from' as const };
@@ -252,9 +264,11 @@ export class InvestigationBoard {
    */
   async claimIntent(input: ClaimInput): Promise<ClaimResult> {
     const by = this.requirePrincipal(input.by);
+    const intentId = field(() => checkField(input.intentId, ID_FIELD, 'intentId'));
+    const archetype = input.workerArchetype === undefined ? undefined : field(() => checkField(input.workerArchetype, ARCHETYPE_FIELD, 'workerArchetype'));
     const before = await this.exclusive(() => {
       this.reapLocked();
-      return this.claimable(input.intentId, by);
+      return this.claimable(intentId, by);
     });
     if (typeof before === 'string') return { ok: false, reason: before };
 
@@ -262,7 +276,7 @@ export class InvestigationBoard {
       missionId: this.missionId,
       intentId: before.id,
       worker: by.id,
-      workerArchetype: input.workerArchetype,
+      workerArchetype: archetype,
       target: before.target,
       tool: before.tool,
     });
@@ -272,10 +286,10 @@ export class InvestigationBoard {
 
     return this.exclusive(() => {
       this.reapLocked();
-      const record = this.claimable(input.intentId, by);
+      const record = this.claimable(intentId, by);
       if (typeof record === 'string') return { ok: false as const, reason: record, decision };
       if (!this.gate.inScope(record.target)) {
-        return { ok: false as const, reason: `target "${record.target}" not in authorized scope`, decision };
+        return { ok: false as const, reason: 'target not in authorized scope', decision };
       }
       this.claims.acquire(record.id, principalKey(by));
       this.commit({ type: 'intent_claimed', intentId: record.id, by: ref(by), tier: decision.tier, humanApproved: decision.humanApproved });
@@ -330,7 +344,7 @@ export class InvestigationBoard {
   /** Links an evidence-vault finding id to the intent that proved it. Verification stays with the quote gate. */
   async linkFinding(input: { intentId: string; by: Principal; findingRef: string }): Promise<InvestigationNode> {
     const by = this.requirePrincipal(input.by);
-    const findingRef = requireText(input.findingRef, 'findingRef');
+    const findingRef = field(() => checkField(input.findingRef, FINDING_REF_FIELD, 'findingRef'));
     const event = await this.exclusive(() => {
       const record = this.requireIntent(input.intentId);
       return this.commit({ type: 'finding_linked', nodeId: randomUUID(), intentId: record.id, by: ref(by), findingRef });
@@ -341,6 +355,7 @@ export class InvestigationBoard {
   /** Human judgment, any time. Human principals only. Never waits on a claim, a lease or the reason lock. */
   async addHint(input: { by: Principal; text: string; about?: string }): Promise<InvestigationNode> {
     const by = this.requirePrincipal(input.by, 'human');
+    if (input.about !== undefined) field(() => checkField(input.about, ID_FIELD, 'about'));
     const text = await this.screenWrite('hint', by, 'operator_human', input.text);
     const event = await this.exclusive(() => {
       if (input.about !== undefined) {
@@ -354,8 +369,10 @@ export class InvestigationBoard {
 
   async anchor(input: { nodeId: string; assetId: string; by: Principal }): Promise<void> {
     const by = this.requirePrincipal(input.by);
+    const nodeId = field(() => checkField(input.nodeId, ID_FIELD, 'nodeId'));
+    const assetId = field(() => checkField(input.assetId, ID_FIELD, 'assetId'));
     await this.exclusive(() => {
-      this.commit({ type: 'anchor_added', nodeId: input.nodeId, assetId: input.assetId, by: ref(by) });
+      this.commit({ type: 'anchor_added', nodeId, assetId, by: ref(by) });
     });
   }
 

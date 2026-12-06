@@ -14,6 +14,8 @@
 import type { HITLGateManager } from '../governance/hitl.js';
 import { RiskTierGate, type RiskTier } from '../governance/risk-tiers.js';
 import { isTargetInAuthorizedScope } from '../governance/scope-match.js';
+import { ARCHETYPE_FIELD, TOOL_FIELD, canonicalIntentTarget } from './fields.js';
+import { PRINCIPAL_ID } from './principals.js';
 
 export interface ClaimRequest {
   missionId: string;
@@ -42,6 +44,15 @@ export interface ClaimGateOptions {
   hitl?: HITLGateManager;
 }
 
+/**
+ * Builds the human-facing approval text from structured, grammar-checked
+ * fields only, each quoted and capped. No caller free text reaches it.
+ */
+export function approvalDescription(request: Pick<ClaimRequest, 'intentId' | 'missionId' | 'tool' | 'target'>): string {
+  const quote = (value: string) => JSON.stringify(value.slice(0, 128));
+  return `Claim intent ${quote(request.intentId)} in mission ${quote(request.missionId)}: tool ${quote(request.tool)} against target ${quote(request.target)}`;
+}
+
 export class ClaimGate {
   private readonly scope: readonly string[];
   private readonly riskTiers: RiskTierGate;
@@ -66,11 +77,21 @@ export class ClaimGate {
     const tier = this.tierFor(request.tool);
     const deny = (reason: string): ClaimDecision => ({ allowed: false, tier, humanApproved: false, reason });
 
-    if (!request.worker || !request.tool) {
-      return deny('claim needs a worker and a tool');
+    // Structured fields only: nothing here may carry free text into an approval prompt.
+    if (typeof request.worker !== 'string' || !PRINCIPAL_ID.test(request.worker)) return deny('claim needs a valid worker id');
+    if (typeof request.tool !== 'string' || !TOOL_FIELD.test(request.tool)) return deny('claim needs a valid tool name');
+    if (request.workerArchetype !== undefined && (typeof request.workerArchetype !== 'string' || !ARCHETYPE_FIELD.test(request.workerArchetype))) {
+      return deny('claim needs a valid worker archetype');
     }
-    if (!this.inScope(request.target)) {
-      return deny(`target "${request.target}" not in authorized scope`);
+    let target: string;
+    try {
+      target = canonicalIntentTarget(request.target);
+    } catch {
+      return deny('claim needs a valid target');
+    }
+    if (target !== request.target) return deny('claim target is not in canonical form');
+    if (!this.inScope(target)) {
+      return deny('target not in authorized scope');
     }
 
     let gate;
@@ -95,7 +116,7 @@ export class ClaimGate {
         request.worker,
         request.workerArchetype ?? 'board-worker',
         request.tool,
-        `Claim intent ${request.intentId} in mission ${request.missionId}: ${request.tool} against ${request.target}`,
+        approvalDescription(request),
         gate.tier,
       );
     } catch {

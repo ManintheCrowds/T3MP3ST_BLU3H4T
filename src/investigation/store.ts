@@ -11,6 +11,17 @@ import { promises as fs } from 'node:fs';
 import { BOARD_EVENT_TYPES, BOARD_EVENT_VERSION, type BoardEvent } from './events.js';
 import { MAX_HINT_LENGTH } from './index.js';
 import { PRINCIPAL_ID } from './principals.js';
+import { FINDING_REF_FIELD, ID_FIELD, TOOL_FIELD, canonicalIntentTarget } from './fields.js';
+
+const FIELD_GRAMMAR: Record<string, RegExp> = {
+  nodeId: ID_FIELD,
+  intentId: ID_FIELD,
+  assetId: ID_FIELD,
+  about: ID_FIELD,
+  missionId: ID_FIELD,
+  tool: TOOL_FIELD,
+  findingRef: FINDING_REF_FIELD,
+};
 
 export interface BoardStore {
   /** Appends events in order. Resolves once they are durable enough to replay. */
@@ -81,6 +92,20 @@ export function validateBoardEvent(value: unknown): BoardEvent {
       throw new BoardStoreError(`${type} needs a principal`);
     }
   }
+  for (const [name, grammar] of Object.entries(FIELD_GRAMMAR)) {
+    if (event[name] !== undefined && (typeof event[name] !== 'string' || !grammar.test(event[name] as string))) {
+      throw new BoardStoreError(`${type} has a malformed ${name}`);
+    }
+  }
+  if (event.target !== undefined) {
+    let canonical: string | undefined;
+    try {
+      canonical = canonicalIntentTarget(event.target);
+    } catch {
+      canonical = undefined;
+    }
+    if (canonical !== event.target) throw new BoardStoreError(`${type} has a malformed target`);
+  }
   if (typeof event.text === 'string' && event.text.length > MAX_HINT_LENGTH) {
     throw new BoardStoreError(`${type} text too long`);
   }
@@ -95,6 +120,7 @@ export function validateBoardEvent(value: unknown): BoardEvent {
             typeof item === 'object' &&
             item !== null &&
             isNonEmptyString((item as Record<string, unknown>).nodeId) &&
+            ID_FIELD.test((item as Record<string, unknown>).nodeId as string) &&
             ['spawns', 'derived_from'].includes((item as Record<string, unknown>).edge as string),
         );
       if (!ok) throw new BoardStoreError('intent_proposed needs from');
@@ -109,7 +135,7 @@ export function validateBoardEvent(value: unknown): BoardEvent {
       if (event.about !== undefined && !isNonEmptyString(event.about)) throw new BoardStoreError('hint_added about must be an id');
       break;
     case 'leases_dropped_on_open':
-      if (!Array.isArray(event.intentIds) || !event.intentIds.every(isNonEmptyString)) {
+      if (!Array.isArray(event.intentIds) || !event.intentIds.every((id) => isNonEmptyString(id) && ID_FIELD.test(id))) {
         throw new BoardStoreError('leases_dropped_on_open needs intentIds');
       }
       break;
