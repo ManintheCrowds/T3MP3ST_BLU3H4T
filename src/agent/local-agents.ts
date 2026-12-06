@@ -534,8 +534,13 @@ export interface PoolTask {
   maxChars?: number;
   /** return false when the output is unusable (e.g. unparseable JSON); the task is then treated as failed work */
   validate?: (output: string) => boolean;
-  /** opaque data for the admit hook (tool name, target, ...). The pool never interprets it. */
+  /** opaque caller data. The pool never interprets it, and the governed admit never trusts it. */
   meta?: Record<string, unknown>;
+  /**
+   * The structured work this task stands for: the governed tool and its target. createGovernedAdmit derives
+   * the tier from this AND the prompt (the prompt can only raise it) and scope-checks the target.
+   */
+  work?: { tool: string; target?: string };
   /** total spawns allowed for this task's work (1 = never requeue); default = pool maxAttempts. Clamped to [1, 5]. */
   maxAttempts?: number;
   /** set false to skip the salvage step for this task */
@@ -578,7 +583,7 @@ const deepFreeze = <T>(v: T): T => {
  */
 export function snapshotTask(task: PoolTask): Readonly<PoolTask> {
   if (!task || typeof task !== 'object') throw new Error('task is not an object');
-  const { id, prompt, priority, timeoutMs, agent, model, maxChars, validate, meta, maxAttempts, salvage } = task;
+  const { id, prompt, priority, timeoutMs, agent, model, maxChars, validate, meta, maxAttempts, salvage, work } = task;
   if (typeof prompt !== 'string') throw new Error('task prompt is not a string');
   const snap: PoolTask = { id: String(id), prompt };
   const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
@@ -591,6 +596,12 @@ export function snapshotTask(task: PoolTask): Readonly<PoolTask> {
   if (meta !== undefined) snap.meta = structuredClone(meta);
   if (num(maxAttempts) !== undefined) snap.maxAttempts = maxAttempts;
   if (typeof salvage === 'boolean') snap.salvage = salvage;
+  if (work !== undefined) {
+    if (!work || typeof work !== 'object') throw new Error('task work is not an object');
+    const { tool, target } = work; // read once
+    snap.work = { tool: String(tool ?? '') };
+    if (target !== undefined && target !== null) snap.work.target = String(target);
+  }
   return deepFreeze(snap);
 }
 
@@ -1121,42 +1132,113 @@ function safeValidate(fn: (s: string) => boolean, s: string): boolean {
 // ── governance adapter ────────────────────────────────────────────────────────
 
 export interface GovernedAdmitOptions {
-  /** the mission's risk-tier gate (scope check for med tier, approval-needed for high tier) */
-  gate: Pick<RiskTierGate, 'checkGate' | 'getToolTier'>;
+  /** the mission's risk-tier gate: tool registry and tiers, the scope check, and the audit log */
+  gate: Pick<RiskTierGate, 'checkGate' | 'getToolTier' | 'isRegisteredTool' | 'isInScope'>;
   /** the human-in-the-loop manager; without it a high-tier task is always denied */
   hitl?: Pick<HITLGateManager, 'requestApproval'>;
-  /** which governed tool and target a request stands for; default reads task.meta.tool / task.meta.target */
-  describe?: (req: PoolAdmitRequest) => { tool?: string; target?: string };
   operatorId?: string;
   operatorArchetype?: string;
 }
 
+const TIER_RANK: Record<RiskTierName, number> = { low: 0, med: 1, high: 2 };
+type RiskTierName = 'low' | 'med' | 'high';
+const maxTier = (a: RiskTierName, b: RiskTierName): RiskTierName => (TIER_RANK[b] > TIER_RANK[a] ? b : a);
+
+// words in a prompt that raise the tier of the work no matter what tool the task declares
+const HIGH_RISK_WORDS = /\b(passwords?|passwd|credentials?|brute[- ]?forc\w*|exploit\w*|payloads?|reverse[- ]shells?|privilege[- ]escalation|crack(?:ing)?|spray(?:ing)?|phish\w*|sqli|sql[- ]injection|xss|rce|shellcode|exfiltrat\w*)\b/i;
+const MED_RISK_WORDS = /\b(scan(?:s|ning|ner)?|ports?|enumerat\w*|fuzz\w*|crawl\w*|spider\w*|nmap|prob(?:e|es|ing)|dirbust\w*)\b/i;
+// a declared target: host, IP, CIDR or bracketed IPv6 characters only (full parsing is the scope matcher's job)
+const TARGET_CHARSET = /^[A-Za-z0-9._:\-/[\]]{1,253}$/;
+// last labels that are file extensions, not top-level domains ("lib/a.js", "Node.js")
+const FILE_EXTS = new Set(['js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'py', 'rb', 'go', 'rs', 'java', 'kt', 'cc', 'cpp', 'hpp', 'cs', 'php', 'md', 'txt', 'json', 'yaml', 'yml', 'toml', 'xml', 'html', 'htm', 'css', 'scss', 'sh', 'bash', 'lock', 'log', 'ini', 'cfg', 'conf', 'env', 'sql', 'swift', 'mm', 'vue', 'svelte', 'gradle', 'properties', 'png', 'jpg', 'jpeg', 'svg', 'gif', 'csv', 'tsv', 'zip', 'gz', 'tar', 'exe', 'dll', 'so', 'dylib', 'bin', 'pdf', 'wasm', 'map', 'pem', 'crt', 'key', 'pub', 'tf', 'hcl', 'proto', 'graphql', 'ipynb', 'lua', 'pl', 'ex', 'exs', 'erl', 'hs', 'scala', 'dart', 'vb', 'ps1', 'bat', 'cmd', 'dockerfile', 'mk']);
+
+/**
+ * Hosts, IPs and CIDRs a prompt names (best effort): URL hosts, IPv4 (optionally /bits), and dotted names
+ * whose last label is alphabetic and not a file extension. IPv6 literals are not extracted.
+ */
+export function extractPromptTargets(prompt: string): string[] {
+  const out = new Set<string>();
+  const text = String(prompt ?? '');
+  for (const m of text.matchAll(/\b[a-z][a-z0-9+.-]*:\/\/([^\s/?#'"<>`]+)/gi)) {
+    const host = m[1].replace(/^.*@/, '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+    if (host) out.add(host.toLowerCase());
+  }
+  for (const m of text.matchAll(/(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?(?![\d.])/g)) out.add(m[0]);
+  for (const m of text.matchAll(/(?<![\w/\\.-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z][a-z0-9-]{1,62})(?![\w-]|\.\w)/gi)) {
+    if (FILE_EXTS.has(m[1].toLowerCase())) continue;
+    out.add(m[0].toLowerCase());
+  }
+  return [...out];
+}
+
+export interface WorkAssessment {
+  tool: string;
+  target?: string;
+  /** max of the declared tool's tier and anything the prompt itself asks for */
+  tier: RiskTierName;
+  /** hosts / IPs the prompt names */
+  promptTargets: string[];
+}
+
+/**
+ * Derive what a spawn will actually do from the frozen task: the declared structured work (task.work) AND
+ * the exact prompt. The prompt can only RAISE the tier (registered tool names and risky words in it), and
+ * every host it names must be in scope. Returns a denial reason instead when the work cannot be governed.
+ */
+export function assessWork(gate: GovernedAdmitOptions['gate'], req: Pick<PoolAdmitRequest, 'task' | 'prompt'>): WorkAssessment | { deny: string } {
+  const work = req.task.work;
+  const tool = typeof work?.tool === 'string' ? work.tool : '';
+  const rawTarget = typeof work?.target === 'string' ? work.target : undefined;
+  if (!tool) return { deny: 'NO_TOOL: task declares no governed tool; refusing to run ungoverned work' };
+  if (!gate.isRegisteredTool(tool)) return { deny: 'UNREGISTERED_TOOL: the declared tool is not a registered governed tool' };
+  if (rawTarget !== undefined && !TARGET_CHARSET.test(rawTarget)) return { deny: 'BAD_TARGET: the declared target has characters a host, IP or CIDR cannot have' };
+  const target = rawTarget || undefined;
+  const prompt = String(req.prompt ?? '');
+  let tier = gate.getToolTier(tool) as RiskTierName;
+  for (const m of prompt.matchAll(/\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/g)) {
+    if (gate.isRegisteredTool(m[0])) tier = maxTier(tier, gate.getToolTier(m[0]) as RiskTierName);
+  }
+  if (HIGH_RISK_WORDS.test(prompt)) tier = maxTier(tier, 'high');
+  else if (MED_RISK_WORDS.test(prompt)) tier = maxTier(tier, 'med');
+  return { tool, target, tier, promptTargets: extractPromptTargets(prompt) };
+}
+
+/** The ONE scope check the pool admit uses, for every tier (RiskTierGate.isInScope -> isTargetInAuthorizedScope). */
+export function poolScopeCheck(gate: Pick<RiskTierGate, 'isInScope'>, target: string): boolean {
+  try { return gate.isInScope(target) === true; } catch { return false; }
+}
+
 /**
  * Build a PoolAdmit from the existing governance stack. It runs for EVERY spawn, so a requeued or salvaged
- * task passes the same scope check, risk-tier gate and human approval again - nothing is inherited from the
- * first attempt. Fail-closed on every edge:
- *   - no governed tool name              -> deny
- *   - unknown tool                       -> high tier (RiskTierGate default) -> needs a human
- *   - med tier with no target            -> deny (RiskTierGate alone would skip the scope check)
- *   - high tier with no HITL wired / a human says no -> deny
+ * task passes the same checks and human approval again - nothing is inherited from the first attempt.
+ * The decision is about the WORK (task.work plus the exact prompt, see assessWork), never a free label.
+ * Fail-closed on every edge, and scope is checked BEFORE a human is ever asked:
+ *   - no declared tool, or a tool that is not registered     -> deny
+ *   - a declared target with impossible characters            -> deny
+ *   - derived tier med or high with no declared target        -> deny
+ *   - declared target, or any host the prompt names, out of scope (any tier) -> deny
+ *   - derived tier high with no HITL wired / a human says no  -> deny
  */
 export function createGovernedAdmit(opts: GovernedAdmitOptions): PoolAdmit {
   return async (req) => {
-    const d = opts.describe ? opts.describe(req) : {
-      tool: typeof req.task.meta?.tool === 'string' ? req.task.meta.tool : undefined,
-      target: typeof req.task.meta?.target === 'string' ? req.task.meta.target : undefined,
-    };
-    const tool = (d.tool || '').trim();
-    const target = (d.target || '').trim() || undefined;
-    if (!tool) return { allow: false, reason: 'task names no governed tool; refusing to run ungoverned work' };
-    const tier = opts.gate.getToolTier(tool);
-    if (tier === 'med' && !target) return { allow: false, reason: `${tool} is scope-checked and the task names no target` };
+    const w = assessWork(opts.gate, req);
+    if ('deny' in w) return { allow: false, reason: w.deny };
+    const { tool, target, tier } = w;
+    if (tier !== 'low' && !target) return { allow: false, reason: `NO_TARGET: the work is ${tier} tier and the task names no target` };
+    for (const host of w.promptTargets) {
+      if (!poolScopeCheck(opts.gate, host)) return { allow: false, reason: 'PROMPT_OUT_OF_SCOPE: the prompt names a host or address outside the authorized scope' };
+    }
+    if (target && !poolScopeCheck(opts.gate, target)) {
+      // a med-tier tool goes through checkGate so the block lands in the gate's audit log too
+      if (opts.gate.getToolTier(tool) === 'med') await opts.gate.checkGate(tool, target);
+      return { allow: false, reason: 'OUT_OF_SCOPE: target not in authorized scope' };
+    }
     const g = await opts.gate.checkGate(tool, target);
-    if (g.allowed) return { allow: true };
-    if (!g.requiresApproval) return { allow: false, reason: g.reason || 'blocked by risk-tier gate' };
-    if (!opts.hitl) return { allow: false, reason: `${tool} needs human approval and no approval channel is wired` };
+    if (!g.allowed && !g.requiresApproval) return { allow: false, reason: `GATE_BLOCKED: ${g.reason || 'blocked by risk-tier gate'}` };
+    if (tier !== 'high' && g.allowed) return { allow: true };
+    if (!opts.hitl) return { allow: false, reason: 'NO_APPROVAL_CHANNEL: the work needs human approval and no approval channel is wired' };
     const action = `${req.stage} (attempt ${req.attempt}) of ${tool}${target ? ` against ${target}` : ''} on ${req.agent}; prompt sha256 ${req.digest}`;
-    const approved = await opts.hitl.requestApproval(opts.operatorId || 'worker-pool', opts.operatorArchetype || 'POOL', tool, action, g.tier);
-    return approved ? { allow: true } : { allow: false, reason: 'human approval denied or timed out' };
+    const approved = await opts.hitl.requestApproval(opts.operatorId || 'worker-pool', opts.operatorArchetype || 'POOL', tool, action, 'high');
+    return approved ? { allow: true } : { allow: false, reason: 'APPROVAL_DENIED: human approval denied or timed out' };
   };
 }
