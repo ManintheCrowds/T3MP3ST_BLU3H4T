@@ -242,6 +242,23 @@ describe.skipIf(!posix)('cli-swarm worker pool with a fake codex', () => {
     expect(r.status).toBe(0);
   });
 
+  it('a requeued empty answer after a timeout is partial coverage: CLEAN_PARTIAL, exit 5, the lens is not clean (TW #10 r2 N-6)', () => {
+    const r = swarm({ FAKE_INJECTION: 'requeue', FAKE_INJECTION_REPLY: '[]', FAKE_CONCLUDE: 'no json at all' }, ['--max-attempts', '2']);
+    expect(r.out).toMatch(/Injection[^\n]*\[attempt 2\]/);
+    expect(r.transcript.pool.partialLenses).toContain('Injection');
+    expect(r.transcript.clean_lenses).not.toContain('Injection');
+    expect(r.transcript.clean_lenses).toContain('Crypto / secrets'); // a first-attempt empty answer is still clean
+    expect(r.out).not.toMatch(/\n\s*✅ CLEAN/);
+    expect(r.status).toBe(5);
+  });
+
+  it('control: a first-attempt empty answer from every lens is still CLEAN, exit 0', () => {
+    const r = swarm({ FAKE_INJECTION: 'json', FAKE_INJECTION_REPLY: '[]' });
+    expect(r.transcript.pool.partialLenses).toEqual([]);
+    expect(r.transcript.clean_lenses).toEqual(expect.arrayContaining(['Injection', 'Crypto / secrets']));
+    expect(r.status).toBe(0);
+  });
+
   it('a requeued success is flagged carriedUntrusted and quote-checked: a fabricated claim is dropped (TW #10 S7)', () => {
     const fake = finding('child_process.exec(req.query.cmd)'); // not in the target
     const r = swarm({ FAKE_INJECTION: 'requeue', FAKE_INJECTION_REPLY: fake, FAKE_CONCLUDE: 'no json at all' }, ['--max-attempts', '2']);

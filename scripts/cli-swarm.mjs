@@ -867,6 +867,9 @@ async function main() {
         return { lens, items: [], failed: true };
       }
       lostLensKeys.delete(lens.key);
+      // an empty answer that followed a stopped attempt (a requeue carried its output) rests on that attempt's
+      // truncated view: partial coverage, never a clean lens (TW #10 r2 N-6)
+      if (r.carriedUntrusted && !r.salvaged && !r.items.length) partialLenses.add(lens.name);
       const conf = r.items.filter((x) => x.status === 'confirmed' || x.confidence === 'high').length;
       if (r.salvaged) {
         poolStats.salvaged++; partialLenses.add(lens.name);
@@ -883,8 +886,8 @@ async function main() {
     for (const { lens, items, failed, salvaged, carried } of runs) {
       if (failed) continue; // a lost specialist is NOT clean: it never finished its sweep
       if (!items.length) {
-        // a salvaged empty answer is incomplete coverage, never a clean bill of health
-        if (!salvaged && !state.cleanLenses.includes(lens.name)) state.cleanLenses.push(lens.name);
+        // a salvaged or carried empty answer is incomplete coverage, never a clean bill of health
+        if (!salvaged && !carried && !state.cleanLenses.includes(lens.name)) state.cleanLenses.push(lens.name);
         continue;
       }
       state.cleanLenses = state.cleanLenses.filter((n) => n !== lens.name); // it found something now
