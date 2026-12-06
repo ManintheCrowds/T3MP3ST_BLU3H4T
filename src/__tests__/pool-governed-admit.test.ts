@@ -268,6 +268,38 @@ describe('scope bypass shapes at admit (TW #10 S1, shared with #9)', () => {
   });
 });
 
+describe('hosts named in the prompt get the same character gate (TW #10 r2 N-2)', () => {
+  const SHAPES = [
+    'http://evil.test;x.corp.example.invalid/',
+    'http://$(id).corp.example.invalid/',
+    'http://evil.test%2f.corp.example.invalid/',
+    'http://corp.example.invalid\\evil.test/',
+  ];
+  it.each(SHAPES)('a prompt naming %s is BAD_TARGET: no spawn, no human asked', async (url) => {
+    const { pool, calls } = setup(['.corp.example.invalid', '.example.invalid'], true);
+    const r = await pool.submit({ id: 't', prompt: `fetch ${url} and summarise`, work: { tool: 'dns_lookup', target: 'a.corp.example.invalid' } });
+    expect(r.outcome).toBe('rejected');
+    expect(r.reason).toMatch(/^BAD_TARGET: a host the prompt names/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('assessWork denies them too, and a well-formed in-scope URL host is still admitted', async () => {
+    const gate = new RiskTierGate(['.corp.example.invalid']);
+    const t = (prompt: string): Parameters<typeof assessWork>[1] => ({ task: { id: 't', prompt, work: { tool: 'dns_lookup', target: 'a.corp.example.invalid' } }, prompt });
+    for (const url of SHAPES) expect(assessWork(gate, t(`see ${url}`))).toHaveProperty('deny');
+    expect(assessWork(gate, t('see https://app.corp.example.invalid:8443/health'))).not.toHaveProperty('deny');
+    const { pool, calls } = setup(['.corp.example.invalid']);
+    expect((await pool.submit({ id: 'ok', prompt: 'see https://app.corp.example.invalid:8443/health', work: { tool: 'dns_lookup', target: 'a.corp.example.invalid' } })).outcome).toBe('ok');
+    expect(calls).toHaveLength(1);
+  });
+
+  it('an out-of-scope but well-formed prompt host is still PROMPT_OUT_OF_SCOPE (the gate did not replace the scope check)', async () => {
+    const { pool } = setup(['.corp.example.invalid']);
+    const r = await pool.submit({ id: 't', prompt: 'fetch http://elsewhere.example.invalid/', work: { tool: 'dns_lookup', target: 'a.corp.example.invalid' } });
+    expect(r.reason).toMatch(/^PROMPT_OUT_OF_SCOPE/);
+  });
+});
+
 describe('prompt size and scan cost (TW #10 r2 N-3)', () => {
   // runs that made the URL-scheme pattern quadratic: 100 KB took about 5 s
   const SHAPES = ['a-', 'a.', 'a1-', 'ab.cd.', 'a.b-', 'a_', 'http://a.', 'a:', '1.1.1.', 'ab-ab.'];

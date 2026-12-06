@@ -1379,13 +1379,17 @@ export function assessWork(gate: GovernedAdmitOptions['gate'], req: Pick<PoolAdm
   if (rawTarget !== undefined && !TARGET_CHARSET.test(rawTarget)) return { deny: 'BAD_TARGET: the declared target has characters a host, IP or CIDR cannot have' };
   const target = rawTarget || undefined;
   const prompt = String(req.prompt ?? '');
+  const promptTargets = extractPromptTargets(prompt);
+  // a host the prompt names gets the same character gate as a declared target: `evil.test;x.corp.example.invalid`,
+  // `$(id).corp...` or `evil%2f.corp...` must not reach the scope matcher as if they were hosts (TW #10 r2 N-2)
+  if (promptTargets.some((h) => !TARGET_CHARSET.test(h))) return { deny: 'BAD_TARGET: a host the prompt names has characters a host, IP or CIDR cannot have' };
   let tier = gate.getToolTier(tool) as RiskTierName;
   for (const m of prompt.matchAll(/\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/g)) {
     if (gate.isRegisteredTool(m[0])) tier = maxTier(tier, gate.getToolTier(m[0]) as RiskTierName);
   }
   if (HIGH_RISK_WORDS.test(prompt)) tier = maxTier(tier, 'high');
   else if (MED_RISK_WORDS.test(prompt)) tier = maxTier(tier, 'med');
-  return { tool, target, tier, promptTargets: extractPromptTargets(prompt) };
+  return { tool, target, tier, promptTargets };
 }
 
 /** One approval field: capped, JSON-quoted, and every non-printable-ASCII character escaped (no newline, bidi or line-separator spoofing). */
