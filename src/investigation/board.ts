@@ -36,7 +36,7 @@ import { ARCHETYPE_FIELD, FINDING_REF_FIELD, FieldError, ID_FIELD, TOOL_FIELD, c
 import { InvestigationGraph, MAX_HINT_LENGTH } from './index.js';
 import { LeaseError, LeaseTable, type Clock, type Lease } from './lease.js';
 import { BoardAuthority, principalKey, type Principal } from './principals.js';
-import type { BoardStore } from './store.js';
+import { BoardStoreError, MAX_JOURNAL_LINE_BYTES, validateBoardEvent, type BoardStore } from './store.js';
 import type { InvestigationKind, InvestigationNode, NodeOrigin, NodeTaint } from './types.js';
 
 export const DEFAULT_CLAIM_TTL_MS = 5 * 60_000;
@@ -291,8 +291,9 @@ export class InvestigationBoard {
       if (!this.gate.inScope(record.target)) {
         return { ok: false as const, reason: 'target not in authorized scope', decision };
       }
-      this.claims.acquire(record.id, principalKey(by));
+      // Journal first: if the event is refused, no lease is left behind.
       this.commit({ type: 'intent_claimed', intentId: record.id, by: ref(by), tier: decision.tier, humanApproved: decision.humanApproved });
+      this.claims.acquire(record.id, principalKey(by));
       return { ok: true as const, intent: this.intentState(record), decision };
     });
   }
@@ -388,8 +389,8 @@ export class InvestigationBoard {
       if (current && current.holder !== principalKey(by)) {
         throw new BoardError('reason_lock', 'another principal holds the reason lock for this mission');
       }
-      const lease = this.reasonLock.acquire(this.missionId, principalKey(by));
       if (!current) this.commit({ type: 'reason_acquired', by: ref(by) });
+      const lease = this.reasonLock.acquire(this.missionId, principalKey(by));
       return this.reasonState(lease);
     });
   }
@@ -526,11 +527,22 @@ export class InvestigationBoard {
   }
 
   /**
-   * Applies the event, then journals it. If apply throws, nothing is journaled
-   * and the sequence number is not consumed.
+   * Validates the final event (schema, field grammars and serialized size)
+   * before anything changes, then applies and journals it. If validation or
+   * apply throws, only this call fails: nothing is journaled, the sequence
+   * number is not consumed, and the board stays usable.
    */
   protected commit(body: BoardEventBody): BoardEvent {
     const event = this.stamp(body);
+    try {
+      validateBoardEvent(event);
+      if (Buffer.byteLength(JSON.stringify(event)) > MAX_JOURNAL_LINE_BYTES) {
+        throw new BoardStoreError('event too large for the journal');
+      }
+    } catch (err) {
+      if (err instanceof BoardStoreError) throw new BoardError('bad_input', 'board event refused before it was applied');
+      throw err;
+    }
     this.apply(event);
     this.journal.push(event);
     if (this.store) this.unflushed.push(event);
@@ -558,7 +570,9 @@ export class InvestigationBoard {
   }
 
   private stamp(body: BoardEventBody): BoardEvent {
-    return { v: BOARD_EVENT_VERSION, seq: this.seq + 1, at: new Date(this.clock()).toISOString(), missionId: this.missionId, ...body } as BoardEvent;
+    const now = this.clock();
+    if (!Number.isFinite(now)) throw new BoardError('bad_input', 'board clock returned an invalid time');
+    return { v: BOARD_EVENT_VERSION, seq: this.seq + 1, at: new Date(now).toISOString(), missionId: this.missionId, ...body } as BoardEvent;
   }
 
   /** Origin of a node written by `by`: humans are operator_human, workers llm_worker. */
