@@ -15,7 +15,7 @@ import type {
 } from '../types/index.js';
 import { gateLiveFinding } from './gate.js';
 import { quoteMatches } from './quote-gate.js';
-import type { SCPClient } from '../governance/scp-client.js';
+import { createSCPClient, type SCPClient } from '../governance/scp-client.js';
 
 // =============================================================================
 // CREDENTIAL REDACTION — secrets NEVER leave the process in an API/LLM output
@@ -86,10 +86,38 @@ function parseScpJson(content: string): Record<string, unknown> | undefined {
   }
 }
 
-function applySanitizedFindingFields(finding: Finding, sanitized: Record<string, unknown>): void {
+const isStringArray = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === 'string');
+
+/** Every free-text field of a finding that can carry target-derived text. All of it is gated. */
+function findingTextFields(f: Partial<Finding>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (f.title !== undefined) out.title = f.title;
+  if (f.description !== undefined) out.description = f.description;
+  if (f.remediation !== undefined) out.remediation = f.remediation;
+  if (f.references !== undefined) out.references = f.references;
+  if (f.cve !== undefined) out.cve = f.cve;
+  if (f.cwe !== undefined) out.cwe = f.cwe;
+  if (f.evidence !== undefined) out.evidence = f.evidence;
+  return out;
+}
+
+function applySanitizedFindingFields(finding: Partial<Finding>, sanitized: Record<string, unknown>): void {
   if (typeof sanitized.title === 'string') finding.title = sanitized.title;
   if (typeof sanitized.description === 'string') finding.description = sanitized.description;
+  if (typeof sanitized.remediation === 'string') finding.remediation = sanitized.remediation;
+  if (isStringArray(sanitized.references)) finding.references = sanitized.references;
+  if (isStringArray(sanitized.cve)) finding.cve = sanitized.cve;
+  if (isStringArray(sanitized.cwe)) finding.cwe = sanitized.cwe;
+  if (Array.isArray(sanitized.evidence) && finding.evidence && sanitized.evidence.length === finding.evidence.length) {
+    finding.evidence.forEach((ev, i) => {
+      const s = (sanitized.evidence as unknown[])[i];
+      if (s && typeof s === 'object') applySanitizedEvidenceFields(ev, s as Record<string, unknown>);
+    });
+  }
 }
+
+/** Fields updateFinding may change. Identity, provenance and verification fields are not updatable. */
+const UPDATABLE_FINDING_FIELDS = new Set<keyof Finding>(['title', 'description', 'severity', 'cvss', 'cve', 'cwe', 'remediation', 'references', 'exploitedAt']);
 
 function applySanitizedEvidenceFields(evidence: Evidence, sanitized: Record<string, unknown>): void {
   if (typeof sanitized.type === 'string' && EVIDENCE_TYPES.has(sanitized.type as Evidence['type'])) {
@@ -114,10 +142,26 @@ function applySanitizedEvidenceFields(evidence: Evidence, sanitized: Record<stri
 export class EvidenceVault extends EventEmitter<EvidenceVaultEvents> {
   private findings: Map<string, Finding> = new Map();
   private credentials: Map<string, Credential> = new Map();
-  private scp?: SCPClient;
+  /** Never unset: a vault with no client configured still gates with a default (enabled) SCP client. */
+  private scp: SCPClient = createSCPClient();
 
   setSCPClient(scp: SCPClient): void {
+    if (!scp) throw new Error('EvidenceVault needs an SCP client');
     this.scp = scp;
+  }
+
+  /** Gates every free-text field of a (partial) finding. Returns false if SCP blocked it. */
+  private async gateFindingText(target: Partial<Finding>): Promise<boolean> {
+    const fields = findingTextFields(target);
+    if (Object.keys(fields).length === 0) return true;
+    const scpResult = await this.scp.runPipeline(JSON.stringify(fields), 'state');
+    if (scpResult.action === 'blocked') return false;
+    if (scpResult.action === 'sanitized') {
+      const sanitized = parseScpJson(scpResult.content);
+      if (!sanitized) return false;
+      applySanitizedFindingFields(target, sanitized);
+    }
+    return true;
   }
 
   /**
@@ -128,23 +172,9 @@ export class EvidenceVault extends EventEmitter<EvidenceVaultEvents> {
       finding.id = randomUUID();
     }
 
-    if (this.scp) {
-      const scpResult = await this.scp.runPipeline(
-        JSON.stringify({ title: finding.title, description: finding.description }),
-        'state',
-      );
-      if (scpResult.action === 'blocked') {
-        this.emit('finding:scp_blocked', { finding, tier: scpResult.tier });
-        return undefined;
-      }
-      if (scpResult.action === 'sanitized' && scpResult.content) {
-        const sanitized = parseScpJson(scpResult.content);
-        if (!sanitized) {
-          this.emit('finding:scp_blocked', { finding, tier: scpResult.tier });
-          return undefined;
-        }
-        applySanitizedFindingFields(finding, sanitized);
-      }
+    if (!(await this.gateFindingText(finding))) {
+      this.emit('finding:scp_blocked', { finding, tier: 'injection' });
+      return undefined;
     }
 
     this.findings.set(finding.id, finding);
@@ -153,14 +183,25 @@ export class EvidenceVault extends EventEmitter<EvidenceVaultEvents> {
   }
 
   /**
-   * Update a finding
+   * Update a finding (SCP-gated). Only UPDATABLE_FINDING_FIELDS are applied;
+   * id, target, operator, evidence (use addEvidence) and verification fields
+   * are ignored. Text fields pass SCP first; a block changes nothing.
    */
-  updateFinding(findingId: string, updates: Partial<Finding>): Finding | undefined {
+  async updateFinding(findingId: string, updates: Partial<Finding>): Promise<Finding | undefined> {
     const finding = this.findings.get(findingId);
-    if (finding) {
-      Object.assign(finding, updates);
-      this.emit('finding:updated', finding);
+    if (!finding) return undefined;
+    const picked: Partial<Finding> = {};
+    for (const [key, value] of Object.entries({ ...updates })) {
+      if (UPDATABLE_FINDING_FIELDS.has(key as keyof Finding) && value !== undefined) {
+        (picked as Record<string, unknown>)[key] = structuredClone(value);
+      }
     }
+    if (!(await this.gateFindingText(picked))) {
+      this.emit('finding:scp_blocked', { finding, tier: 'injection' });
+      return undefined;
+    }
+    Object.assign(finding, picked);
+    this.emit('finding:updated', finding);
     return finding;
   }
 
@@ -196,7 +237,7 @@ export class EvidenceVault extends EventEmitter<EvidenceVaultEvents> {
       return undefined;
     }
 
-    if (this.scp) {
+    {
       const scpResult = await this.scp.runPipeline(JSON.stringify(evidence), 'state');
       if (scpResult.action === 'blocked') {
         this.emit('evidence:scp_blocked', {
@@ -206,7 +247,7 @@ export class EvidenceVault extends EventEmitter<EvidenceVaultEvents> {
         });
         return undefined;
       }
-      if (scpResult.action === 'sanitized' && scpResult.content) {
+      if (scpResult.action === 'sanitized') {
         const sanitized = parseScpJson(scpResult.content);
         if (!sanitized) {
           this.emit('evidence:scp_blocked', {
