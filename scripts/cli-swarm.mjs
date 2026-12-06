@@ -62,21 +62,36 @@ const LENSES = [
 ];
 
 // ── a rate-limited / quota-exhausted / errored backend must NEVER read as "clean" ──
-// A reply is a backend rate-limit only when it IS the backend's error, not when a finding mentions one:
-// a real finding with "line": 429, or a CWE-307 lead about missing rate limiting, must never be dropped.
-// So: short, carrying no findings JSON, and shaped like the CLI/API error (an error-prefixed line, a reply
-// that starts with the status text, or a JSON error code).
+// The decision is made from how the CLI ENDED, never from what the model wrote (TW #10 r2 M8): the exit code
+// and stderr. A reply that mentions "429" or "rate limiting" (a finding about a login route, a line number) can
+// neither drop a real finding nor stand in for an error.
+//   nonzero exit  + a rate-limit term anywhere in stderr          -> rate-limited
+//   exit 0        + no findings in the reply + an error-SHAPED
+//                   rate-limit line (or JSON error) on stderr      -> rate-limited
+//   exit 0 with findings in the reply                              -> never (the reply is used)
 const RL_TERMS = /(you'?ve hit your usage limit|usage limit|rate[ _-]?limit(?:ed|_exceeded| exceeded| reached)?|too many requests|quota exceeded|insufficient_quota|\b429\b)/i;
-function isRateLimited(text) {
-  const t = String(text || '').trim();
-  if (!t || t.length > 1500) return false;
-  try { if (extractFindings(t).length > 0) return false; } catch {}
-  if (/\[\s*\{[\s\S]*"(?:file|title|exact_code)"\s*:/.test(t)) return false;
-  if (/^(?:you'?ve hit your usage limit|429\b|too many requests|quota exceeded|insufficient_quota|rate[ _-]?limit(?:ed| exceeded| reached))/i.test(t)) return true;
-  for (const line of t.split('\n')) {
+const RL_JSON_ERROR = /"(?:type|code|status)"\s*:\s*"?(?:rate_limit\w*|insufficient_quota|429)"?/;
+const STDERR_RL_WINDOW = 8000;
+// an error-shaped line: an error/fatal prefix with a rate-limit term, or the CLI's own status text at line start
+function stderrHasRateLimitError(stderr) {
+  const e = String(stderr || '').slice(-STDERR_RL_WINDOW);
+  if (RL_JSON_ERROR.test(e)) return true;
+  for (const line of e.split('\n')) {
     if (/^\s*(?:error|err|fatal|\[error\])\b\W/i.test(line) && RL_TERMS.test(line)) return true;
+    if (/^\s*(?:you'?ve hit your usage limit|429\b|too many requests|quota exceeded|insufficient_quota|rate[ _-]?limit(?:ed| exceeded| reached))/i.test(line)) return true;
   }
-  return /"(?:type|code|status)"\s*:\s*"?(?:rate_limit\w*|insufficient_quota|429)"?/.test(t);
+  return false;
+}
+function replyHasFindings(reply) {
+  const t = String(reply || '');
+  try { if (extractFindings(t).length > 0) return true; } catch {}
+  return /\[\s*\{[\s\S]*"(?:file|title|exact_code)"\s*:/.test(t);
+}
+function isRateLimited({ code, stderr, reply } = {}) {
+  const e = String(stderr || '').slice(-STDERR_RL_WINDOW);
+  if (code !== 0) return RL_TERMS.test(e) || RL_JSON_ERROR.test(e);
+  if (replyHasFindings(reply)) return false;
+  return stderrHasRateLimitError(e);
 }
 
 // ── scope discipline: a bug in demo/test/benchmark code is NOT a library vuln ──
@@ -309,19 +324,22 @@ function runCodexAsync(repo, prompt, { model, label, timeoutMs = 10 * 60 * 1000 
     const settle = (r) => { if (done) return; done = true; clearTimeout(timer); killTree(child); rmOut(); resolve(r); };
     const readLast = () => { try { return fs.existsSync(outFile) ? fs.readFileSync(outFile, 'utf8') : ''; } catch { return ''; } };
     // resolve ON THE TIMER: a grandchild that still holds stdout must not keep the lens "running"
-    const timer = setTimeout(() => settle({ ok: false, text: readLast() || stdout, error: 'timeout', stderr: stderr.slice(-400), label }), timeoutMs);
+    const timer = setTimeout(() => settle({ ok: false, text: readLast() || stdout, error: 'timeout', stderr: stderr.slice(-400), label, ...(stderrHasRateLimitError(stderr) ? { rateLimited: true } : {}) }), timeoutMs);
     // capped on append (TW #10 L3): keep the head of stdout, the tail of stderr
     child.stdout.on('data', (d) => { stdout = appendCapped(stdout, d, STDOUT_CAP); });
     child.stderr.on('data', (d) => { stderr = (stderr + d.toString()).slice(-STDERR_CAP); });
     child.on('error', (e) => settle({ ok: false, text: '', error: e.message, label }));
-    child.on('close', () => {
+    child.on('close', (code, sig) => {
       if (done) return;
-      const out = readLast() || stdout || '';
-      // a rate-limited / quota-exhausted backend returns an error string, not findings.
-      // surface it explicitly so the run is flagged INVALID, never mistaken for "clean".
-      if (isRateLimited(out))
-        return settle({ ok: false, text: out, error: 'BACKEND rate-limited (usage limit)', rateLimited: true, label });
-      settle({ ok: true, text: out, label });
+      const reply = readLast() || stdout || '';
+      const errTail = stderr.slice(-400);
+      // a rate-limited / quota-exhausted backend returns an error, not findings: flag it explicitly so the run
+      // is partial or INVALID, never mistaken for "clean"
+      if (isRateLimited({ code, stderr, reply }))
+        return settle({ ok: false, text: reply, error: 'BACKEND rate-limited (usage limit)', rateLimited: true, stderr: errTail, label });
+      // any other non-zero exit or signal is a lost call too (the reply of a failed run is not trusted)
+      if (code !== 0) return settle({ ok: false, text: reply, error: `agent exited ${sig || code}`, stderr: errTail, label });
+      settle({ ok: true, text: reply, label });
     });
   });
 }
@@ -460,7 +478,6 @@ async function runWithSalvage({ run: rawRun, parse, prompt, label, timeoutMs, sa
       return { ok: false, items: [], attempts: attempt, salvaged: false, error: r.error || 'failed' };
     }
     lastError = lastKind === 'timeout' ? 'timeout' : 'unparseable output';
-    if (isRateLimited(r.text)) return { ok: false, items: [], attempts: attempt, salvaged: false, error: 'BACKEND rate-limited (usage limit)', rateLimited: true };
     const partial = scrubText(r.text);
     const notes = scrubText(r.stderr || '', 800);
     carriedPartial = partial; carriedNotes = notes;
@@ -608,11 +625,11 @@ async function selfTest() {
   ok('triage prompt has all 5 classifications', ['NOVEL_REAL', 'BY_DESIGN', 'KNOWN', 'LOW_VALUE', 'DUPLICATE'].every((c) => tp.includes(c)));
   ok('triage prompt clusters by root cause + is ruthless', /CLUSTER by ROOT CAUSE/.test(tp) && /RUTHLESS/.test(tp));
   ok('triage prompt lists the finding to classify', tp.includes('CWE-1') && tp.includes('a.py'));
-  ok('rate-limit detector catches usage-limit / 429 / quota', isRateLimited("ERROR: You've hit your usage limit. try again at 12:10 PM") && isRateLimited('429 Too Many Requests') && isRateLimited('quota exceeded'));
-  ok('rate-limit detector ignores normal findings output', !isRateLimited('[{"title":"x","file":"a.py","line":5,"cwe":"CWE-22"}]'));
-  ok('rate-limit detector: a real finding at line 429 is not a rate limit (Auditor N1)', !isRateLimited('[{"title":"eval of input","file":"lib/a.js","line":429,"cwe":"CWE-95","exact_code":"return eval(userInput);"}]'));
-  ok('rate-limit detector: a finding about missing rate limiting is not a rate limit', !isRateLimited('Found one issue.\n[{"title":"no rate limit on login (429 never returned)","file":"lib/login.js","line":12,"cwe":"CWE-307"}]') && !isRateLimited('The login route has no rate limiting; nothing else found.\n[]'));
-  ok('rate-limit detector: structured errors are still caught', isRateLimited('ERROR: rate limit exceeded, retry later') && isRateLimited('{"error":{"type":"rate_limit_error","message":"slow down"}}') && isRateLimited('error: 429 Too Many Requests') && isRateLimited('Too many requests'));
+  { const f429 = '[{"title":"eval of input","file":"lib/a.js","line":429,"cwe":"CWE-95","exact_code":"return eval(userInput);"}]';
+    ok('rate-limit: nonzero exit + a rate-limit term on stderr is rate-limited', isRateLimited({ code: 1, stderr: "ERROR: You've hit your usage limit. try again at 12:10 PM", reply: '' }) && isRateLimited({ code: 1, stderr: 'HTTP 429', reply: '' }) && isRateLimited({ code: 2, stderr: 'quota exceeded', reply: '' }) && isRateLimited({ code: 1, stderr: '{"error":{"type":"rate_limit_error"}}', reply: '' }));
+    ok('rate-limit: the reply text alone never decides it (TW #10 r2 M8)', !isRateLimited({ code: 0, stderr: '', reply: 'ERROR: You\'ve hit your usage limit' }) && !isRateLimited({ code: 0, stderr: '', reply: '429 Too Many Requests' }) && !isRateLimited({ code: 1, stderr: 'segfault', reply: 'rate limit exceeded' }));
+    ok('rate-limit: a finding that mentions 429, with a 429 on stderr, is still kept at exit 0', !isRateLimited({ code: 0, stderr: 'error: 429 Too Many Requests (retrying)', reply: f429 }) && !isRateLimited({ code: 0, stderr: '', reply: f429 }));
+    ok('rate-limit: exit 0 with no findings and an error-shaped stderr line is rate-limited, a plain mention is not', isRateLimited({ code: 0, stderr: 'error: 429 Too Many Requests', reply: '[]' }) && isRateLimited({ code: 0, stderr: '', reply: '', ...{} }) === false && !isRateLimited({ code: 0, stderr: 'read lib/a.js line 429 ok', reply: '[]' })); }
 
   // ── worker pool: priority order, input-order results, concurrency cap ──
   { const started = []; let live = 0, maxLive = 0;
@@ -673,9 +690,12 @@ async function selfTest() {
   { const m = mk(() => ({ ok: false, text: "You've hit your usage limit", error: 'BACKEND rate-limited (usage limit)', rateLimited: true }));
     const r = await runWithSalvage({ run: m.run, parse, prompt: 'P', label: 'l', timeoutMs: 1, salvageTimeoutMs: 1, maxAttempts: 3 });
     ok('salvage: a rate-limit reply is never salvaged or retried', !r.ok && r.rateLimited && m.calls.length === 1);
-    const m2 = mk(() => T("ERROR: You've hit your usage limit. try again later"));
+    const m2 = mk(() => ({ ok: false, text: 'half', error: 'timeout', stderr: 'error: usage limit', rateLimited: true }));
     const r2 = await runWithSalvage({ run: m2.run, parse, prompt: 'P', label: 'l', timeoutMs: 1, salvageTimeoutMs: 1, maxAttempts: 3 });
-    ok('salvage: a timeout whose text is a rate-limit notice is not salvaged either', !r2.ok && r2.rateLimited && m2.calls.length === 1);
+    ok('salvage: a timeout the run flagged rate-limited (from stderr) is not salvaged either', !r2.ok && r2.rateLimited && m2.calls.length === 1);
+    const m3b = mk((p) => (p.startsWith('A specialist run') ? { ok: true, text: GOOD } : T("ERROR: You've hit your usage limit. try again later")));
+    const r3b = await runWithSalvage({ run: m3b.run, parse, prompt: 'P', label: 'l', timeoutMs: 1, salvageTimeoutMs: 1 });
+    ok('salvage: a timeout whose TEXT merely reads like a rate limit is not treated as one (text never decides)', r3b.ok && r3b.salvaged && !r3b.rateLimited);
     const m3 = mk(() => ({ ok: false, text: '', error: 'spawn codex ENOENT' }));
     const r3 = await runWithSalvage({ run: m3.run, parse, prompt: 'P', label: 'l', timeoutMs: 1, salvageTimeoutMs: 1, maxAttempts: 3 });
     ok('salvage: a spawn error is neither salvaged nor requeued', !r3.ok && r3.error === 'spawn codex ENOENT' && m3.calls.length === 1); }
