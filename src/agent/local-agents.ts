@@ -13,7 +13,7 @@
 // =============================================================================
 
 import { execFile, execFileSync, spawn } from 'child_process';
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { accessSync, constants as fsConstants, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'fs';
 import { homedir, tmpdir, userInfo } from 'os';
 import { isAbsolute, join } from 'path';
@@ -545,11 +545,53 @@ export interface PoolTask {
 export type PoolAdmitDecision = { allow: true } | { allow: false; reason: string };
 
 export interface PoolAdmitRequest {
-  task: PoolTask;
+  /** a frozen snapshot taken at submit(): later changes to the caller's object never reach admit or the spawn */
+  task: Readonly<PoolTask>;
   agent: LocalAgentId;
   /** 1-based attempt number of the spawn about to happen */
   attempt: number;
   stage: PoolStage;
+  /** the EXACT prompt this spawn will send (a requeue or conclude prompt includes carried, untrusted text) */
+  prompt: string;
+  /** the model this spawn will use, if any */
+  model?: string;
+  /** sha256 over agent, model, stage and prompt; the spawn re-checks it, so an approval covers exactly this */
+  digest: string;
+}
+
+/** sha256 hex digest binding one spawn: what admit approved is what runs. */
+export function spawnDigest(agent: string, model: string | undefined, stage: PoolStage, prompt: string): string {
+  return createHash('sha256').update(JSON.stringify([agent, model ?? '', stage, prompt])).digest('hex');
+}
+
+const deepFreeze = <T>(v: T): T => {
+  if (v && typeof v === 'object' && !Object.isFrozen(v)) {
+    Object.freeze(v);
+    for (const k of Object.keys(v as object)) deepFreeze((v as Record<string, unknown>)[k]);
+  }
+  return v;
+};
+
+/**
+ * Copy every field of a task ONCE (a getter cannot answer differently later) into a deep-frozen snapshot.
+ * Throws on a task that cannot be snapshotted (prompt not a string, meta not cloneable).
+ */
+export function snapshotTask(task: PoolTask): Readonly<PoolTask> {
+  if (!task || typeof task !== 'object') throw new Error('task is not an object');
+  const { id, prompt, priority, timeoutMs, agent, model, maxChars, validate, meta, maxAttempts, salvage } = task;
+  if (typeof prompt !== 'string') throw new Error('task prompt is not a string');
+  const snap: PoolTask = { id: String(id), prompt };
+  const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+  if (num(priority) !== undefined) snap.priority = priority;
+  if (num(timeoutMs) !== undefined) snap.timeoutMs = timeoutMs;
+  if (typeof agent === 'string') snap.agent = agent;
+  if (typeof model === 'string') snap.model = model;
+  if (num(maxChars) !== undefined) snap.maxChars = maxChars;
+  if (typeof validate === 'function') snap.validate = validate;
+  if (meta !== undefined) snap.meta = structuredClone(meta);
+  if (num(maxAttempts) !== undefined) snap.maxAttempts = maxAttempts;
+  if (typeof salvage === 'boolean') snap.salvage = salvage;
+  return deepFreeze(snap);
 }
 
 /**
@@ -584,7 +626,7 @@ export interface SalvageReport {
 }
 
 export interface SalvageContext {
-  task: PoolTask;
+  task: Readonly<PoolTask>;
   kind: 'timeout' | 'unusable';
   partial: string;
   notes: string;
@@ -646,7 +688,8 @@ export interface WorkerPoolOptions {
 }
 
 interface PoolEntry {
-  task: PoolTask;
+  /** frozen snapshot taken at submit() */
+  task: Readonly<PoolTask>;
   seq: number;
   attempt: number;
   history: PoolAttemptRecord[];
@@ -740,9 +783,15 @@ export class WorkerPool {
 
   /** Queue a task. Resolves with the task's result; never rejects. */
   submit(task: PoolTask): Promise<PoolTaskResult> {
+    // snapshot before anything awaits: admit and every spawn see this copy, never the caller's live object
+    let snap: Readonly<PoolTask>;
+    try { snap = snapshotTask(task); } catch {
+      const id = (() => { try { return String(task?.id); } catch { return 'unknown'; } })();
+      return Promise.resolve({ id, outcome: 'rejected', attempts: 0, output: '', reason: 'task could not be snapshotted (prompt must be a string, meta must be cloneable)', durationMs: 0, history: [] });
+    }
     return new Promise<PoolTaskResult>((resolve) => {
       void this.healthCheck().then(() => {
-        this.enqueue({ task, seq: ++this.seq, attempt: 1, history: [], startedAt: Date.now(), resolve });
+        this.enqueue({ task: snap, seq: ++this.seq, attempt: 1, history: [], startedAt: Date.now(), resolve });
         this.schedulePump();
       });
     });
@@ -805,7 +854,7 @@ export class WorkerPool {
   }
 
   /** The agent a task would run on right now, or null if none is free. 'none' = can never run. */
-  protected pickAgent(task: PoolTask): LocalAgentId | null | 'none' {
+  protected pickAgent(task: Readonly<PoolTask>): LocalAgentId | null | 'none' {
     if (task.agent) {
       if (!this.sched.has(task.agent) || !this.ready?.has(task.agent) || this.benched.has(task.agent)) return 'none';
       return this.agentHasSlot(task.agent) ? task.agent : null;
@@ -856,14 +905,20 @@ export class WorkerPool {
     });
   }
 
-  protected async admitSpawn(task: PoolTask, agent: LocalAgentId, attempt: number, stage: PoolStage): Promise<PoolAdmitDecision> {
+  protected async admitSpawn(task: Readonly<PoolTask>, agent: LocalAgentId, attempt: number, stage: PoolStage, prompt: string): Promise<PoolAdmitDecision & { digest: string }> {
+    const digest = spawnDigest(agent, task.model, stage, prompt);
+    const d0 = await this.admitDecision({ task, agent, attempt, stage, prompt, model: task.model, digest });
+    return { ...d0, digest };
+  }
+
+  protected async admitDecision(req: PoolAdmitRequest): Promise<PoolAdmitDecision> {
     if (!this.admit) return { allow: true };
     let timer: NodeJS.Timeout | undefined;
     try {
       const timeout = new Promise<PoolAdmitDecision>((resolve) => {
         timer = setTimeout(() => resolve({ allow: false, reason: `admit check timed out after ${this.admitTimeoutMs}ms` }), this.admitTimeoutMs);
       });
-      const d = await Promise.race([Promise.resolve(this.admit({ task, agent, attempt, stage })), timeout]);
+      const d = await Promise.race([Promise.resolve(this.admit(req)), timeout]);
       if (d && d.allow === true) return { allow: true };
       return { allow: false, reason: (d && 'reason' in d && d.reason) || 'denied by admit gate' };
     } catch (e) {
@@ -894,15 +949,21 @@ export class WorkerPool {
   protected async execute(entry: PoolEntry, agent: LocalAgentId): Promise<void> {
     const { task } = entry;
     const stage: PoolStage = entry.attempt > 1 ? 'requeue' : 'run';
-    const decision = await this.admitSpawn(task, agent, entry.attempt, stage);
+    const prompt = entry.prompt ?? task.prompt;
+    const decision = await this.admitSpawn(task, agent, entry.attempt, stage, prompt);
     if (!decision.allow) {
       this.finish(entry, { outcome: 'rejected', agent, output: '', reason: decision.reason, salvage: entry.lastSalvage });
+      return;
+    }
+    // the spawn must be exactly what admit approved
+    if (spawnDigest(agent, task.model, stage, prompt) !== decision.digest) {
+      this.finish(entry, { outcome: 'rejected', agent, output: '', reason: 'spawn does not match the approved prompt digest', salvage: entry.lastSalvage });
       return;
     }
     const baseTimeout = task.timeoutMs ?? this.defaultTimeoutMs;
     const timeoutMs = clampTimeout(baseTimeout * Math.pow(this.requeueTimeoutFactor, entry.attempt - 1));
     const t0 = Date.now();
-    const r = await this.safeRun(agent, entry.prompt ?? task.prompt, { model: task.model, timeoutMs, maxChars: task.maxChars, profile: 'work', allowYolo: false });
+    const r = await this.safeRun(agent, prompt, { model: task.model, timeoutMs, maxChars: task.maxChars, profile: 'work', allowYolo: false });
     const durationMs = Date.now() - t0;
     const record = (outcome: PoolAttemptRecord['outcome']): void => {
       entry.history.push({ attempt: entry.attempt, stage, agent, outcome, durationMs });
@@ -946,7 +1007,7 @@ export class WorkerPool {
       : { outcome: 'failed', agent, output: r.output, error: 'output failed validation', notes: r.notes, salvage: report });
   }
 
-  protected taskAttempts(task: PoolTask): number {
+  protected taskAttempts(task: Readonly<PoolTask>): number {
     return Math.min(POOL_MAX_ATTEMPTS, Math.max(1, Math.floor(task.maxAttempts ?? this.maxAttempts)));
   }
 
@@ -955,7 +1016,7 @@ export class WorkerPool {
     return !!this.admit && entry.attempt < this.taskAttempts(entry.task);
   }
 
-  protected continuationPrompt(task: PoolTask, partial: string, notes: string, kind: SalvageContext['kind']): string {
+  protected continuationPrompt(task: Readonly<PoolTask>, partial: string, notes: string, kind: SalvageContext['kind']): string {
     const bits = [partial, notes].filter((x) => x.trim());
     if (!bits.length) return task.prompt;
     const data = bits.join('\n---\n').slice(-SALVAGE_PROMPT_CAP);
@@ -981,11 +1042,13 @@ export class WorkerPool {
     // Output that is already usable on its own needs no model call.
     if (kind === 'timeout' && partial && task.validate && valid(partial)) { report.usable = true; return report; }
 
-    const decision = await this.admitSpawn(task, agent, entry.attempt, 'salvage');
-    if (!decision.allow) { report.skipped = `salvage not admitted: ${decision.reason}`; return report; }
-
+    // build the conclude prompt FIRST, so admit sees (and the digest binds) the exact text that will be sent
     const ctx: SalvageContext = { task, kind, partial, notes };
-    const prompt = (this.salvageOpts.buildPrompt ?? defaultConcludePrompt)(ctx);
+    let prompt: string;
+    try { prompt = String((this.salvageOpts.buildPrompt ?? defaultConcludePrompt)(ctx)); } catch { report.skipped = 'conclude prompt could not be built'; return report; }
+    const decision = await this.admitSpawn(task, agent, entry.attempt, 'salvage', prompt);
+    if (!decision.allow) { report.skipped = `salvage not admitted: ${decision.reason}`; return report; }
+    if (spawnDigest(agent, task.model, 'salvage', prompt) !== decision.digest) { report.skipped = 'conclude prompt does not match the approved digest'; return report; }
     const t0 = Date.now();
     const r = await this.safeRun(agent, prompt, {
       model: task.model,
@@ -1092,7 +1155,7 @@ export function createGovernedAdmit(opts: GovernedAdmitOptions): PoolAdmit {
     if (g.allowed) return { allow: true };
     if (!g.requiresApproval) return { allow: false, reason: g.reason || 'blocked by risk-tier gate' };
     if (!opts.hitl) return { allow: false, reason: `${tool} needs human approval and no approval channel is wired` };
-    const action = `${req.stage} (attempt ${req.attempt}) of ${tool}${target ? ` against ${target}` : ''} on ${req.agent}`;
+    const action = `${req.stage} (attempt ${req.attempt}) of ${tool}${target ? ` against ${target}` : ''} on ${req.agent}; prompt sha256 ${req.digest}`;
     const approved = await opts.hitl.requestApproval(opts.operatorId || 'worker-pool', opts.operatorArchetype || 'POOL', tool, action, g.tier);
     return approved ? { allow: true } : { allow: false, reason: 'human approval denied or timed out' };
   };

@@ -6,10 +6,10 @@ import { describe, it, expect } from 'vitest';
 import { mkdtempSync, writeFileSync, chmodSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { WorkerPool, createGovernedAdmit, makeFence, runLocalAgent } from '../agent/local-agents.js';
+import { WorkerPool, createGovernedAdmit, makeFence, runLocalAgent, spawnDigest } from '../agent/local-agents.js';
 import { RiskTierGate } from '../governance/risk-tiers.js';
 import { HITLGateManager } from '../governance/hitl.js';
-import type { AgentDetection, AgentRunResult, LocalAgentId, PoolTask, WorkerPoolDeps } from '../agent/local-agents.js';
+import type { AgentDetection, AgentRunResult, LocalAgentId, PoolAdmitRequest, PoolTask, WorkerPoolDeps } from '../agent/local-agents.js';
 
 const det = (id: LocalAgentId, ready = true): AgentDetection => ({
   id, label: id, vendor: 'x', bin: id, blurb: '', invokeHint: '', installed: ready, authed: ready, ready,
@@ -226,6 +226,88 @@ describe('WorkerPool — admit gate', () => {
     expect(quick.outcome).toBe('ok');
     approve();
     expect((await slow).outcome).toBe('ok');
+  });
+});
+
+describe('WorkerPool — admit approves a frozen snapshot bound by digest (TW #10 M5)', () => {
+  it('changing the task during a slow admit changes nothing: the spawn uses the submitted prompt, model and agent', async () => {
+    const seen: { prompt: string; model?: string; agent: string }[] = [];
+    const run: WorkerPoolDeps['run'] = async (agent, prompt, o) => { seen.push({ agent, prompt, model: o.model }); return { ok: true, latencyMs: 1, output: 'out' }; };
+    const reqs: PoolAdmitRequest[] = [];
+    const t: PoolTask = { id: 't', prompt: 'benign prompt', model: 'm1', agent: 'claude', meta: { tool: 'dns_lookup', nested: { target: 'a.example.invalid' } } };
+    const pool = new WorkerPool({ admit: async (req) => { reqs.push(req); await sleep(40); return { allow: true }; }, deps: { run, detect: detectAll() } });
+    const p = pool.submit(t);
+    await sleep(15);
+    t.prompt = 'MUTATED_AFTER_ADMIT_START'; t.model = 'm-mutated'; t.agent = 'hermes';
+    (t.meta as Record<string, unknown>).tool = 'port_scan';
+    ((t.meta as Record<string, Record<string, unknown>>).nested).target = 'other.example.invalid';
+    const r = await p;
+    expect(r.outcome).toBe('ok');
+    expect(seen).toEqual([{ agent: 'claude', prompt: 'benign prompt', model: 'm1' }]);
+    expect(reqs[0].task.prompt).toBe('benign prompt');
+    expect(reqs[0].task.meta).toEqual({ tool: 'dns_lookup', nested: { target: 'a.example.invalid' } });
+  });
+
+  it('admit gets a deep-frozen task plus the exact prompt, model and a digest that binds them', async () => {
+    const f = fakeRunner();
+    const reqs: PoolAdmitRequest[] = [];
+    const pool = new WorkerPool({ admit: (req) => { reqs.push(req); return { allow: true }; }, deps: { run: f.run, detect: detectAll(['claude']) } });
+    await pool.submit(task('a', { model: 'm1', meta: { tool: 'x', deep: { y: 1 } } }));
+    const req = reqs[0];
+    expect(Object.isFrozen(req.task)).toBe(true);
+    expect(Object.isFrozen(req.task.meta)).toBe(true);
+    expect(Object.isFrozen((req.task.meta as Record<string, unknown>).deep)).toBe(true);
+    expect(() => { (req.task as PoolTask).prompt = 'x'; }).toThrow();
+    expect(req.prompt).toBe(f.calls[0].prompt);
+    expect(req.model).toBe('m1');
+    expect(req.digest).toBe(spawnDigest('claude', 'm1', 'run', f.calls[0].prompt));
+    expect(spawnDigest('claude', 'm1', 'run', 'p')).not.toBe(spawnDigest('claude', 'm2', 'run', 'p'));
+    expect(spawnDigest('claude', 'm1', 'run', 'p')).not.toBe(spawnDigest('codex', 'm1', 'run', 'p'));
+  });
+
+  it('the requeue and conclude prompts are what admit saw: carried text is approved, not added after approval', async () => {
+    const f = fakeRunner((c) => (c.prompt.startsWith('p-') ? { ok: false, latencyMs: 1, output: 'half done', error: 'timed out', timedOut: true } : { ok: false, latencyMs: 1, output: '', error: 'timed out', timedOut: true }));
+    const reqs: PoolAdmitRequest[] = [];
+    const pool = new WorkerPool({ maxAttempts: 2, admit: (req) => { reqs.push(req); return { allow: true }; }, deps: { run: f.run, detect: detectAll(['claude']) } });
+    await pool.submit(task('t', { validate: (s) => s.startsWith('[') }));
+    expect(reqs.map((r) => r.stage)).toEqual(['run', 'salvage', 'requeue', 'salvage']);
+    expect(f.calls.map((c) => c.prompt)).toEqual(reqs.slice(0, f.calls.length).map((r) => r.prompt));
+    for (const [i, r] of reqs.slice(0, f.calls.length).entries()) expect(r.digest).toBe(spawnDigest(f.calls[i].agent, undefined, r.stage, f.calls[i].prompt));
+    expect(reqs[1].prompt).toContain('half done');
+  });
+
+  it('a task that cannot be snapshotted is rejected with no admit call and no spawn', async () => {
+    const f = fakeRunner();
+    let admits = 0;
+    const pool = new WorkerPool({ admit: () => { admits++; return { allow: true }; }, deps: { run: f.run, detect: detectAll() } });
+    const r1 = await pool.submit({ id: 'x', prompt: 42 as unknown as string });
+    const r2 = await pool.submit({ id: 'y', prompt: 'p', meta: { fn: () => 1 } });
+    expect([r1.outcome, r2.outcome]).toEqual(['rejected', 'rejected']);
+    expect(admits).toBe(0);
+    expect(f.calls).toHaveLength(0);
+  });
+
+  it('a getter on the task is read once at submit', async () => {
+    const f = fakeRunner();
+    let reads = 0;
+    const t = { id: 'g', get prompt() { reads++; return reads === 1 ? 'first read' : 'LATER READ'; } } as PoolTask;
+    const pool = new WorkerPool({ admit: () => ({ allow: true }), deps: { run: f.run, detect: detectAll(['claude']) } });
+    await pool.submit(t);
+    expect(f.calls[0].prompt).toBe('first read');
+    expect(reads).toBe(1);
+  });
+
+  it('the governed admit shows the human the prompt digest', async () => {
+    const actions: string[] = [];
+    const admit = createGovernedAdmit({
+      gate: { getToolTier: () => 'high', checkGate: async () => ({ allowed: false, requiresApproval: true, tier: 'high' as const }) } as never,
+      hitl: { requestApproval: async (_o: string, _a: string, _t: string, action: string) => { actions.push(action); return true; } } as never,
+    });
+    const f = fakeRunner();
+    const reqs: PoolAdmitRequest[] = [];
+    const pool = new WorkerPool({ admit: async (req) => { reqs.push(req); return admit(req); }, deps: { run: f.run, detect: detectAll(['claude']) } });
+    await pool.submit(task('h', { meta: { tool: 'exploit_tool', target: 'a.example.invalid' } }));
+    expect(actions[0]).toContain(reqs[0].digest);
   });
 });
 
