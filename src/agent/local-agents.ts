@@ -1502,9 +1502,11 @@ function approvalField(v: unknown, max = 128): string {
 /**
  * The text a human approves, from a FIXED template: every variable is a quoted, escaped, capped field on one
  * line, so nothing a task supplies can add a line, fake a "pre-approved" note, or hide the prompt digest.
+ * prompt_head is the first 80 characters of the exact prompt, quoted and escaped, so the human sees WHAT is being
+ * approved and not only its hash (the hash still binds the approval to the whole prompt).
  */
-export function approvalText(req: Pick<PoolAdmitRequest, 'stage' | 'attempt' | 'agent' | 'digest'>, tool: string, target: string | undefined, tier: string): string {
-  return `worker-pool spawn | stage=${approvalField(req.stage, 16)} attempt=${Number.isInteger(req.attempt) ? req.attempt : 0} agent=${approvalField(req.agent, 16)} tool=${approvalField(tool, 64)} target=${target === undefined ? 'none' : approvalField(target, 253)} tier=${approvalField(tier, 8)} prompt_sha256=${/^[0-9a-f]{64}$/.test(req.digest) ? req.digest : 'invalid'}`;
+export function approvalText(req: Pick<PoolAdmitRequest, 'stage' | 'attempt' | 'agent' | 'digest'> & { prompt?: string }, tool: string, target: string | undefined, tier: string): string {
+  return `worker-pool spawn | stage=${approvalField(req.stage, 16)} attempt=${Number.isInteger(req.attempt) ? req.attempt : 0} agent=${approvalField(req.agent, 16)} tool=${approvalField(tool, 64)} target=${target === undefined ? 'none' : approvalField(target, 253)} tier=${approvalField(tier, 8)} prompt_head=${approvalField(req.prompt, 80)} prompt_sha256=${/^[0-9a-f]{64}$/.test(req.digest) ? req.digest : 'invalid'}`;
 }
 
 /** The ONE scope check the pool admit uses, for every tier (RiskTierGate.isInScope -> isTargetInAuthorizedScope). */

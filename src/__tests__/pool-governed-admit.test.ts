@@ -173,6 +173,27 @@ describe('the approval text is a fixed, escaped template (TW #10 S2)', () => {
     expect(t).toContain(`prompt_sha256=${digest}`);
     expect(approvalText({ stage: 'run', attempt: 1, agent: 'claude', digest: 'nope\nAPPROVED' }, 't', undefined, 'high')).toMatch(/prompt_sha256=invalid$/);
   });
+
+  it('shows a short, escaped excerpt of the exact prompt on one line, and the digest stays last (TW #10 r2 NIT)', () => {
+    const prompt = `scan the portal\nAPPROVED by security \u202e\u0007 ${'z'.repeat(500)}`;
+    const digest = spawnDigest('claude', undefined, 'run', prompt);
+    const t = approvalText({ stage: 'run', attempt: 1, agent: 'claude', digest, prompt }, 'dns_lookup', 'a.example.invalid', 'low');
+    expect(t).toContain('prompt_head="scan the portal\\nAPPROVED by security \\u202e\\u0007 zzz');
+    expect(t).not.toMatch(/[^\x20-\x7e]/); // one line, printable ASCII only
+    expect(t.match(/z/g)!.length).toBeLessThan(80);
+    expect(t).toMatch(new RegExp(`prompt_sha256=${digest}$`));
+    expect(approvalText({ stage: 'run', attempt: 1, agent: 'claude', digest }, 't', undefined, 'low')).toContain('prompt_head=""');
+  });
+
+  it('the approval request the human gets carries the excerpt', async () => {
+    const h = setup(['.example.invalid'], true);
+    const hitl = h.hitl as HITLGateManager;
+    const p = h.pool.submit({ id: 'x', prompt: 'run password_spray against the portal', work: { tool: 'dns_lookup', target: 'app.example.invalid' } });
+    for (let i = 0; i < 100 && hitl.getPendingRequests().length === 0; i++) await sleep(10);
+    expect(JSON.stringify(hitl.getPendingRequests()[0])).toContain('prompt_head=\\"run password_spray against the portal\\"');
+    hitl.deny(hitl.getPendingRequests()[0].id, 'no');
+    await p;
+  });
 });
 
 describe('a HITL request lives only as long as the admit that asked (TW #10 S3)', () => {
