@@ -1,0 +1,92 @@
+/**
+ * The single seam every investigation-board read and write passes through.
+ *
+ * Today the default is a pass-through. A later change wires SCP here:
+ * writes map to SCP sink `state`, reads map to sink `llm_context`.
+ * Keeping both directions behind one interface means that change touches
+ * one constructor argument, not every board method.
+ */
+
+import type { InvestigationEdge, InvestigationAnchor, InvestigationKind, InvestigationNode } from './types.js';
+import type { RiskTier } from '../governance/risk-tiers.js';
+
+/** Mirrors the subset of SCPSink values the board uses. */
+export type BoardSink = 'state' | 'llm_context';
+
+/** What a board write wants to store. `text` is the free text a gate may inspect or sanitize. */
+export interface BoardWrite {
+  sink: 'state';
+  missionId: string;
+  /** The node kind being written. */
+  kind: InvestigationKind;
+  /** Worker or human id behind the write. */
+  author: string;
+  text: string;
+  /** Structured, non-free-text fields for context (intent target and tool). Read-only for the gate. */
+  fields?: Readonly<Record<string, string>>;
+}
+
+export type BoardWriteVerdict =
+  | { action: 'allow'; text: string }
+  | { action: 'reject'; reason: string };
+
+export interface IntentState {
+  id: string;
+  target: string;
+  tool: string;
+  status: 'open' | 'claimed' | 'concluded';
+  worker?: string;
+  claimedAt?: string;
+  lastHeartbeatAt?: string;
+  expiresAt?: string;
+  concludedAt?: string;
+  tier?: RiskTier;
+  humanApproved?: boolean;
+}
+
+export interface ReasonLockState {
+  holder: string;
+  acquiredAt: string;
+  lastHeartbeatAt: string;
+  expiresAt: string;
+}
+
+/** A point-in-time copy of the board. Nothing in it aliases live state. */
+export interface BoardView {
+  missionId: string;
+  generatedAt: string;
+  nodes: InvestigationNode[];
+  edges: InvestigationEdge[];
+  anchors: InvestigationAnchor[];
+  intents: IntentState[];
+  reason?: ReasonLockState;
+}
+
+export interface BoardRead {
+  sink: 'llm_context';
+  missionId: string;
+  /** Worker or human id asking to read. */
+  reader: string;
+  view: BoardView;
+}
+
+export type BoardReadVerdict =
+  | { action: 'allow'; view: BoardView }
+  | { action: 'reject'; reason: string };
+
+export interface BoardContentGate {
+  /** Runs before any free text is stored on the board. */
+  inspectWrite(write: BoardWrite): Promise<BoardWriteVerdict>;
+  /** Runs before any board view leaves the board (agent prompts, exports). */
+  inspectRead(read: BoardRead): Promise<BoardReadVerdict>;
+}
+
+/** Default gate: stores and returns content unchanged. Replace with an SCP-backed gate. */
+export const passThroughContentGate: BoardContentGate = {
+  async inspectWrite(write) {
+    return { action: 'allow', text: write.text };
+  },
+  async inspectRead(read) {
+    return { action: 'allow', view: read.view };
+  },
+};
