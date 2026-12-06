@@ -388,6 +388,16 @@ describe('WorkerPool — salvage and requeue of timed-out work', () => {
     });
   }
 
+  it('the conclude prompt keeps the whole original task and caps only the data (TW #10 L6)', async () => {
+    const longTask = 'step '.repeat(2000) + '\nOutput a SINGLE JSON array on the LAST line.';
+    const f = fakeRunner((c) => (c.prompt === longTask ? timedOut('z'.repeat(10000)) : okRun('[]')));
+    const pool = new WorkerPool({ admit: allow, deps: { run: f.run, detect: detectAll(['claude']) } });
+    await pool.submit({ id: 'l', prompt: longTask, validate: json });
+    const p = f.calls[1].prompt;
+    expect(p).toContain(JSON.stringify(longTask));
+    expect(p).not.toContain('z'.repeat(4001));
+  });
+
   it('makeFence never uses a nonce that occurs in the data', () => {
     const fence1 = makeFence(['abc']);
     const fence2 = makeFence([`contains ${fence1.nonce} inside`]);

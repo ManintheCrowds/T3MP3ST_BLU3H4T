@@ -869,7 +869,7 @@ export function makeFence(datas: string[]): Fence {
 function defaultConcludePrompt(ctx: SalvageContext): string {
   const partial = ctx.partial.slice(-SALVAGE_PROMPT_CAP);
   const notes = ctx.notes.slice(-SALVAGE_PROMPT_CAP);
-  const original = ctx.task.prompt.slice(0, SALVAGE_PROMPT_CAP);
+  const original = ctx.task.prompt; // instructions are never cut (the output format often sits at the end); only data is capped
   const f = makeFence([partial, notes, original]);
   const parts = [partial && f.block('PARTIAL_OUTPUT', partial), notes && f.block('PROGRESS_NOTES', notes)].filter(Boolean);
   return `The run below was stopped (${ctx.kind === 'timeout' ? 'it timed out' : 'its output was unusable'}) before it finished. Conclude it now.

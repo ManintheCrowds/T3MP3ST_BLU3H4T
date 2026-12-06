@@ -227,7 +227,7 @@ function makeFence(datas) {
 }
 
 function concludePrompt(originalPrompt, partial, notes, kind) {
-  const original = String(originalPrompt).slice(0, 8000);
+  const original = String(originalPrompt); // instructions are never cut (the output format sits at the end); only data is capped
   const f = makeFence([original, partial || '', notes || '']);
   const parts = [partial && f.block('PARTIAL_OUTPUT', partial), notes && f.block('PROGRESS_NOTES', notes)].filter(Boolean);
   return `A specialist run on this repository was stopped (${kind === 'timeout' ? 'it timed out' : 'its output was unparseable'}) before it finished. Conclude it now.
@@ -413,6 +413,9 @@ async function selfTest() {
     }
     ok('fence: reassembled and fake markers cannot close or open a block (partial, notes, original task, continuation)', allOk);
     const f1 = makeFence(['a']); const f2 = makeFence([`has ${f1.nonce}`]);
+    { const longTask = 'x'.repeat(12000) + '\nOutput a SINGLE JSON array on the LAST line.';
+      const lp = concludePrompt(longTask, 'p', '', 'timeout');
+      ok('conclude prompt keeps the whole original task, including a format line past 8,000 chars', lp.includes(JSON.stringify(longTask))); }
     ok('fence: nonce is fresh per render and never occurs in the data', f1.nonce !== f2.nonce && /^[0-9a-f]{16}$/.test(f1.nonce)); }
   { const m = mk(() => T(''));
     const r = await runWithSalvage({ run: m.run, parse, prompt: 'P', label: 'l', timeoutMs: 1, salvageTimeoutMs: 1 });
