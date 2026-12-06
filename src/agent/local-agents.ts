@@ -657,8 +657,13 @@ export interface PoolTaskResult {
   agent?: LocalAgentId;
   /** spawns made for the task's work (excludes salvage passes) */
   attempts: number;
-  /** the output of the last attempt (partial when the outcome is timed_out) */
+  /** the output of the last attempt (partial when the outcome is timed_out); always '' for a salvaged result */
   output: string;
+  /**
+   * Set only when outcome is 'salvaged': text recovered from stopped work. UNVERIFIED and possibly
+   * attacker-influenced; it passed only task.validate. Re-check it (scope, quote gate, content gate) before use.
+   */
+  recovered?: string;
   error?: string;
   /** why the task was rejected / cancelled */
   reason?: string;
@@ -1020,7 +1025,8 @@ export class WorkerPool {
     const report = await this.salvage(entry, agent, kind, r.output, r.notes ?? '');
     if (report) entry.lastSalvage = report;
     if (report?.usable) {
-      this.finish(entry, { outcome: 'salvaged', salvaged: true, agent, output: report.concluded ?? report.partial, notes: r.notes, salvage: report });
+      // recovered text never shares `output` with clean results: a caller reading only .output gets nothing
+      this.finish(entry, { outcome: 'salvaged', salvaged: true, agent, output: '', recovered: report.concluded ?? report.partial, notes: r.notes, salvage: report });
       return;
     }
     if (this.canRequeue(entry)) {
@@ -1066,11 +1072,14 @@ export class WorkerPool {
     const partial = partialRaw.trim();
     const notes = notesRaw.trim();
     const report: SalvageReport = { partial, notes, usable: false };
-    const valid = (s: string): boolean => (task.validate ? safeValidate(task.validate, s) : s.trim().length > 0);
     if (!this.admit) { report.skipped = 'no admit gate configured'; return report; }
+    // salvage needs a real validator: "any non-empty reply" is not a usable-output test
+    const validate = task.validate;
+    if (!validate) { report.skipped = 'no validator: salvage needs task.validate'; return report; }
+    const valid = (s: string): boolean => safeValidate(validate, s);
     if (!partial && !notes) { report.skipped = 'nothing to salvage'; return report; }
     // Output that is already usable on its own needs no model call.
-    if (kind === 'timeout' && partial && task.validate && valid(partial)) { report.usable = true; return report; }
+    if (kind === 'timeout' && partial && valid(partial)) { report.usable = true; return report; }
 
     // build the conclude prompt FIRST, so admit sees (and the digest binds) the exact text that will be sent
     const ctx: SalvageContext = { task, kind, partial, notes };

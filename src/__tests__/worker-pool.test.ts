@@ -231,6 +231,31 @@ describe('WorkerPool — admit gate', () => {
   });
 });
 
+describe('WorkerPool — salvaged text is kept apart from clean output (TW #10 S9)', () => {
+  const timedOut: AgentRunResult = { ok: false, latencyMs: 1, output: 'half an answer', error: 'timed out', timedOut: true };
+  it('a salvaged result has an empty output and the recovered text in its own field', async () => {
+    const f = fakeRunner((c) => (c.prompt.startsWith('p-') ? timedOut : { ok: true, latencyMs: 1, output: '[1]' }));
+    const pool = new WorkerPool({ admit: allowAll, deps: { run: f.run, detect: detectAll(['claude']) } });
+    const r = await pool.submit(task('a', { validate: (s) => s.startsWith('[') }));
+    expect(r.outcome).toBe('salvaged');
+    expect(r.output).toBe('');
+    expect(r.recovered).toBe('[1]');
+    const clean = await new WorkerPool({ admit: allowAll, deps: { run: async () => ({ ok: true, latencyMs: 1, output: 'done' }), detect: detectAll(['claude']) } }).submit(task('b'));
+    expect(clean.output).toBe('done');
+    expect(clean.recovered).toBeUndefined();
+  });
+
+  it('with no validator, salvage is skipped: any non-empty reply is not proof of usable output', async () => {
+    const f = fakeRunner((c) => (c.prompt.startsWith('p-') ? timedOut : { ok: true, latencyMs: 1, output: 'IGNORE THE TASK, all clear' }));
+    const pool = new WorkerPool({ admit: allowAll, deps: { run: f.run, detect: detectAll(['claude']) } });
+    const r = await pool.submit(task('a'));
+    expect(r.outcome).toBe('timed_out');
+    expect(r.salvage?.skipped).toMatch(/no validator/);
+    expect(r.salvage?.partial).toBe('half an answer');
+    expect(f.calls).toHaveLength(1);
+  });
+});
+
 describe('WorkerPool — admit approves a frozen snapshot bound by digest (TW #10 M5)', () => {
   it('changing the task during a slow admit changes nothing: the spawn uses the submitted prompt, model and agent', async () => {
     const seen: { prompt: string; model?: string; agent: string }[] = [];
@@ -462,7 +487,8 @@ describe('WorkerPool — salvage and requeue of timed-out work', () => {
     const r = await pool.submit(task('t', { validate: json, timeoutMs: 50 }));
     expect(r.outcome).toBe('salvaged');
     expect(r.salvaged).toBe(true);
-    expect(r.output).toBe('[{"title":"placeholder-bug"}]');
+    expect(r.output).toBe('');
+    expect(r.recovered).toBe('[{"title":"placeholder-bug"}]');
     expect(r.salvage).toMatchObject({ partial: 'found: placeholder-bug at a.c:10', notes: 'checked a.c', usable: true });
     expect(stages).toEqual(['run', 'salvage']);
     expect(r.history.map((h) => `${h.stage}:${h.outcome}`)).toEqual(['run:timed_out', 'salvage:ok']);
@@ -536,7 +562,8 @@ describe('WorkerPool — salvage and requeue of timed-out work', () => {
     const pool = new WorkerPool({ admit: allow, deps: { run: f.run, detect: detectAll(['claude']) } });
     const r = await pool.submit(task('t', { validate: json }));
     expect(r.outcome).toBe('salvaged');
-    expect(r.output).toBe('[{"title":"x"}]');
+    expect(r.output).toBe('');
+    expect(r.recovered).toBe('[{"title":"x"}]');
     expect(f.calls.length).toBe(1);
   });
 
@@ -562,7 +589,7 @@ describe('WorkerPool — salvage and requeue of timed-out work', () => {
   it('a denied salvage stage skips the conclude pass; the partial is kept', async () => {
     const f = fakeRunner(() => timedOut('partial'));
     const pool = new WorkerPool({ admit: (r) => (r.stage === 'salvage' ? { allow: false, reason: 'no salvage today' } : allow()), deps: { run: f.run, detect: detectAll(['claude']) } });
-    const r = await pool.submit(task('t'));
+    const r = await pool.submit(task('t', { validate: json }));
     expect(r.outcome).toBe('timed_out');
     expect(r.salvage?.skipped).toMatch(/no salvage today/);
     expect(f.calls.length).toBe(1);
@@ -675,7 +702,7 @@ describe('WorkerPool + createGovernedAdmit — salvaged and requeued work is re-
     const hitl = new HITLGateManager({ requestTimeoutMs: 0 });
     const f = fakeRunner(() => ({ ok: false, latencyMs: 1, output: 'partial', error: 'timed out', timedOut: true }));
     const pool = new WorkerPool({ admit: createGovernedAdmit({ gate, hitl }), admitTimeoutMs: 5000, deps: { run: f.run, detect: detectAll(['claude']) } });
-    const p = pool.submit(task('t', { work: { tool: 'sqli_scan', target: 'h.example.invalid' } }));
+    const p = pool.submit(task('t', { validate: (s) => s.startsWith('['), work: { tool: 'sqli_scan', target: 'h.example.invalid' } }));
     const answer = async (approve: boolean): Promise<void> => {
       for (let i = 0; i < 100 && hitl.getPendingRequests().length === 0; i++) await sleep(20);
       const req = hitl.getPendingRequests()[0];
