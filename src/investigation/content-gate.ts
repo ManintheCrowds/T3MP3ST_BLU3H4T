@@ -1,10 +1,11 @@
 /**
  * The single seam every investigation-board read and write passes through.
  *
- * Today the default is a pass-through. A later change wires SCP here:
- * writes map to SCP sink `state`, reads map to sink `llm_context`.
- * Keeping both directions behind one interface means that change touches
- * one constructor argument, not every board method.
+ * There is no default: a board needs a configured gate or the explicit
+ * UNSAFE_NO_CONTENT_GATE opt-out. Writes map to SCP sink `state`, reads to
+ * sink `llm_context`. The board enforces the contract around the gate
+ * (closed verdicts, deadline, fixed point, view checks, re-gate on load);
+ * see docs/governance/investigation-board.md.
  */
 
 import type { PrincipalKind } from './principals.js';

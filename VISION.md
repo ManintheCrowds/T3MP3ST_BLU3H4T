@@ -67,7 +67,8 @@ The first building block is the governed investigation board
 ([docs/governance/investigation-board.md](docs/governance/investigation-board.md)):
 operators coordinate only through a shared mission board, claim intents under
 leases after scope, risk-tier and HITL checks, and humans steer at any time
-with hints.
+with hints. Every node carries its origin and taint, and all board content
+passes a required, fail-closed content gate.
 
 ---
 
