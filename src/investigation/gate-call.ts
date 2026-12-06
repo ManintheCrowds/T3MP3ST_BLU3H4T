@@ -74,7 +74,7 @@ export function checkReadVerdictShape(verdict: unknown): { action: 'allow'; view
   throw new ContentGateFailure('malformed');
 }
 
-const VIEW_KEYS = ['missionId', 'generatedAt', 'contentGate', 'nodes', 'edges', 'anchors', 'intents', 'reason'] as const;
+const VIEW_KEYS = ['missionId', 'generatedAt', 'contentGate', 'nodes', 'edges', 'anchors', 'intents', 'reason', 'omittedNodes'] as const;
 const VIEW_REQUIRED = ['missionId', 'generatedAt', 'contentGate', 'nodes', 'edges', 'anchors', 'intents'] as const;
 const NODE_KEYS = new Set(['id', 'kind', 'ref', 'origin', 'taint', 'label', 'creator', 'createdAt']);
 const INTENT_KEYS = new Set(['id', 'target', 'tool', 'status', 'worker', 'workerKind', 'claimedAt', 'lastHeartbeatAt', 'expiresAt', 'concludedAt', 'tier', 'humanApproved']);
@@ -110,6 +110,7 @@ export function checkReadView(original: BoardView, candidate: unknown): BoardVie
   if (candidate.missionId !== original.missionId || candidate.generatedAt !== original.generatedAt || candidate.contentGate !== original.contentGate) {
     malformed();
   }
+  if (candidate.omittedNodes !== original.omittedNodes) malformed();
 
   const nodesById = new Map(original.nodes.map((node) => [node.id, node]));
   const seen = new Set<string>();
@@ -158,6 +159,7 @@ export function checkReadView(original: BoardView, candidate: unknown): BoardVie
   });
 
   const view: BoardView = { missionId: original.missionId, generatedAt: original.generatedAt, contentGate: original.contentGate, nodes, edges, anchors, intents };
+  if (original.omittedNodes !== undefined) view.omittedNodes = original.omittedNodes;
   if (Object.hasOwn(candidate, 'reason') && candidate.reason !== undefined) {
     const raw = candidate.reason;
     if (!original.reason || !isPlainObject(raw) || !onlyKeys(raw, REASON_KEYS) || !sameFields(raw, original.reason)) malformed();

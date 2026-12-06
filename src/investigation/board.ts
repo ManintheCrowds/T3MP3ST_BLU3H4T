@@ -19,7 +19,7 @@
  * outside that critical section, so a pending approval never blocks hints.
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { HITLGateManager } from '../governance/hitl.js';
 import type { RiskTierGate } from '../governance/risk-tiers.js';
 import { ClaimGate, type ClaimDecision } from './claim-gate.js';
@@ -32,9 +32,10 @@ import {
 } from './content-gate.js';
 import { BOARD_EVENT_VERSION, type BoardEvent, type BoardEventBody, type PrincipalRef } from './events.js';
 import { exportBoard, type BoardExportFormat } from './export.js';
-import { ContentGateFailure, DEFAULT_CONTENT_GATE_TIMEOUT_MS, callGate, checkReadVerdictShape, checkReadView, checkWriteVerdict } from './gate-call.js';
+import { ContentGateFailure, DEFAULT_CONTENT_GATE_TIMEOUT_MS, callGate, checkReadVerdictShape, checkReadView, checkWriteVerdict, deepFreeze } from './gate-call.js';
 import { ARCHETYPE_FIELD, FINDING_REF_FIELD, FieldError, ID_FIELD, TOOL_FIELD, canonicalIntentTarget, checkField } from './fields.js';
 import { InvestigationGraph, MAX_HINT_LENGTH } from './index.js';
+import { WriteRate, applyReadBudget, resolveLimits, resolveReadBudget, type BoardLimits, type ReadBudget } from './limits.js';
 import { LeaseError, LeaseTable, type Clock, type Lease } from './lease.js';
 import { BoardAuthority, principalKey, type Principal } from './principals.js';
 import { BoardStoreError, MAX_JOURNAL_LINE_BYTES, validateBoardEvent, type BoardStore } from './store.js';
@@ -44,6 +45,8 @@ export const DEFAULT_CLAIM_TTL_MS = 5 * 60_000;
 export const DEFAULT_REASON_TTL_MS = 5 * 60_000;
 export const MAX_BOARD_TEXT_LENGTH = MAX_HINT_LENGTH;
 export const DEFAULT_CONTENT_GATE_MAX_ROUNDS = 3;
+const VERDICT_CACHE_SIZE = 64;
+const NODE_EVENTS: ReadonlySet<BoardEvent['type']> = new Set(['goal_added', 'intent_proposed', 'fact_recorded', 'finding_linked', 'hint_added']);
 
 export type BoardErrorCode =
   | 'bad_input'
@@ -58,6 +61,7 @@ export type BoardErrorCode =
   | 'content_gate_failed'
   | 'illegal'
   | 'store_failed'
+  | 'limit_reached'
   | 'replay_failed';
 
 /**
@@ -106,6 +110,10 @@ export interface BoardOptions {
    * Default 3, range 1-10.
    */
   contentGateMaxRounds?: number;
+  /** Node, text-size and per-principal write-rate caps. See DEFAULT_BOARD_LIMITS. */
+  limits?: Partial<BoardLimits>;
+  /** Most nodes per read view, with slots reserved for trusted nodes. See DEFAULT_READ_BUDGET. */
+  readBudget?: Partial<ReadBudget>;
 }
 
 export interface ProposeIntentInput {
@@ -207,6 +215,13 @@ export class InvestigationBoard {
   readonly #ungated: boolean;
   readonly #gateTimeoutMs: number;
   readonly #gateMaxRounds: number;
+  readonly #limits: Readonly<BoardLimits>;
+  readonly #readBudget: Readonly<ReadBudget>;
+  readonly #writeRate: WriteRate;
+  readonly #policyVersion?: string;
+  readonly #verdictCache = new Map<string, BoardView>();
+  #nodeCount = 0;
+  #textBytes = 0;
   #ungatedJournaled = false;
 
   constructor(options: BoardOptions) {
@@ -232,6 +247,15 @@ export class InvestigationBoard {
     const rounds = options.contentGateMaxRounds ?? DEFAULT_CONTENT_GATE_MAX_ROUNDS;
     if (!Number.isInteger(rounds) || rounds < 1 || rounds > 10) throw new BoardError('bad_input', 'contentGateMaxRounds must be an integer from 1 to 10');
     this.#gateMaxRounds = rounds;
+    try {
+      this.#limits = resolveLimits(options.limits);
+      this.#readBudget = resolveReadBudget(options.readBudget);
+    } catch {
+      throw new BoardError('bad_input', 'board limits or read budget malformed');
+    }
+    this.#writeRate = new WriteRate(this.#limits.writesPerWindow, this.#limits.windowMs);
+    const version = (gate as { policyVersion?: unknown }).policyVersion;
+    if (typeof version === 'string' && version !== '') this.#policyVersion = version;
   }
 
   /**
@@ -282,6 +306,7 @@ export class InvestigationBoard {
   async addGoal(rawInput: { by: Principal; text: string }): Promise<InvestigationNode> {
     const input = snapshotInput(rawInput);
     const by = this.#requirePrincipal(input.by, 'human');
+    this.#takeWrite(by);
     const text = await this.#screenWrite('goal', by, 'operator_human', input.text);
     const event = await this.#exclusive(() => this.#commit({ type: 'goal_added', nodeId: randomUUID(), by: ref(by), text }));
     return this.#nodeFor(event);
@@ -290,6 +315,7 @@ export class InvestigationBoard {
   async proposeIntent(rawInput: ProposeIntentInput): Promise<InvestigationNode> {
     const input = snapshotInput(rawInput);
     const by = this.#requirePrincipal(input.by);
+    this.#takeWrite(by);
     const target = field(() => canonicalIntentTarget(input.target));
     const tool = field(() => checkField(input.tool, TOOL_FIELD, 'tool'));
     if (!Array.isArray(input.from) || input.from.length === 0 || input.from.length > 16) {
@@ -391,6 +417,7 @@ export class InvestigationBoard {
   async recordFact(rawInput: { intentId: string; by: Principal; text: string }): Promise<InvestigationNode> {
     const input = snapshotInput(rawInput);
     const by = this.#requirePrincipal(input.by);
+    this.#takeWrite(by);
     const intentId = field(() => checkField(input.intentId, ID_FIELD, 'intentId'));
     this.#precheckLiveClaim(this.#requireIntent(intentId), by);
     const text = await this.#screenWrite('fact', by, 'tool', input.text);
@@ -406,6 +433,7 @@ export class InvestigationBoard {
   async linkFinding(rawInput: { intentId: string; by: Principal; findingRef: string }): Promise<InvestigationNode> {
     const input = snapshotInput(rawInput);
     const by = this.#requirePrincipal(input.by);
+    this.#takeWrite(by);
     const intentId = field(() => checkField(input.intentId, ID_FIELD, 'intentId'));
     const findingRef = field(() => checkField(input.findingRef, FINDING_REF_FIELD, 'findingRef'));
     const event = await this.#exclusive(() => {
@@ -419,6 +447,7 @@ export class InvestigationBoard {
   async addHint(rawInput: { by: Principal; text: string; about?: string }): Promise<InvestigationNode> {
     const input = snapshotInput(rawInput);
     const by = this.#requirePrincipal(input.by, 'human');
+    this.#takeWrite(by);
     if (input.about !== undefined) {
       field(() => checkField(input.about, ID_FIELD, 'about'));
       this.#checkHintTarget(input.about);
@@ -434,6 +463,7 @@ export class InvestigationBoard {
   async anchor(rawInput: { nodeId: string; assetId: string; by: Principal }): Promise<void> {
     const input = snapshotInput(rawInput);
     const by = this.#requirePrincipal(input.by);
+    this.#takeWrite(by);
     const nodeId = field(() => checkField(input.nodeId, ID_FIELD, 'nodeId'));
     const assetId = field(() => checkField(input.assetId, ID_FIELD, 'assetId'));
     await this.#exclusive(() => {
@@ -489,7 +519,10 @@ export class InvestigationBoard {
   async read(byInput: Principal): Promise<BoardView> {
     const by = this.#requirePrincipal(byInput);
     // Side-effect free: no reaping, no journaling. Expired leases show as open in the snapshot.
-    const view = this.#snapshot();
+    const view = this.#budgeted(this.#snapshot());
+    const cacheKey = this.#verdictCacheKey(by, view);
+    const cached = cacheKey ? this.#verdictCache.get(cacheKey) : undefined;
+    if (cached) return deepFreeze({ ...structuredClone(cached), generatedAt: view.generatedAt });
     // The gate gets its own copy; its verdict is checked against `view`.
     const offered = structuredClone(view);
     const verdict = await this.#gated(async () => {
@@ -498,6 +531,10 @@ export class InvestigationBoard {
     });
     if (verdict.action !== 'allow') {
       throw new BoardError('content_rejected', 'board read refused', { reason: verdict.reason });
+    }
+    if (cacheKey) {
+      if (this.#verdictCache.size >= VERDICT_CACHE_SIZE) this.#verdictCache.delete(this.#verdictCache.keys().next().value as string);
+      this.#verdictCache.set(cacheKey, verdict.view);
     }
     return verdict.view;
   }
@@ -519,6 +556,42 @@ export class InvestigationBoard {
   // ---------------------------------------------------------------------------
   // Internals
   // ---------------------------------------------------------------------------
+
+  /** Applies the read budget and records how many nodes were left out. */
+  #budgeted(view: BoardView): BoardView {
+    const { view: trimmed, omitted } = applyReadBudget(view, this.#readBudget);
+    return omitted > 0 ? { ...trimmed, omittedNodes: omitted } : trimmed;
+  }
+
+  /**
+   * Cache key for a read verdict: only when the gate declares a
+   * policyVersion. Covers the policy version, the reader and the view
+   * content (not its timestamp), so any change to either misses.
+   */
+  #verdictCacheKey(by: Principal, view: BoardView): string | undefined {
+    if (this.#policyVersion === undefined) return undefined;
+    const { generatedAt: _omit, ...content } = view;
+    void _omit;
+    return createHash('sha256').update(JSON.stringify([this.#policyVersion, principalKey(by), content])).digest('hex');
+  }
+
+  /** Counts a write against `by`'s rate window. Runs before the content gate. */
+  #takeWrite(by: Principal): void {
+    const now = this.#clock();
+    if (!Number.isFinite(now) || !this.#writeRate.take(principalKey(by), now)) {
+      throw new BoardError('limit_reached', 'write rate limit reached');
+    }
+  }
+
+  /** Refuses a node-creating event that would pass the node or text caps. */
+  #checkCapacity(event: BoardEvent): void {
+    if (!NODE_EVENTS.has(event.type)) return;
+    const text = (event as { text?: string }).text;
+    if (this.#nodeCount + 1 > this.#limits.maxNodes) throw new BoardError('limit_reached', 'board node limit reached');
+    if (text !== undefined && this.#textBytes + Buffer.byteLength(text) > this.#limits.maxTextBytes) {
+      throw new BoardError('limit_reached', 'board text limit reached');
+    }
+  }
 
   #snapshot(): BoardView {
     const reason = this.#reasonLock.get(this.missionId);
@@ -639,6 +712,7 @@ export class InvestigationBoard {
       if (err instanceof BoardStoreError) throw new BoardError('bad_input', 'board event refused before it was applied');
       throw err;
     }
+    this.#checkCapacity(event);
     this.#apply(event);
     this.#journal.push(event);
     if (this.#store) this.#unflushed.push(event);
@@ -688,6 +762,15 @@ export class InvestigationBoard {
    * event. Lease tables are live-only and handled by callers.
    */
   #apply(event: BoardEvent): void {
+    this.#applyEvent(event);
+    if (NODE_EVENTS.has(event.type)) {
+      this.#nodeCount++;
+      const text = (event as { text?: string }).text;
+      if (text !== undefined) this.#textBytes += Buffer.byteLength(text);
+    }
+  }
+
+  #applyEvent(event: BoardEvent): void {
     this.#seq = Math.max(this.#seq, event.seq);
     switch (event.type) {
       case 'goal_added': {

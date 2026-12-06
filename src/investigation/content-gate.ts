@@ -70,6 +70,8 @@ export interface BoardView {
   anchors: InvestigationAnchor[];
   intents: IntentState[];
   reason?: ReasonLockState;
+  /** Set when the read budget left nodes out of this view. */
+  omittedNodes?: number;
 }
 
 export interface BoardRead {
@@ -86,6 +88,12 @@ export type BoardReadVerdict =
   | { action: 'reject'; reason: string };
 
 export interface BoardContentGate {
+  /**
+   * Optional. When set, the board caches allowed read verdicts keyed by this
+   * version, the reader and the view content. Change it whenever the gate's
+   * policy changes. Leave it unset to inspect every read.
+   */
+  readonly policyVersion?: string;
   /** Runs before any free text is stored on the board. */
   inspectWrite(write: BoardWrite): Promise<BoardWriteVerdict>;
   /** Runs before any board view leaves the board (agent prompts, exports). */
