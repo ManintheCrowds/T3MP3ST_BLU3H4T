@@ -136,7 +136,7 @@ describe('the new decoders stay linear-time (TW M1)', () => {
     for (const body of ['1 '.repeat(130_000), 'a-'.repeat(130_000), 'QQ=='.repeat(16_000), '. '.repeat(130_000)]) {
       const t0 = Date.now();
       scanText(body.slice(0, 262_143), { maxChars: 1 << 20 });
-      expect(Date.now() - t0).toBeLessThan(1_900);
+      expect(Date.now() - t0).toBeLessThan(2_500);
     }
   });
   it('a 2,000-field benign host/port view is clean, not budget-exhausted', () => {

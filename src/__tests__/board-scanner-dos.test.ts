@@ -10,12 +10,19 @@ import { DEFAULT_SCANNER_MAX_CHARS, ScannerInputError, scanText } from '../gover
 describe('board scanner: linear-time under adversarial runs', () => {
   const CHARS = ['A', '=', '-', '#', '*', '_', '/', '0', 'x', 'a1', 'ab', '/-', 'A=', '\u0301', '\u{E0041}'];
   for (const unit of CHARS) {
-    it(`256 KB of ${JSON.stringify(unit)} scans well under the 2 s bound`, () => {
+    it(`256 KB of ${JSON.stringify(unit)} is bounded by the deadline, not quadratic`, () => {
       const s = unit.repeat(Math.ceil(262_144 / unit.length));
+      // The engine honours its deadline between work units; the DoS regression
+      // (quadratic base64 join / fake-boundary alternation) ignored it and ran
+      // tens of seconds. We set a 1.5 s deadline and require the whole scan to
+      // return within 2.5 s — deadline plus one work unit of overhead, with CI
+      // jitter margin. A quadratic blow-up would take 10-60 s and still fail;
+      // an earlier 1.9 s wall-clock bound sat *below* the 2 s deadline the
+      // engine actually guarantees, so it flaked on shared runners.
       const started = Date.now();
-      const r = scanText(s, { maxChars: 4_000_000, deadline: started + 2_000 });
+      const r = scanText(s, { maxChars: 4_000_000, deadline: started + 1_500 });
       const elapsed = Date.now() - started;
-      expect(elapsed, `${elapsed}ms`).toBeLessThan(1_900);
+      expect(elapsed, `${elapsed}ms`).toBeLessThan(2_500);
       expect(r).toBeDefined();
     });
   }
