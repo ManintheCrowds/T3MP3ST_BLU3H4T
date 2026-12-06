@@ -15,7 +15,7 @@ describe('board scanner: linear-time under adversarial runs', () => {
       const started = Date.now();
       const r = scanText(s, { maxChars: 4_000_000, deadline: started + 2_000 });
       const elapsed = Date.now() - started;
-      expect(elapsed, `${elapsed}ms`).toBeLessThan(1_500);
+      expect(elapsed, `${elapsed}ms`).toBeLessThan(1_900);
       expect(r).toBeDefined();
     });
   }

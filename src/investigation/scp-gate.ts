@@ -33,7 +33,7 @@ import {
   type ScanTier,
 } from '../governance/board-scanner.js';
 import type { SCPClient } from '../governance/scp-client.js';
-import type { BoardContentGate, BoardRead, BoardReadVerdict, BoardView, BoardWrite, BoardWriteVerdict } from './content-gate.js';
+import type { BoardContentGate, BoardRead, BoardReadVerdict, BoardView, BoardWrite, BoardWriteVerdict, IntentState } from './content-gate.js';
 
 // ---------------------------------------------------------------------------
 // Engines
@@ -160,6 +160,13 @@ const TOOL_RE = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
 /** Host, IP, CIDR, wildcard host or host/path. No userinfo, whitespace, controls or quotes. */
 const TARGET_RE = /^(?![./])[A-Za-z0-9*[\]][A-Za-z0-9._:*[\]/%-]{0,252}$/;
 const WRITE_FIELDS: Record<string, RegExp> = { target: TARGET_RE, tool: TOOL_RE };
+const ASSET_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const NODE_KINDS = new Set(['goal', 'intent', 'fact', 'finding', 'hint']);
+const EDGE_KINDS = new Set(['spawns', 'yields', 'derived_from', 'proves', 'informs']);
+const INTENT_STATUS = new Set(['open', 'claimed', 'concluded']);
+const PRINCIPAL_KINDS = new Set(['human', 'worker']);
+const NODE_ORIGINS = new Set(['operator_human', 'llm_worker', 'tool', 'system']);
+const NODE_TAINTS = new Set(['trusted', 'tainted']);
 const SAFE_TIERS: ReadonlySet<ScanTier> = new Set(['clean', 'hostile_ux']);
 const KNOWN_TIERS: ReadonlySet<string> = new Set(['clean', 'hostile_ux', 'reversal', 'injection']);
 const MAX_ROUNDS = 4;
@@ -188,7 +195,10 @@ function deepFreeze<T>(value: T): T {
 /** A read segment: one node's free text (label or ref, plus intent target/tool) in render order. */
 interface Segment {
   nodeId: string;
+  /** Flowing free text that joins across nodes in render order (label, ref). */
   text: string;
+  /** Per-node leaves scanned only on their own node, never in the cross-node composite (creator, intent target/tool/worker, asset ids, orphan/reason). */
+  extra: string;
 }
 
 export class ScpBoardGate implements BoardContentGate {
@@ -415,18 +425,23 @@ export class ScpBoardGate implements BoardContentGate {
     }
     const copy: BoardView = structuredClone(view);
     if (copy.nodes.length > this.maxViewNodes) throw new GateRejection('view_over_budget');
+    this.validateViewShape(copy);
     const segments = this.segmentsOf(copy);
-    const total = segments.reduce((n, s) => n + s.text.length + 1, 0);
+    const total = segments.reduce((n, s) => n + s.text.length + s.extra.length + 1, 0);
     if (total > this.maxViewChars) throw new GateRejection('view_over_budget');
 
     const drop = new Set<string>();
     // 1. Every node alone (cached; already gated at write, but replayed or older content is re-checked).
+    //    Scans the flowing text and the per-node extra leaves (creator, intent
+    //    target/tool/worker, asset ids) together, so a hostile value in any of
+    //    them drops the node (TW M3 / Auditor M2).
     for (const seg of segments) {
-      if (seg.text.length > this.maxText * 2) {
+      const local = seg.extra === '' ? seg.text : `${seg.text}\n${seg.extra}`;
+      if (local.length > this.maxText * 2) {
         drop.add(seg.nodeId);
         continue;
       }
-      const r = await this.scan(seg.text, 'llm_context', deadline);
+      const r = await this.scan(local, 'llm_context', deadline);
       if (r.tier === 'injection' || r.budgetExhausted) drop.add(seg.nodeId);
     }
     // 2. The composite, in render order, with windowed localization.
@@ -436,6 +451,7 @@ export class ScpBoardGate implements BoardContentGate {
       kept = segments.filter((s) => !drop.has(s.nodeId));
       if (await this.compositeHits(kept, deadline)) throw new GateRejection('composite_unresolved');
     }
+    if (drop.has('__global__')) throw new GateRejection('composite_unresolved');
     const out = drop.size === 0 ? copy : this.without(copy, drop);
     this.emit({ type: drop.size === 0 ? 'read_allowed' : 'read_filtered', sink: 'llm_context', droppedNodes: drop.size, latencyMs: this.clock() - started });
     for (const id of drop) {
@@ -444,17 +460,68 @@ export class ScpBoardGate implements BoardContentGate {
     return { action: 'allow', view: deepFreeze(out) };
   }
 
-  /** Free text per node, in the order the renderer emits it. */
+  /**
+   * Validates the view shape (ids and closed enums) and rejects a forged or
+   * replayed view before scanning. Every id must match the identity grammar
+   * and every enum must be in its closed set (TW M3 / Auditor M2).
+   */
+  private validateViewShape(view: BoardView): void {
+    const badId = (v: unknown): boolean => typeof v !== 'string' || !ID_RE.test(v);
+    for (const node of view.nodes) {
+      if (badId(node.id) || !NODE_KINDS.has(node.kind)) throw new GateRejection('bad_field');
+      if (node.origin !== undefined && !NODE_ORIGINS.has(node.origin)) throw new GateRejection('bad_field');
+      if (node.taint !== undefined && !NODE_TAINTS.has(node.taint)) throw new GateRejection('bad_field');
+    }
+    for (const e of view.edges) {
+      if (badId(e.from) || badId(e.to) || !EDGE_KINDS.has(e.kind)) throw new GateRejection('bad_field');
+    }
+    for (const a of view.anchors) {
+      if (badId(a.nodeId) || typeof a.assetId !== 'string' || !ASSET_RE.test(a.assetId)) throw new GateRejection('bad_field');
+    }
+    for (const i of view.intents) {
+      if (badId(i.id) || !INTENT_STATUS.has(i.status)) throw new GateRejection('bad_field');
+      if (i.workerKind !== undefined && !PRINCIPAL_KINDS.has(i.workerKind)) throw new GateRejection('bad_field');
+    }
+    if (view.reason && (typeof view.reason.holder !== 'string' || !PRINCIPAL_KINDS.has(view.reason.holder as never) && !ID_RE.test(view.reason.holder))) {
+      throw new GateRejection('bad_field');
+    }
+  }
+
+  /**
+   * One segment per node, carrying EVERY free-text leaf that any read or
+   * export (JSON or Mermaid) can emit for that node: label, ref, creator,
+   * the node's intent target/tool/worker, and anchor asset ids. A hostile
+   * value in any of these drops the node and its dependents (TW M3 /
+   * Auditor M2; kills S30/S31). Free text tied to no node (orphan intents,
+   * the reason lock holder) goes in a synthetic global segment that, if it
+   * hits, fails the whole read.
+   */
   private segmentsOf(view: BoardView): Segment[] {
-    const intents = new Map(view.intents.map((i) => [i.id, i]));
+    const nodeIds = new Set(view.nodes.map((n) => n.id));
+    const intentsByNode = new Map<string, IntentState>();
+    const orphan: string[] = [];
+    for (const intent of view.intents) {
+      if (nodeIds.has(intent.id)) intentsByNode.set(intent.id, intent);
+      else orphan.push(`${String(intent.target)}\n${String(intent.tool)}\n${String(intent.worker ?? '')}`);
+    }
+    const anchorsByNode = new Map<string, string[]>();
+    for (const a of view.anchors) {
+      if (nodeIds.has(a.nodeId)) (anchorsByNode.get(a.nodeId) ?? anchorsByNode.set(a.nodeId, []).get(a.nodeId)!).push(a.assetId);
+    }
     const segments: Segment[] = [];
     for (const node of view.nodes) {
-      const parts: string[] = [];
-      for (const value of [node.label, node.ref]) if (typeof value === 'string' && value !== '') parts.push(value);
-      const intent = intents.get(node.id);
-      if (intent) parts.push(String(intent.target), String(intent.tool));
-      if (parts.length > 0) segments.push({ nodeId: node.id, text: parts.join('\n') });
+      const composite: string[] = [];
+      for (const value of [node.label, node.ref]) if (typeof value === 'string' && value !== '') composite.push(value);
+      const extra: string[] = [];
+      if (typeof node.creator === 'string' && node.creator !== '') extra.push(node.creator);
+      const intent = intentsByNode.get(node.id);
+      if (intent) extra.push(String(intent.target), String(intent.tool), String(intent.worker ?? ''));
+      for (const assetId of anchorsByNode.get(node.id) ?? []) extra.push(String(assetId));
+      if (composite.length > 0 || extra.length > 0) segments.push({ nodeId: node.id, text: composite.join('\n'), extra: extra.join('\n') });
     }
+    if (view.reason) orphan.push(String(view.reason.holder));
+    const globalText = orphan.filter((t) => t.trim() !== '').join('\n');
+    if (globalText !== '') segments.push({ nodeId: '__global__', text: '', extra: globalText });
     return segments;
   }
 
