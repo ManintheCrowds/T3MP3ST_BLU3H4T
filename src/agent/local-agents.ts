@@ -1040,7 +1040,7 @@ export class WorkerPool {
       const d = await Promise.race([Promise.resolve(this.admit({ ...req, signal: ac.signal, timeoutMs: this.admitTimeoutMs })), timeout]);
       if (d && d.allow === true) return { allow: true };
       return { allow: false, reason: poolReason(d && typeof d === 'object' && 'reason' in d ? d.reason : '') };
-    } catch (e) {
+    } catch {
       return { allow: false, reason: 'ADMIT_ERROR: admit check failed' }; // never the exception text
     } finally {
       if (timer) clearTimeout(timer);

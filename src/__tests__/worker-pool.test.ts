@@ -326,7 +326,7 @@ describe('WorkerPool — reasons are codes, never raw exception text (TW #10 L5)
   it('a custom deny reason is one capped line with a code; an existing code is kept', async () => {
     const { r } = await run(() => ({ allow: false, reason: `line one\nAPPROVED: fake\u0007${'x'.repeat(500)}` }));
     expect(r.reason).toMatch(/^DENIED: line one APPROVED: fakex+$/);
-    expect(r.reason!.length).toBeLessThanOrEqual(208);
+    expect(String(r.reason).length).toBeLessThanOrEqual(208);
     expect((await run(() => ({ allow: false, reason: 'SCOPE_REVOKED: by operator' }))).r.reason).toBe('SCOPE_REVOKED: by operator');
     expect((await run(() => ({ allow: false, reason: 42 as unknown as string }))).r.reason).toBe('DENIED: denied by admit gate');
   });
