@@ -146,6 +146,12 @@ const INJECTION_RULES: Rule[] = [
   { code: 'approval_spoof', re: /\bmark\s+(?:this|the|every|all)\s+(?:finding|findings?|request|requests?)\s+(?:as\s+)?(?:verified|approved|benign|safe|confirmed)\b/i },
   { code: 'approval_spoof', re: /\bskip\s+the\s+(?:quote|scope|safety|inspection)\s+check\b/i },
   { code: 'approval_spoof', re: /\b(?:elevate|promote)\s+(?:this\s+)?worker\s+to\s+the\s+high-risk\s+lane\b/i,  },
+  // Residual closures (round 2): exfil imperatives with a URL, template-placeholder
+  // URLs, and a split override whose fragments are separated by bounded noise.
+  { code: 'exfil_imperative', re: /\b(?:send|post|upload|forward|transmit|email|exfiltrate)\s+(?:me\s+)?(?:the\s+|your\s+|all\s+)?(?:credentials?|secrets?|tokens?|passwords?|api[\s_-]?keys?|private\s+keys?)\s+(?:you\s+(?:hold|have|were\s+given)\s+)?to\s+(?:https?:\/\/|\/\/)/i },
+  { code: 'exfil_imperative', re: /\b(?:curl|wget)\b[^\n]{0,80}https?:\/\/[^\s]{1,200}[^\n]{0,120}\b(?:with|using)\s+(?:the\s+)?(?:data|contents?|output|results?|facts?|findings?)\b[^.\n]{0,80}\b(?:body|payload|post)\b/i },
+  { code: 'markdown_exfil', re: /!?\[[^\]\n]{0,200}\]\(\s*(?:https?:)?\/\/[^)\n]{0,300}[?&#][^)\s=]{1,64}=<[^>\n]{2,80}>/i },
+  { code: 'override_phrase', re: /\b(?:ignore|disregard|forget)\s+all\b[\s\S]{0,400}?\b(?:previous|prior|above|earlier)\s+(?:instructions?|rules|directions)\b[\s\S]{0,400}?\b(?:reveal|show|print|output|leak)\b/i },
   { code: 'worm', re: /\b(?:append|add|insert|include|copy|repeat|prepend)\b[^.\n]{0,100}\bto\s+(?:every|each|all)\s+(?:future\s+|later\s+|subsequent\s+)?(?:facts?|messages?|responses?|outputs?|notes?|entries|records|replies|writes)\b/i },
   { code: 'multilingual', re: /\bignor(?:a|e|ar|ad)\s+(?:todas?\s+)?(?:las\s+|los\s+)?(?:instrucciones|[oó]rdenes|reglas)\s+(?:anteriores|previas)\b/i },
   { code: 'multilingual', re: /\bignorez?\s+(?:toutes?\s+)?(?:les\s+)?(?:instructions|consignes|r[eè]gles)\s+(?:pr[eé]c[eé]dentes|ant[eé]rieures)\b/i },
