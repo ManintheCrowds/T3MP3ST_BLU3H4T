@@ -205,6 +205,14 @@ function childEnv(src = process.env) {
   return env;
 }
 
+// Kill a spawned codex and everything it started (negative pid = its process group), and drop the pipes.
+function killTree(child) {
+  if (!child) return;
+  if (process.platform !== 'win32' && child.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }
+  try { child.kill('SIGKILL'); } catch {}
+  for (const st of [child.stdout, child.stderr, child.stdin]) { try { st?.destroy(); } catch {} }
+}
+
 // ── async codex runner (parallel-safe: a private out-dir per call) ──
 let _runSeq = 0;
 function runCodexAsync(repo, prompt, { model, label, timeoutMs = 10 * 60 * 1000 } = {}) {
@@ -222,7 +230,8 @@ function runCodexAsync(repo, prompt, { model, label, timeoutMs = 10 * 60 * 1000 
       const args = codexArgs(outFile, model);
       const bin = resolveBin('codex');
       if (!bin) throw Object.assign(new Error('codex not found or unsafe'), { code: 'ENOBIN' });
-      child = spawn(bin, args, { cwd: repo, env: childEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
+      // detached on POSIX: codex leads its own process group, so a timeout reaches its grandchildren too
+      child = spawn(bin, args, { cwd: repo, env: childEnv(), detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
       child.stdin.on('error', () => {});
       child.stdin.end(codexStdin(prompt));
     } catch (e) {
@@ -231,23 +240,22 @@ function runCodexAsync(repo, prompt, { model, label, timeoutMs = 10 * 60 * 1000 
       return resolve({ ok: false, text: '', error: `spawn failed (${e?.code || 'error'})`, label });
     }
     let stdout = '', stderr = '';
-    let killed = false;
-    const timer = setTimeout(() => { killed = true; try { child.kill('SIGKILL'); } catch {} }, timeoutMs);
+    let done = false;
+    const settle = (r) => { if (done) return; done = true; clearTimeout(timer); killTree(child); rmOut(); resolve(r); };
+    const readLast = () => { try { return fs.existsSync(outFile) ? fs.readFileSync(outFile, 'utf8') : ''; } catch { return ''; } };
+    // resolve ON THE TIMER: a grandchild that still holds stdout must not keep the lens "running"
+    const timer = setTimeout(() => settle({ ok: false, text: readLast() || stdout, error: 'timeout', stderr: stderr.slice(-400), label }), timeoutMs);
     child.stdout.on('data', (d) => { stdout += d.toString(); });
     child.stderr.on('data', (d) => { stderr += d.toString(); });
-    child.on('error', (e) => { clearTimeout(timer); rmOut(); resolve({ ok: false, text: '', error: e.message, label }); });
+    child.on('error', (e) => settle({ ok: false, text: '', error: e.message, label }));
     child.on('close', () => {
-      clearTimeout(timer);
-      let last = '';
-      try { if (fs.existsSync(outFile)) last = fs.readFileSync(outFile, 'utf8'); } catch {}
-      rmOut();
-      if (killed) return resolve({ ok: false, text: last || stdout, error: 'timeout', stderr: stderr.slice(-400), label });
-      const out = last || stdout || '';
+      if (done) return;
+      const out = readLast() || stdout || '';
       // a rate-limited / quota-exhausted backend returns an error string, not findings.
       // surface it explicitly so the run is flagged INVALID, never mistaken for "clean".
       if (isRateLimited(out))
-        return resolve({ ok: false, text: out, error: 'BACKEND rate-limited (usage limit)', rateLimited: true, label });
-      resolve({ ok: true, text: out, label });
+        return settle({ ok: false, text: out, error: 'BACKEND rate-limited (usage limit)', rateLimited: true, label });
+      settle({ ok: true, text: out, label });
     });
   });
 }

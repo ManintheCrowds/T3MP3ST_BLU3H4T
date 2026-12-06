@@ -25,6 +25,8 @@ for a in "$@"; do
 done
 last=$(cat)   # the prompt arrives on stdin, never in argv (TW #10 S11)
 if [ -n "$FAKE_ARGVDUMP" ]; then printf '%s\n' "$@" > "$FAKE_ARGVDUMP"; printf '%s' "$last" > "$FAKE_ARGVDUMP.stdin"; fi
+# hang WITHOUT exec: a backgrounded grandchild keeps stdout open, so only a process-group kill ends it
+hang_bg() { sleep 30 & if [ -n "$FAKE_PIDFILE" ]; then echo $! >> "$FAKE_PIDFILE"; fi; wait; }
 reply() { if [ -n "$out" ]; then printf '%s' "$1" > "$out"; else printf '%s' "$1"; fi; }
 if [ -n "$FAKE_ENVDUMP" ]; then env > "$FAKE_ENVDUMP"; fi
 case "$last" in
@@ -32,9 +34,9 @@ case "$last" in
   *"SKEPTICAL senior security reviewer"*) reply '{"verdict":"SURVIVES","reason":"fake","guard_found":null}'; exit 0 ;;
   *'specialist "Injection"'*)
      case "$FAKE_INJECTION" in
-       hang) echo "partial: eval(userInput) in lib/a.js"; echo "looked at lib/a.js" >&2; exec sleep 30 ;;
-       hang-silent) exec sleep 30 ;;
-       hang-nul) printf 'partial \\000 binary-ish\\n'; exec sleep 30 ;;
+       hang) echo "partial: eval(userInput) in lib/a.js"; echo "looked at lib/a.js" >&2; hang_bg ;;
+       hang-silent) hang_bg ;;
+       hang-nul) printf 'partial \\000 binary-ish\\n'; hang_bg ;;
        *) reply "$FAKE_INJECTION_REPLY"; exit 0 ;;
      esac ;;
   *'specialist "Crypto / secrets"'*) reply '[]'; exit 0 ;;
@@ -44,6 +46,8 @@ case "$last" in
 esac
 reply '[]'
 `;
+
+const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 describe.skipIf(!posix)('cli-swarm worker pool with a fake codex', () => {
   let root: string, bin: string, repo: string;
@@ -59,7 +63,7 @@ describe.skipIf(!posix)('cli-swarm worker pool with a fake codex', () => {
 
   const finding = (code: string) => JSON.stringify([{ title: 'eval of input', file: 'lib/a.js', line: 2, cwe: 'CWE-95', vuln_class: 'injection', severity: 'high', confidence: 'high', summary: 's', reachability: 'userInput -> eval', exact_code: code, status: 'confirmed' }]);
 
-  const FAKE_VARS = 'FAKE_INJECTION,FAKE_INJECTION_REPLY,FAKE_CONCLUDE,FAKE_RL,FAKE_ENVDUMP,FAKE_ARGVDUMP';
+  const FAKE_VARS = 'FAKE_INJECTION,FAKE_INJECTION_REPLY,FAKE_CONCLUDE,FAKE_RL,FAKE_ENVDUMP,FAKE_ARGVDUMP,FAKE_PIDFILE';
   function swarm(env: Record<string, string>, extra: string[] = []) {
     const outDir = join(root, `out-${Math.random().toString(36).slice(2)}`);
     const r = spawnSync(process.execPath, [SCRIPT, '--repo', repo, '--rounds', '1', '--lenses', 'injection,crypto-secrets', '--triage', 'false',
@@ -150,6 +154,18 @@ describe.skipIf(!posix)('cli-swarm worker pool with a fake codex', () => {
     expect(argv).not.toMatch(/specialist/);
     expect(argv).toMatch(/--sandbox\nread-only/);
     expect(readFileSync(`${dump}.stdin`, 'utf8')).toMatch(/specialist "Injection"/);
+  });
+
+  it('a timeout kills the whole process group: a backgrounded grandchild dies and wall time stays bounded (TW #10 S5, Auditor N2)', () => {
+    const pidfile = join(root, `pids-${Math.random().toString(36).slice(2)}`);
+    const t0 = Date.now();
+    const r = swarm({ FAKE_INJECTION: 'hang', FAKE_CONCLUDE: '[]', FAKE_PIDFILE: pidfile });
+    const elapsed = Date.now() - t0;
+    expect(r.transcript).not.toBeNull();
+    expect(elapsed).toBeLessThan(20000); // 1.2 s task timeout; without the group kill this waits ~30 s per hung call
+    const pids = readFileSync(pidfile, 'utf8').trim().split('\n').map(Number).filter(Boolean);
+    expect(pids.length).toBeGreaterThan(0);
+    for (const pid of pids) expect(alive(pid), `grandchild ${pid}`).toBe(false);
   });
 
   it('a normal run is unchanged: no salvage, a real finding, exit 0', () => {

@@ -3,7 +3,7 @@
  * Uses a fake `claude` executable on PATH (a shell script), so no real agent CLI or quota is touched.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { mkdtempSync, writeFileSync, chmodSync, rmSync } from 'fs';
+import { mkdtempSync, writeFileSync, chmodSync, rmSync, readFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { runLocalAgent, scrubNotes, getAgentSchedule } from '../agent/local-agents.js';
@@ -73,5 +73,51 @@ describe.skipIf(!posix)('runLocalAgent — timeout keeps partial output and note
     expect(r.ok).toBe(true);
     expect(r.timedOut).toBeUndefined();
     expect(r.output).toContain('done-output');
+  });
+});
+
+const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const waitDead = async (pid: number): Promise<boolean> => { for (let i = 0; i < 50 && alive(pid); i++) await new Promise((r) => setTimeout(r, 20)); return !alive(pid); };
+
+describe.skipIf(!posix)('runLocalAgent — nothing the agent started outlives the call (TW #10 S5, Auditor N2)', () => {
+  let dir: string;
+  const savedPath = process.env.PATH;
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), 't3mp3st-fake-tree-'));
+    const bin = join(dir, 'claude');
+    // NO exec: the shell backgrounds a grandchild that holds stdout, then waits. Only a process-group kill ends it.
+    writeFileSync(bin, `#!/bin/sh
+in="$(cat)"
+case "$in" in
+  *exit-normally*) sleep 30 >/dev/null 2>&1 & echo $! > "${dir}/pid-normal"; echo finished; exit 0 ;;
+esac
+sleep 30 & echo $! > "${dir}/pid-hang"
+echo partial-before-hang
+wait
+`);
+    chmodSync(bin, 0o755);
+    process.env.PATH = `${dir}:${savedPath}`;
+  });
+  afterAll(() => {
+    process.env.PATH = savedPath;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('a timeout kills the backgrounded grandchild and resolves on time', async () => {
+    const t0 = Date.now();
+    const r = await runLocalAgent('claude', 'hang please', { timeoutMs: 500 });
+    expect(Date.now() - t0).toBeLessThan(3000);
+    expect(r.timedOut).toBe(true);
+    expect(r.output).toContain('partial-before-hang');
+    const pid = Number(readFileSync(join(dir, 'pid-hang'), 'utf8'));
+    expect(pid).toBeGreaterThan(0);
+    expect(await waitDead(pid)).toBe(true);
+  });
+
+  it('a normal exit also reaps a grandchild the agent left behind', async () => {
+    const r = await runLocalAgent('claude', 'exit-normally', { timeoutMs: 5000 });
+    expect(r.ok).toBe(true);
+    const pid = Number(readFileSync(join(dir, 'pid-normal'), 'utf8'));
+    expect(await waitDead(pid)).toBe(true);
   });
 });

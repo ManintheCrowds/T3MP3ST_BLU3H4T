@@ -167,6 +167,19 @@ export function resolveAgentBin(bin: string, pathEnv: string = process.env.PATH 
   return undefined;
 }
 
+const POSIX = process.platform !== 'win32';
+
+/**
+ * Kill a spawned agent and everything it started. Agents are spawned detached (their own process group) on
+ * POSIX, so a negative pid reaches backgrounded grandchildren too; the pipes are destroyed so nothing a
+ * grandchild still holds keeps us waiting. Safe to call more than once and after the child exited.
+ */
+export function killProcessTree(child: { pid?: number; kill: (s?: NodeJS.Signals) => boolean; stdout?: NodeJS.ReadableStream | null; stderr?: NodeJS.ReadableStream | null; stdin?: NodeJS.WritableStream | null }): void {
+  if (POSIX && child.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* group already gone */ } }
+  try { child.kill('SIGKILL'); } catch { /* already exited */ }
+  for (const s of [child.stdout, child.stderr, child.stdin] as Array<{ destroy?: () => void } | null | undefined>) { try { s?.destroy?.(); } catch { /* noop */ } }
+}
+
 /** A private, empty working directory for one spawn, so the agent never starts inside the server's checkout. */
 function scratchDir(): string {
   return mkdtempSync(join(tmpdir(), 't3mp3st-agent-'));
@@ -401,7 +414,8 @@ export function runLocalAgent(
     let child: ReturnType<typeof spawn>;
     try {
       cwd = scratchDir();
-      child = spawn(binPath, args, { env, cwd, stdio: [stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+      // detached on POSIX: the agent leads its own process group, so a timeout can kill its grandchildren too
+      child = spawn(binPath, args, { env, cwd, detached: POSIX, stdio: [stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
     } catch (e) {
       // e.g. ERR_INVALID_ARG_VALUE for a NUL byte in argv: settle, never throw out of the executor
       cleanup();
@@ -411,9 +425,9 @@ export function runLocalAgent(
     let out = '';
     let errOut = '';
     let done = false;
-    const finish = (r: AgentRunResult): void => { if (!done) { done = true; clearTimeout(timer); cleanup(); resolve(r); } };
+    // whatever the outcome, nothing the agent started outlives the call
+    const finish = (r: AgentRunResult): void => { if (!done) { done = true; clearTimeout(timer); killProcessTree(child); cleanup(); resolve(r); } };
     const timer = setTimeout(() => {
-      try { child.kill('SIGKILL'); } catch { /* noop */ }
       finish({ ok: false, latencyMs: Date.now() - t0, output: out.trim().slice(0, maxChars), error: `timed out after ${timeoutMs}ms`, timedOut: true, notes: scrubNotes(errOut) });
     }, timeoutMs);
     child.stdout?.on('data', (d) => { if (out.length < 1_000_000) out += String(d); });
@@ -479,7 +493,7 @@ export function localAgentChat(id: string, prompt: string, opts: { model?: strin
   return new Promise((resolve, reject) => {
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(binPath, args, { env, cwd, stdio: [viaStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+      child = spawn(binPath, args, { env, cwd, detached: POSIX, stdio: [viaStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
     } catch (e) {
       cleanup();
       reject(new Error(`spawn failed (${(e as NodeJS.ErrnoException).code || 'error'})`));
@@ -488,8 +502,8 @@ export function localAgentChat(id: string, prompt: string, opts: { model?: strin
     let out = '';
     let errOut = '';
     let done = false;
-    const finish = (fn: () => void) => { if (!done) { done = true; clearTimeout(timer); cleanup(); fn(); } };
-    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* noop */ } finish(() => reject(new Error(`${id} timed out after ${timeoutMs}ms`))); }, timeoutMs);
+    const finish = (fn: () => void) => { if (!done) { done = true; clearTimeout(timer); killProcessTree(child); cleanup(); fn(); } };
+    const timer = setTimeout(() => { finish(() => reject(new Error(`${id} timed out after ${timeoutMs}ms`))); }, timeoutMs);
     child.stdout?.on('data', (d) => { if (out.length < 8_000_000) out += String(d); });
     child.stderr?.on('data', (d) => { if (errOut.length < 200_000) errOut += String(d); });
     child.on('error', (e) => finish(() => reject(e)));
