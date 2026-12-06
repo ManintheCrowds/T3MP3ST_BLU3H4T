@@ -143,5 +143,5 @@ The existing `src/opsec/index.ts` OpsecController tracks:
 | SIEM connector (Wazuh) | P1 | External Wazuh instance |
 | SIEM connector (ELK) | P1 | External ELK stack |
 | Anomaly engine | P1 | Baseline data collection |
-| AI agent detector | P0 | See Phase 4 design |
+| AI agent detector | P0 | See Phase 4 design and the Cairn profile in [CAIRN_ATTACKER_PROFILE.md](CAIRN_ATTACKER_PROFILE.md) |
 | Binary static-analysis sidecar (GhidraMCP + SCP) | P2 | Opt-in High; see [GHIDRA_MCP_SCP_SEAM.md](GHIDRA_MCP_SCP_SEAM.md) — not a core log/SIEM path |

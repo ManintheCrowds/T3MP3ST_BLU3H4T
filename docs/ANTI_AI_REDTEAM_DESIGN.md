@@ -36,6 +36,7 @@ specifically designed to recognize and counter machine-speed attacks.
 | AutoExploit | Metasploit integration, rapid exploit cycling |
 | XBOW | 104-challenge benchmark suite patterns |
 | Generic LLM agent | ReAct loop timing (pause 1-3s → burst of requests → pause) |
+| Cairn ([oritera/Cairn](https://github.com/oritera/Cairn) @ `8e7e0ea`) | Fact/intent/hint graph; bootstrap → reason → explore workers (Claude Code, Codex, or Pi); Kali worker image; unauthenticated compose bind `0.0.0.0:8000`; predictable `cairn-dispatch-*` containers. Full profile and WATCHER rule ideas: [CAIRN_ATTACKER_PROFILE.md](CAIRN_ATTACKER_PROFILE.md). |
 
 ---
 
@@ -124,9 +125,16 @@ When an attack is detected, identify which framework is being used:
 | Exploit attempts follow Metasploit module patterns | Metasploit/AutoExploit |
 | Traffic matches Cobalt Strike beacon timing | Cobalt Strike |
 | Requests contain nuclei template identifiers | Nuclei |
+| HTTP API on tcp/8000 exposing `/projects` and `/settings` without auth; Docker names `cairn-server`, `cairn-dispatcher`, or `cairn-dispatch-*` | Cairn |
+| Host processes for `claude` / `codex` / `pi` with Cairn's documented approval-bypass flags, or several tools from the Cairn worker image in one burst | Cairn (supporting) |
 
 **Value:** Framework identification helps predict next steps and choose
 targeted defenses.
+
+A documented profile for Cairn, including WATCHER and ANTI_AI rule ideas, evidence
+citations, false-positive notes, and what has not been confirmed by a live trace,
+is in [CAIRN_ATTACKER_PROFILE.md](CAIRN_ATTACKER_PROFILE.md). Those rules are
+detection ideas only; they are not implemented in `src/detection/` in this change.
 
 ---
 
