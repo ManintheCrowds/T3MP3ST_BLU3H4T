@@ -3,7 +3,7 @@
  * scrubNotes and the swarm's scrubText, must mask every sample. All values are placeholders.
  */
 import { describe, it, expect } from 'vitest';
-import { scrubNotes } from '../agent/local-agents.js';
+import { scrubNotes, capScrubInput } from '../agent/local-agents.js';
 
 // Every sample is a placeholder, assembled from fragments at run time so the source never holds a
 // credential-shaped literal (a secret scanner over this file stays quiet; see .gitleaksignore for the
@@ -54,5 +54,50 @@ describe('scrub coverage (TW #10 L2)', () => {
   it('the two copies agree on every sample', async () => {
     const m: { scrubText: (t: string) => string } = await import('../../scripts/cli-swarm.mjs' as string);
     for (const { text } of Object.values(SAMPLES)) expect(m.scrubText(text)).toBe(scrubNotes(text));
+  });
+});
+
+describe('scrub cost is linear (Auditor #10 r2 M-1)', () => {
+  // runs of separator-heavy or keyword-heavy text that made the widened label regex quadratic
+  const UNITS = ['a-', 'key', 'key-', 'eyJ-', 'eyJ', 'a.', 'a_', 'a:', 'Bearer ', 'secret ', 'xox-', 'sk-', 'http://a:', ' ', 'key=', '0123456789abcdef', '-----BEGIN -----'];
+  const run = (u: string, n: number): string => u.repeat(Math.ceil(n / u.length)).slice(0, n);
+  const best = (f: () => unknown): number => {
+    let b = Infinity;
+    for (let i = 0; i < 3; i++) { const t0 = performance.now(); f(); b = Math.min(b, performance.now() - t0); }
+    return b;
+  };
+
+  it.each(UNITS)('256 KB of %j finishes well under 100 ms in both copies', async (u) => {
+    const m: { scrubText: (t: string, n?: number) => string } = await import('../../scripts/cli-swarm.mjs' as string);
+    const text = run(u, 256 * 1024);
+    expect(best(() => scrubNotes(text))).toBeLessThan(100);
+    expect(best(() => m.scrubText(text))).toBeLessThan(100);
+  });
+
+  it.each(UNITS)('the regexes alone are linear: 64 KB of %j (the input cap) stays under 100 ms', async (u) => {
+    const m: { scrubText: (t: string, n?: number) => string } = await import('../../scripts/cli-swarm.mjs' as string);
+    const text = run(u, 64 * 1024);
+    // a large keep size lifts the input cap to the whole text, so this times the regexes themselves
+    expect(best(() => scrubNotes(text, 70_000))).toBeLessThan(100);
+    expect(best(() => m.scrubText(text, 70_000))).toBeLessThan(100);
+  });
+
+  it('only a bounded tail is scrubbed, and a secret in that tail is still masked', async () => {
+    const m: { scrubText: (t: string, n?: number) => string } = await import('../../scripts/cli-swarm.mjs' as string);
+    const secret = j('api_ke', 'y=PLACEHOLDER');
+    expect(capScrubInput('x'.repeat(1_000_000), 2000)).toHaveLength(65_536);
+    expect(capScrubInput('short', 2000)).toBe('short');
+    const big = `${'z'.repeat(500_000)}\n${secret}`;
+    for (const out of [scrubNotes(big), m.scrubText(big)]) {
+      expect(out).toContain('[redacted]');
+      expect(out).not.toContain('PLACEHOLDER');
+    }
+  });
+
+  it('the label match keeps a prefix before the keyword, as before', async () => {
+    const m: { scrubText: (t: string) => string } = await import('../../scripts/cli-swarm.mjs' as string);
+    const t = j('my-service_api', '_key', ' = ', 'two words');
+    expect(scrubNotes(t)).toBe('my-service_api_key=[redacted]');
+    expect(m.scrubText(t)).toBe('my-service_api_key=[redacted]');
   });
 });

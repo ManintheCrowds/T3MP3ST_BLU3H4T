@@ -370,9 +370,16 @@ export function appendCapped(buf: string, chunk: unknown, cap: number): string {
   return buf + (c.length > cap - buf.length ? c.slice(0, cap - buf.length) : c);
 }
 
+/** Only the tail of captured text is ever kept, so only a bounded tail is scrubbed (the regex work stays small). */
+const SCRUB_INPUT_CAP = 65_536;
+export function capScrubInput(text: string, keep: number): string {
+  const cap = Math.max(SCRUB_INPUT_CAP, keep * 4);
+  return text.length > cap ? text.slice(-cap) : text;
+}
+
 /** Best-effort scrub of obvious credential shapes, then keep only the tail. Never trusted as a full redactor. */
 export function scrubNotes(text: string, maxChars = NOTES_MAX_CHARS): string {
-  return stripControl(String(text || ''))
+  return stripControl(capScrubInput(String(text || ''), maxChars))
     // PEM blocks, including a truncated one with no END line
     .replace(/-----BEGIN [A-Z0-9 ]{0,40}-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}-----|$)/g, '[redacted PEM]')
     // URL userinfo: scheme://user:pass@host
@@ -380,16 +387,18 @@ export function scrubNotes(text: string, maxChars = NOTES_MAX_CHARS): string {
     // Slack webhook URLs
     .replace(/https?:\/\/hooks\.slack\.com\/(?:services|workflows|triggers)\/[A-Za-z0-9/_-]+/gi, '[redacted webhook]')
     // JWT-shaped strings: three base64url segments, the first two starting with eyJ ({")
-    .replace(/\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g, '[redacted jwt]')
+    .replace(/\beyJ[A-Za-z0-9_-]{4,256}\.eyJ[A-Za-z0-9_-]{4,2048}\.[A-Za-z0-9_-]{4,1024}/g, '[redacted jwt]')
     // AWS access key ids
     .replace(/\b(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA)[A-Z0-9]{16}\b/g, '[redacted]')
     // GitHub fine-grained and classic tokens, OpenAI/Stripe-style and Slack tokens
-    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}/g, '[redacted]')
-    .replace(/\b(?:sk|pk|rk|ghp|gho|ghu|ghs|ghr|xox[abprs])[-_][A-Za-z0-9_-]{12,}/g, '[redacted]')
-    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [redacted]')
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,512}/g, '[redacted]')
+    .replace(/\b(?:sk|pk|rk|ghp|gho|ghu|ghs|ghr|xox[abprs])[-_][A-Za-z0-9_-]{12,512}/g, '[redacted]')
+    .replace(/\b(Bearer|Basic)\s{1,8}[A-Za-z0-9._~+/=-]{8,2048}/gi, '$1 [redacted]')
     // key/token/secret/password labels: a quoted value, or an unquoted one up to , ; } or the line end
     // (a value may contain spaces)
-    .replace(/\b([A-Za-z0-9_-]*(?:key|token|secret|passw(?:or)?d|passphrase|credential)[A-Za-z0-9_-]*)["']?\s*[=:]\s*(?:"[^"\r\n]{0,512}"|'[^'\r\n]{0,512}'|[^\r\n,;}]{1,512})/gi, '$1=[redacted]')
+    // The match starts AT the keyword (a prefix such as api_ stays in the text, so the output is the same as
+    // matching it) and every repeat is bounded: cost is linear in the input (Auditor #10 r2 M-1).
+    .replace(/((?:key|token|secret|passw(?:or)?d|passphrase|credential)[A-Za-z0-9_-]{0,64})["']?\s{0,16}[=:]\s{0,16}(?:"[^"\r\n]{0,512}"|'[^'\r\n]{0,512}'|[^\r\n,;}]{1,512})/gi, '$1=[redacted]')
     // long hex runs (keys, digests of secrets)
     .replace(/\b[0-9a-fA-F]{32,}\b/g, '[redacted hex]')
     .trim()
