@@ -478,10 +478,8 @@ export class InvestigationBoard {
   /** The board as `by` may see it, after the content gate. Use this for agent prompts. */
   async read(byInput: Principal): Promise<BoardView> {
     const by = this.#requirePrincipal(byInput);
-    const view = await this.#exclusive(() => {
-      this.#reapLocked();
-      return this.#snapshot();
-    });
+    // Side-effect free: no reaping, no journaling. Expired leases show as open in the snapshot.
+    const view = this.#snapshot();
     // The gate gets its own copy; its verdict is checked against `view`.
     const offered = structuredClone(view);
     const verdict = await this.#gated(async () => {
@@ -867,8 +865,12 @@ export class InvestigationBoard {
   }
 
   #intentState(record: IntentRecord): IntentState {
-    const state: IntentState = { id: record.id, target: record.target, tool: record.tool, status: record.status };
     const lease = record.status === 'claimed' ? this.#claims.get(record.id) : undefined;
+    if (record.status === 'claimed' && !lease) {
+      // Claim lease went stale but has not been reaped yet: report it as open.
+      return { id: record.id, target: record.target, tool: record.tool, status: 'open' };
+    }
+    const state: IntentState = { id: record.id, target: record.target, tool: record.tool, status: record.status };
     if (record.holder !== undefined) {
       state.worker = record.holder.id;
       state.workerKind = record.holder.kind;
