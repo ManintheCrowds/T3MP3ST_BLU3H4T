@@ -445,6 +445,13 @@ export interface AgentRunResult {
 
 const NOTES_MAX_CHARS = 2000;
 
+/**
+ * A child that EXITED but whose stdout is still held open by a backgrounded grandchild never emits 'close'.
+ * After this grace period the exit is treated as the end of the call (and the process group is reaped), so a
+ * finished agent is not reported as a timeout (TW #10 r2 NIT).
+ */
+const EXIT_GRACE_MS = 1000;
+
 /** Remove C0 control characters (except tab, newline, carriage return) and DEL. NUL cannot reach argv or a prompt. */
 export function stripControl(text: string): string {
   // eslint-disable-next-line no-control-regex
@@ -566,12 +573,14 @@ export function runLocalAgent(
     child.stdout?.on('data', (d) => { out = appendCapped(out, d, 1_000_000); });
     child.stderr?.on('data', (d) => { errOut = appendCapped(errOut, d, 100_000); });
     child.on('error', (e) => finish({ ok: false, latencyMs: Date.now() - t0, output: '', error: `spawn error (${(e as NodeJS.ErrnoException)?.code || 'error'})` }));
-    child.on('close', (code) => {
+    const ended = (code: number | null): void => {
       const latencyMs = Date.now() - t0;
       const output = out.trim().slice(0, maxChars);
       if (code === 0) finish({ ok: true, latencyMs, output });
       else finish({ ok: false, latencyMs, output, error: (errOut.trim() || `exited with code ${code}`).slice(0, 300), notes: scrubNotes(errOut) });
-    });
+    };
+    child.on('close', ended);
+    child.on('exit', (code) => { setTimeout(() => ended(code), EXIT_GRACE_MS).unref(); });
     if (stdin !== undefined && child.stdin) {
       child.stdin.on('error', () => { /* the child may exit before reading: EPIPE is not our failure */ });
       child.stdin.end(stdin);
@@ -640,14 +649,17 @@ export function localAgentChat(id: string, prompt: string, opts: { model?: strin
     child.stdout?.on('data', (d) => { out = appendCapped(out, d, 8_000_000); });
     child.stderr?.on('data', (d) => { errOut = appendCapped(errOut, d, 200_000); });
     child.on('error', (e) => finish(() => reject(e)));
-    child.on('close', (code) => {
+    const ended = (code: number | null): void => {
+      if (done) return;
       let content = out.trim();
       if (outFile) { try { content = (readFileSync(outFile, 'utf8').trim() || content); } catch { /* fall back to stdout */ } }
       finish(() => {
         if (code === 0 && content) resolve(content);
         else reject(new Error((errOut.trim() || content || `exited with code ${code}`).slice(0, 800)));
       });
-    });
+    };
+    child.on('close', ended);
+    child.on('exit', (code) => { setTimeout(() => ended(code), EXIT_GRACE_MS).unref(); });
     if (viaStdin && child.stdin) { child.stdin.on('error', () => { /* EPIPE if the child exits first */ }); child.stdin.end(prompt); }
   });
 }

@@ -40,6 +40,7 @@ case "$last" in
        hang-silent) hang_bg ;;
        requeue) case "$last" in *"a previous attempt at this task"*) reply "$FAKE_INJECTION_REPLY"; exit 0 ;; esac
                 echo "partial: looking at lib/a.js"; hang_bg ;;
+       exit-bg) sleep 30 & if [ -n "$FAKE_PIDFILE" ]; then echo $! >> "$FAKE_PIDFILE"; fi; reply "$FAKE_INJECTION_REPLY"; exit 0 ;;
        hang-nul) printf 'partial \\000 binary-ish\\n'; hang_bg ;;
        *) reply "$FAKE_INJECTION_REPLY"; exit 0 ;;
      esac ;;
@@ -239,6 +240,21 @@ describe.skipIf(!posix)('cli-swarm worker pool with a fake codex', () => {
     const r = swarm({ FAKE_INJECTION: 'json', FAKE_INJECTION_REPLY: f });
     expect(r.transcript.backend.rateLimited).toBeFalsy();
     expect(r.transcript.verdict).toBe('FINDINGS');
+    expect(r.status).toBe(0);
+  });
+
+  it('a lens that answers and exits while a grandchild holds stdout is a success, not a timeout, and the grandchild is reaped (TW #10 r2 NIT)', () => {
+    const pidfile = join(root, 'exit-bg-pids');
+    const t0 = Date.now();
+    const r = swarm({ FAKE_INJECTION: 'exit-bg', FAKE_INJECTION_REPLY: '[]', FAKE_PIDFILE: pidfile }, ['--task-timeout-min', '0.5']);
+    expect(Date.now() - t0).toBeLessThan(15000); // well under the 30 s grandchild and the 30 s task timeout
+    expect(r.transcript.clean_lenses).toContain('Injection');
+    expect(r.transcript.pool.lost).toBe(0);
+    expect(r.out).not.toMatch(/Injection\s+timeout/);
+    const pids = readFileSync(pidfile, 'utf8').split('\n').filter(Boolean).map(Number);
+    expect(pids.length).toBeGreaterThan(0);
+    const t1 = Date.now(); while (pids.some(alive) && Date.now() - t1 < 1000) { /* the table entry can take a moment to go */ }
+    for (const pid of pids) expect(alive(pid), `grandchild ${pid}`).toBe(false);
     expect(r.status).toBe(0);
   });
 

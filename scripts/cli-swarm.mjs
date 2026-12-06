@@ -309,6 +309,7 @@ function trackLiveChild(child, cleanup) {
 }
 
 // ── async codex runner (parallel-safe: a private out-dir per call) ──
+const EXIT_GRACE_MS = 1000;
 let _runSeq = 0;
 function runCodexAsync(repo, prompt, { model, label, timeoutMs = 10 * 60 * 1000 } = {}) {
   return new Promise((resolve) => {
@@ -345,7 +346,7 @@ function runCodexAsync(repo, prompt, { model, label, timeoutMs = 10 * 60 * 1000 
     child.stdout.on('data', (d) => { stdout = appendCapped(stdout, d, STDOUT_CAP); });
     child.stderr.on('data', (d) => { stderr = (stderr + d.toString()).slice(-STDERR_CAP); });
     child.on('error', (e) => settle({ ok: false, text: '', error: e.message, label }));
-    child.on('close', (code, sig) => {
+    const ended = (code, sig) => {
       if (done) return;
       const reply = readLast() || stdout || '';
       const errTail = stderr.slice(-400);
@@ -356,7 +357,11 @@ function runCodexAsync(repo, prompt, { model, label, timeoutMs = 10 * 60 * 1000 
       // any other non-zero exit or signal is a lost call too (the reply of a failed run is not trusted)
       if (code !== 0) return settle({ ok: false, text: reply, error: `agent exited ${sig || code}`, stderr: errTail, label });
       settle({ ok: true, text: reply, label });
-    });
+    };
+    child.on('close', ended);
+    // a child that exited while a backgrounded grandchild still holds stdout never closes: after a short grace
+    // the exit is the end of the call (and settle reaps the group), so a finished lens is not a timeout
+    child.on('exit', (code, sig) => { const t = setTimeout(() => ended(code, sig), EXIT_GRACE_MS); t.unref?.(); });
   });
 }
 
