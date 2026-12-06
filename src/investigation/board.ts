@@ -36,7 +36,7 @@ import { ContentGateFailure, DEFAULT_CONTENT_GATE_TIMEOUT_MS, callGate, checkRea
 import { ARCHETYPE_FIELD, FINDING_REF_FIELD, FieldError, ID_FIELD, TOOL_FIELD, canonicalIntentTarget, checkField } from './fields.js';
 import { InvestigationGraph, MAX_HINT_LENGTH } from './index.js';
 import { WriteRate, applyReadBudget, resolveLimits, resolveReadBudget, type BoardLimits, type ReadBudget } from './limits.js';
-import { LeaseError, LeaseTable, type Clock, type Lease } from './lease.js';
+import { LeaseError, LeaseTable, monotonicClock, monotonicNow, type Clock, type Lease } from './lease.js';
 import { BoardAuthority, principalKey, type Principal } from './principals.js';
 import { BoardStoreError, MAX_JOURNAL_LINE_BYTES, validateBoardEvent, type BoardStore } from './store.js';
 import type { InvestigationKind, InvestigationNode, NodeOrigin, NodeTaint } from './types.js';
@@ -232,7 +232,15 @@ export class InvestigationBoard {
       throw new BoardError('bad_input', 'a BoardAuthority is required');
     }
     this.#authority = options.authority;
-    this.#clock = options.clock ?? Date.now;
+    // Monotonic: a clock stepping back cannot keep a lease alive, and a non-finite reading refuses before any change.
+    const mono = monotonicClock(options.clock ?? monotonicNow);
+    this.#clock = () => {
+      try {
+        return mono();
+      } catch {
+        throw new BoardError('bad_input', 'board clock returned an invalid time');
+      }
+    };
     this.#graph = new InvestigationGraph(options.assetIds ?? []);
     this.#claims = new LeaseTable({ ttlMs: options.claimTtlMs ?? DEFAULT_CLAIM_TTL_MS, clock: this.#clock });
     this.#reasonLock = new LeaseTable({ ttlMs: options.reasonTtlMs ?? DEFAULT_REASON_TTL_MS, clock: this.#clock });

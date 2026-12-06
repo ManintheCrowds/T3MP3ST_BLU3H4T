@@ -8,6 +8,24 @@
 
 export type Clock = () => number;
 
+/** Default clock: wall-clock origin plus a monotonic offset, so it never steps backwards. */
+export const monotonicNow: Clock = () => performance.timeOrigin + performance.now();
+
+/**
+ * Wraps `clock` so it never goes backwards (a backward step reads as the
+ * last value) and never returns a non-finite value (that throws
+ * LeaseError('bad_input') before the caller changes anything).
+ */
+export function monotonicClock(clock: Clock = monotonicNow): Clock {
+  let last = Number.NEGATIVE_INFINITY;
+  return () => {
+    const now = clock();
+    if (typeof now !== 'number' || !Number.isFinite(now)) throw new LeaseError('bad_input', 'clock returned an invalid time');
+    last = Math.max(last, now);
+    return last;
+  };
+}
+
 export interface Lease {
   key: string;
   holder: string;
@@ -42,7 +60,7 @@ export class LeaseTable {
       throw new LeaseError('bad_input', 'lease ttl must be a positive number of ms');
     }
     this.ttlMs = options.ttlMs;
-    this.clock = options.clock ?? Date.now;
+    this.clock = monotonicClock(options.clock ?? monotonicNow);
   }
 
   get ttl(): number {
