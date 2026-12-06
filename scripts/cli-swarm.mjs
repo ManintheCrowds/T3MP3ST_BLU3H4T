@@ -406,7 +406,7 @@ function scrubText(text, max = SALVAGE_CAP) {
     // Slack webhook URLs
     .replace(/https?:\/\/hooks\.slack\.com\/(?:services|workflows|triggers)\/[A-Za-z0-9/_-]+/gi, '[redacted webhook]')
     // JWT-shaped strings: three base64url segments, the first two starting with eyJ ({")
-    .replace(/\beyJ[A-Za-z0-9_-]{4,256}\.eyJ[A-Za-z0-9_-]{4,2048}\.[A-Za-z0-9_-]{4,1024}/g, '[redacted jwt]')
+    .replace(/\beyJ(?=([A-Za-z0-9_-]{4,256}))\1\.eyJ[A-Za-z0-9_-]{4,2048}\.[A-Za-z0-9_-]{4,1024}/g, '[redacted jwt]')
     // AWS access key ids
     .replace(/\b(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA)[A-Z0-9]{16}\b/g, '[redacted]')
     // GitHub fine-grained and classic tokens, OpenAI/Stripe-style and Slack tokens
@@ -422,8 +422,9 @@ function scrubText(text, max = SALVAGE_CAP) {
     // key/token/secret/password labels: a quoted value, or an unquoted one up to , ; } or the line end
     // (a value may contain spaces)
     // The match starts AT the keyword (a prefix such as api_ stays in the text, so the output is the same as
-    // matching it) and every repeat is bounded: cost is linear in the input (Auditor #10 r2 M-1).
-    .replace(/((?:key|token|secret|passw(?:or)?d|passphrase|credential)[A-Za-z0-9_-]{0,64})["']?\s{0,16}[=:]\s{0,16}(?:"[^"\r\n]{0,512}"|'[^'\r\n]{0,512}'|[^\r\n,;}]{1,512})/gi, '$1=[redacted]')
+    // matching it) and every repeat is bounded: cost is linear in the input (Auditor #10 r2 M-1). The lookahead plus
+    // backreference makes the prefix run atomic (no backtracking into it), which halves the worst case.
+    .replace(/((?:key|token|secret|passw(?:or)?d|passphrase|credential)(?=([A-Za-z0-9_-]{0,64}))\2)["']?\s{0,16}[=:]\s{0,16}(?:"[^"\r\n]{0,512}"|'[^'\r\n]{0,512}'|[^\r\n,;}]{1,512})/gi, '$1=[redacted]')
     // long hex runs (keys, digests of secrets)
     .replace(/\b[0-9a-fA-F]{32,}\b/g, '[redacted hex]')
     .trim()

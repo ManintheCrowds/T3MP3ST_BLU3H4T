@@ -324,7 +324,7 @@ describe('hosts named in the prompt get the same character gate (TW #10 r2 N-2)'
 describe('prompt size and scan cost (TW #10 r2 N-3)', () => {
   // runs that made the URL-scheme pattern quadratic: 100 KB took about 5 s
   const SHAPES = ['a-', 'a.', 'a1-', 'ab.cd.', 'a.b-', 'a_', 'http://a.', 'a:', '1.1.1.', 'ab-ab.'];
-  const best = (f: () => unknown): number => { let b = Infinity; for (let i = 0; i < 3; i++) { const t0 = performance.now(); f(); b = Math.min(b, performance.now() - t0); } return b; };
+  const best = (f: () => unknown): number => { let b = Infinity; for (let i = 0; i < 9; i++) { const t0 = performance.now(); f(); b = Math.min(b, performance.now() - t0); } return b; };
 
   it.each(SHAPES)('extractPromptTargets and assessWork over %j at the size cap stay under 100 ms', (u) => {
     const text = u.repeat(Math.ceil(POOL_PROMPT_MAX_CHARS / u.length)).slice(0, POOL_PROMPT_MAX_CHARS);

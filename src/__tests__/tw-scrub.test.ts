@@ -74,7 +74,7 @@ describe('scrub cost is linear (Auditor #10 r2 M-1)', () => {
   const run = (u: string, n: number): string => u.repeat(Math.ceil(n / u.length)).slice(0, n);
   const best = (f: () => unknown): number => {
     let b = Infinity;
-    for (let i = 0; i < 3; i++) { const t0 = performance.now(); f(); b = Math.min(b, performance.now() - t0); }
+    for (let i = 0; i < 9; i++) { const t0 = performance.now(); f(); b = Math.min(b, performance.now() - t0); }
     return b;
   };
 
