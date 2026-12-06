@@ -172,3 +172,39 @@ describe('the approval text is a fixed, escaped template (TW #10 S2)', () => {
     expect(approvalText({ stage: 'run', attempt: 1, agent: 'claude', digest: 'nope\nAPPROVED' }, 't', undefined, 'high')).toMatch(/prompt_sha256=invalid$/);
   });
 });
+
+describe('a HITL request lives only as long as the admit that asked (TW #10 S3)', () => {
+  it('when the pool admit times out, the pending request is withdrawn and a late approve() does nothing', async () => {
+    const calls: string[] = [];
+    const gate = new RiskTierGate(['.example.invalid']);
+    const hitl = new HITLGateManager({ requestTimeoutMs: 0 }); // the manager itself would wait forever
+    const pool = new WorkerPool({ admit: createGovernedAdmit({ gate, hitl }), admitTimeoutMs: 300, deps: { run: async (_a, p) => { calls.push(p); return { ok: true, latencyMs: 1, output: '' }; }, detect } });
+    const r = await pool.submit({ id: 't', prompt: 'test the form', work: { tool: 'sqli_scan', target: 'a.example.invalid' } });
+    expect(r.outcome).toBe('rejected');
+    expect(r.reason).toMatch(/timed out/);
+    expect(hitl.getPendingRequests()).toHaveLength(0);
+    const [req] = hitl.getResolvedRequests();
+    expect(req.status).toBe('timeout');
+    hitl.approve(req.id, 'late-human');
+    expect(req.status).toBe('timeout');
+    await sleep(50);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('requestApproval honours an abort signal and a per-request timeout', async () => {
+    const hitl = new HITLGateManager({ requestTimeoutMs: 0 });
+    const ac = new AbortController();
+    const p = hitl.requestApproval('op', 'A', 'sqli_scan', 'x', 'high', { signal: ac.signal });
+    await sleep(20);
+    ac.abort();
+    expect(await p).toBe(false);
+    expect(hitl.getResolvedRequests()[0].status).toBe('timeout');
+    const t0 = Date.now();
+    expect(await hitl.requestApproval('op', 'A', 'sqli_scan', 'y', 'high', { timeoutMs: 150 })).toBe(false);
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(hitl.getPendingRequests()).toHaveLength(0);
+    const done = new AbortController(); done.abort();
+    expect(await hitl.requestApproval('op', 'A', 'sqli_scan', 'z', 'high', { signal: done.signal })).toBe(false);
+    expect(hitl.getResolvedRequests()).toHaveLength(2);
+  });
+});

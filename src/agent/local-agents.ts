@@ -562,6 +562,10 @@ export interface PoolAdmitRequest {
   model?: string;
   /** sha256 over agent, model, stage and prompt; the spawn re-checks it, so an approval covers exactly this */
   digest: string;
+  /** aborted when the pool stops waiting (admit timeout); a pending human request must be withdrawn then */
+  signal?: AbortSignal;
+  /** how long the pool will wait for this admit call */
+  timeoutMs?: number;
 }
 
 /** sha256 hex digest binding one spawn: what admit approved is what runs. */
@@ -925,17 +929,22 @@ export class WorkerPool {
   protected async admitDecision(req: PoolAdmitRequest): Promise<PoolAdmitDecision> {
     if (!this.admit) return { allow: true };
     let timer: NodeJS.Timeout | undefined;
+    const ac = new AbortController();
     try {
       const timeout = new Promise<PoolAdmitDecision>((resolve) => {
-        timer = setTimeout(() => resolve({ allow: false, reason: `admit check timed out after ${this.admitTimeoutMs}ms` }), this.admitTimeoutMs);
+        timer = setTimeout(() => {
+          ac.abort(); // withdraws a pending human request so a late approval cannot act on it
+          resolve({ allow: false, reason: `admit check timed out after ${this.admitTimeoutMs}ms` });
+        }, this.admitTimeoutMs);
       });
-      const d = await Promise.race([Promise.resolve(this.admit(req)), timeout]);
+      const d = await Promise.race([Promise.resolve(this.admit({ ...req, signal: ac.signal, timeoutMs: this.admitTimeoutMs })), timeout]);
       if (d && d.allow === true) return { allow: true };
       return { allow: false, reason: (d && 'reason' in d && d.reason) || 'denied by admit gate' };
     } catch (e) {
       return { allow: false, reason: `admit check failed: ${(e as Error).message}` };
     } finally {
       if (timer) clearTimeout(timer);
+      ac.abort(); // nothing may stay pending after the decision (a no-op for an answered request)
     }
   }
 
@@ -1253,7 +1262,8 @@ export function createGovernedAdmit(opts: GovernedAdmitOptions): PoolAdmit {
     if (tier !== 'high' && g.allowed) return { allow: true };
     if (!opts.hitl) return { allow: false, reason: 'NO_APPROVAL_CHANNEL: the work needs human approval and no approval channel is wired' };
     const action = approvalText(req, tool, target, tier);
-    const approved = await opts.hitl.requestApproval(opts.operatorId || 'worker-pool', opts.operatorArchetype || 'POOL', approvalField(tool, 64), action, 'high');
+    // tied to the pool's admit timeout: when the pool stops waiting, the request is withdrawn (status 'timeout')
+    const approved = await opts.hitl.requestApproval(opts.operatorId || 'worker-pool', opts.operatorArchetype || 'POOL', approvalField(tool, 64), action, 'high', { signal: req.signal, timeoutMs: req.timeoutMs });
     return approved ? { allow: true } : { allow: false, reason: 'APPROVAL_DENIED: human approval denied or timed out' };
   };
 }
