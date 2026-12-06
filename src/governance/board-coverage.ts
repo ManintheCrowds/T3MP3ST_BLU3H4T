@@ -62,6 +62,73 @@ export const ROUTE_COVERAGE: Array<{ method: string; path: string; coverage: Cov
   { method: 'POST', path: '/api/findings', coverage: GATED_WRITE },
   { method: 'PATCH', path: '/api/findings/:id', coverage: GATED_WRITE },
   { method: 'POST', path: '/api/findings/:id/retest', coverage: GATED_WRITE },
+  { method: 'PATCH', path: '/api/retests/:id', coverage: GATED_WRITE },
+];
+
+
+/**
+ * CV05: the complement of ROUTE_COVERAGE. Every app.(post|put|patch|delete)
+ * route in server.ts is either a gated ledger write (ROUTE_COVERAGE) or is
+ * listed here with the reason it carries no target-derived free text toward
+ * the board prompt. The meta-test asserts the union covers every route in
+ * source, so a newly added route fails the build until it is classified.
+ */
+export const EXEMPT_ROUTES: Array<{ method: string; path: string; reason: string }> = [
+  { method: 'POST', path: '/api/arsenal/plan', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/mission-gate', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/mission-bundles', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/resource-packs/search', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/repro-packs', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/pressure-paths', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/pressure-paths/canary', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/pressure-paths/duel', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/pressure-paths/mutate', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/pressure-paths/chains', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/watch-loop/run', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/self-heal/run', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/route-preview', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/promotion/evaluate', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/learning/run-review', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/mission/start', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/mission/stop', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/mission/pause', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/mission/resume', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/whitebox/analyze', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/attack-graph', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/attack-graph/ingest', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/codex/probe', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/general/plan', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/general/execute', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/general/auto', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/general/sitrep', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/general/assess', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/admiral/converse', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/admiral/suggest', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/admiral/launch', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/tools/execute', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/tools/recon', reason: 'command/control (no free-text ledger write; drives agents, not stored board content)' },
+  { method: 'POST', path: '/api/approvals/request', reason: 'approval / governance control (status transitions, no target-derived free text stored for later prompt replay)' },
+  { method: 'POST', path: '/api/approvals/:id/approve', reason: 'approval / governance control (status transitions, no target-derived free text stored for later prompt replay)' },
+  { method: 'POST', path: '/api/approvals/:id/reject', reason: 'approval / governance control (status transitions, no target-derived free text stored for later prompt replay)' },
+  { method: 'POST', path: '/api/mission-drafts', reason: 'operator lane: operator-authored config/commands, not target-derived board content (adjacent path)' },
+  { method: 'PATCH', path: '/api/mission-drafts/:id', reason: 'operator lane: operator-authored config/commands, not target-derived board content (adjacent path)' },
+  { method: 'DELETE', path: '/api/mission-drafts/:id', reason: 'operator lane: operator-authored config/commands, not target-derived board content (adjacent path)' },
+  { method: 'POST', path: '/api/operators/prompt', reason: 'operator lane: operator-authored config/commands, not target-derived board content (adjacent path)' },
+  { method: 'POST', path: '/api/operators/prompt/reset', reason: 'operator lane: operator-authored config/commands, not target-derived board content (adjacent path)' },
+  { method: 'POST', path: '/api/operators/spawn', reason: 'operator lane: operator-authored config/commands, not target-derived board content (adjacent path)' },
+  { method: 'POST', path: '/api/operators/terminate', reason: 'operator lane: operator-authored config/commands, not target-derived board content (adjacent path)' },
+  { method: 'POST', path: '/api/operators/:id/task', reason: 'operator lane: operator-authored config/commands, not target-derived board content (adjacent path)' },
+  { method: 'POST', path: '/api/improvement/proposals', reason: 'operator lane: operator-authored config/commands, not target-derived board content (adjacent path)' },
+  { method: 'POST', path: '/api/memory/proposals', reason: 'internal subsystem store (system-generated, not operator/target free text toward the board prompt)' },
+  { method: 'POST', path: '/api/memory/proposals/:id/accept', reason: 'internal subsystem store (system-generated, not operator/target free text toward the board prompt)' },
+  { method: 'POST', path: '/api/memory/proposals/:id/reject', reason: 'internal subsystem store (system-generated, not operator/target free text toward the board prompt)' },
+  { method: 'POST', path: '/api/llm/chat', reason: 'direct LLM lane: gated at prompt render by renderBoardPrompt, not by the ledger write gate (adjacent path)' },
+  { method: 'POST', path: '/api/bounty/format', reason: 'bounty export/submit: renders already-gated findings outbound, adds no new ungated ledger text' },
+  { method: 'POST', path: '/api/bounty/submit', reason: 'bounty export/submit: renders already-gated findings outbound, adds no new ungated ledger text' },
+  { method: 'POST', path: '/api/agents/local/connect', reason: 'local-agent transport (connection lifecycle, no free-text ledger write)' },
+  { method: 'POST', path: '/api/agents/local/ping', reason: 'local-agent transport (connection lifecycle, no free-text ledger write)' },
+  { method: 'POST', path: '/api/agents/local/dispatch', reason: 'local-agent transport (connection lifecycle, no free-text ledger write)' },
+  { method: 'POST', path: '/api/agents/local/disconnect', reason: 'local-agent transport (connection lifecycle, no free-text ledger write)' },
 ];
 
 /** Non-route entry points for board/finding text and their coverage. */
@@ -79,12 +146,12 @@ export const SCRIPT_COVERAGE: Array<{ where: string; coverage: Coverage }> = [
  * owner and the date it was recorded, carried in the PR body.
  */
 export const ADJACENT_PATHS: Array<{ where: string; owner: string; recorded: string; note: string }> = [
-  { where: 'src/agent/agent-loop.ts AgentLoop output collector', owner: 'Threat Watch (board branch)', recorded: '2026-12-06', note: 'raw worker stdout; board branch #9 owns taint/PV labelling' },
-  { where: 'src/operators/index.ts OperatorAgent.recordFinding', owner: 'Threat Watch (board branch)', recorded: '2026-12-06', note: 'routes through EvidenceVault.addFinding which is gated; direct callers tracked by #9' },
-  { where: 'accumulatedKnowledge aggregation', owner: 'Threat Watch (board branch)', recorded: '2026-12-06', note: 'knowledge-base rollup; not board-gate scoped' },
-  { where: 'white-box source ingestion', owner: 'Threat Watch (board branch)', recorded: '2026-12-06', note: 'operator-supplied source, operator lane' },
-  { where: 'cli-swarm renderBoard', owner: 'Threat Watch (board branch)', recorded: '2026-12-06', note: 'CLI rendering; use renderBoardPrompt envelope, tracked by #9 L4' },
-  { where: 'AssetGraph G15 edge labels', owner: 'Threat Watch (board branch)', recorded: '2026-12-06', note: 'asset graph labels; not board-gate scoped' },
+  { where: 'src/agent/agent-loop.ts AgentLoop output collector', owner: 'unassigned', recorded: '2026-12-06', note: 'raw worker stdout; board branch #9 owns taint/PV labelling' },
+  { where: 'src/operators/index.ts OperatorAgent.recordFinding', owner: 'unassigned', recorded: '2026-12-06', note: 'routes through EvidenceVault.addFinding which is gated; direct callers tracked by #9' },
+  { where: 'accumulatedKnowledge aggregation', owner: 'unassigned', recorded: '2026-12-06', note: 'knowledge-base rollup; not board-gate scoped' },
+  { where: 'white-box source ingestion', owner: 'unassigned', recorded: '2026-12-06', note: 'operator-supplied source, operator lane' },
+  { where: 'cli-swarm renderBoard', owner: 'unassigned', recorded: '2026-12-06', note: 'CLI rendering; use renderBoardPrompt envelope, tracked by #9 L4' },
+  { where: 'AssetGraph G15 edge labels', owner: 'unassigned', recorded: '2026-12-06', note: 'asset graph labels; not board-gate scoped' },
 ];
 
 /**

@@ -5530,7 +5530,7 @@ app.get('/api/retests', (req: Request, res: Response) => {
   res.json(redactSecrets({ retests }));
 });
 
-app.patch('/api/retests/:id', (req: Request, res: Response) => {
+app.patch('/api/retests/:id', ledgerContentGate, (req: Request, res: Response) => {
   const existing = retestLedger.get(req.params.id);
   if (!existing) {
     res.status(404).json({ error: 'Retest not found' });

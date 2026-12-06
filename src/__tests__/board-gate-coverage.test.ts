@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   ADJACENT_PATHS,
+  EXEMPT_ROUTES,
   BOARD_COVERAGE,
   GATE_COVERAGE,
   HAND_CASE_COVERAGE,
@@ -81,6 +82,40 @@ describe('board gate coverage registry', () => {
       expect(server, `${route.method} ${route.path} must use ledgerContentGate`).toMatch(re);
     }
     for (const s of SCRIPT_COVERAGE) expect(s.coverage.kind === 'GATED_WRITE' || s.coverage.kind === 'GATED_READ').toBe(true);
+  });
+
+  it('CV05b every server route is classified as gated or exempt (new routes fail closed)', () => {
+    const server = readFileSync(join(srcDir, 'server.ts'), 'utf8');
+    // Enumerate every write-ish Express route in source.
+    const found = new Set<string>();
+    for (const m of server.matchAll(/app\.(post|put|patch|delete)\('([^']+)'(,\s*ledgerContentGate)?/g)) {
+      found.add(`${m[1].toUpperCase()} ${m[2]}`);
+    }
+    expect(found.size).toBeGreaterThan(0);
+    const gated = new Set(ROUTE_COVERAGE.map((r) => `${r.method} ${r.path}`));
+    const exempt = new Set(EXEMPT_ROUTES.map((r) => `${r.method} ${r.path}`));
+    // No route is both gated and exempt.
+    for (const g of gated) expect(exempt.has(g)).toBe(false);
+    // Every route in source is classified exactly once.
+    const unclassified = [...found].filter((r) => !gated.has(r) && !exempt.has(r));
+    expect(unclassified, `unclassified routes (add to ROUTE_COVERAGE or EXEMPT_ROUTES): ${unclassified.join(', ')}`).toEqual([]);
+    // Every classified route actually exists in source (no stale registry rows).
+    for (const r of [...gated, ...exempt]) expect(found.has(r), `${r} is registered but not found in server.ts`).toBe(true);
+    // Every exempt route carries a reason.
+    for (const r of EXEMPT_ROUTES) expect(r.reason.length).toBeGreaterThan(12);
+  });
+
+  it('CV05c a newly added ungated route would be caught', () => {
+    // Simulate server source with a new ungated content route not in either registry.
+    const fakeSource = "app.post('/api/brand-new/thing', (req, res) => {});";
+    const found = new Set<string>();
+    for (const m of fakeSource.matchAll(/app\.(post|put|patch|delete)\('([^']+)'(,\s*ledgerContentGate)?/g)) {
+      found.add(`${m[1].toUpperCase()} ${m[2]}`);
+    }
+    const gated = new Set(ROUTE_COVERAGE.map((r) => `${r.method} ${r.path}`));
+    const exempt = new Set(EXEMPT_ROUTES.map((r) => `${r.method} ${r.path}`));
+    const unclassified = [...found].filter((r) => !gated.has(r) && !exempt.has(r));
+    expect(unclassified).toEqual(['POST /api/brand-new/thing']);
   });
 
   it('CV06 the registry check fails for a deliberately ungated public method', () => {
