@@ -63,6 +63,12 @@ logs. If WATCHER confirms an attack, RESPONDER is attracted to the incident.
 - **Coverage pheromone**: Areas with low monitoring coverage attract SENTINEL
   operators, ensuring balanced surveillance.
 
+The first building block is the governed investigation board
+([docs/governance/investigation-board.md](docs/governance/investigation-board.md)):
+operators coordinate only through a shared mission board, claim intents under
+leases after scope, risk-tier and HITL checks, and humans steer at any time
+with hints.
+
 ---
 
 ## Vector 3: Adversarial ML — Detecting Evasion
