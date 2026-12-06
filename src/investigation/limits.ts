@@ -128,3 +128,6 @@ export function applyReadBudget(view: BoardView, budget: Readonly<ReadBudget>): 
     omitted: view.nodes.length - nodes.length,
   };
 }
+
+/** Longest delay setTimeout honours; larger values fire at once, which would turn a long timeout into none. */
+export const MAX_TIMER_MS = 2 ** 31 - 1;

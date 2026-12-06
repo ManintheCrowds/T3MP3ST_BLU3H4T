@@ -15,6 +15,7 @@ import type { HITLGateManager } from '../governance/hitl.js';
 import { RiskTierGate, type RiskTier } from '../governance/risk-tiers.js';
 import { isTargetInAuthorizedScope } from '../governance/scope-match.js';
 import { ARCHETYPE_FIELD, TOOL_FIELD, canonicalIntentTarget } from './fields.js';
+import { MAX_TIMER_MS } from './limits.js';
 import { PRINCIPAL_ID } from './principals.js';
 
 export interface ClaimRequest {
@@ -83,7 +84,7 @@ export class ClaimGate {
     this.riskTiers = options.riskTiers ?? new RiskTierGate([...options.scope]);
     this.hitl = options.hitl;
     const timeout = options.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS;
-    if (!Number.isFinite(timeout) || timeout <= 0) throw new RangeError('approvalTimeoutMs must be a positive number');
+    if (!Number.isFinite(timeout) || timeout <= 0 || timeout > MAX_TIMER_MS) throw new RangeError(`approvalTimeoutMs must be a positive number up to ${MAX_TIMER_MS}`);
     this.approvalTimeoutMs = timeout;
     const maxPending = options.maxPendingApprovals ?? DEFAULT_MAX_PENDING_APPROVALS;
     if (!Number.isSafeInteger(maxPending) || maxPending < 1) throw new RangeError('maxPendingApprovals must be a positive integer');

@@ -35,7 +35,7 @@ import { exportBoard, type BoardExportFormat } from './export.js';
 import { ContentGateFailure, DEFAULT_CONTENT_GATE_TIMEOUT_MS, callGate, checkReadVerdictShape, checkReadView, checkWriteVerdict, deepFreeze } from './gate-call.js';
 import { ARCHETYPE_FIELD, FINDING_REF_FIELD, FieldError, ID_FIELD, TOOL_FIELD, canonicalIntentTarget, checkField } from './fields.js';
 import { InvestigationGraph, MAX_HINT_LENGTH } from './index.js';
-import { WriteRate, applyReadBudget, effectiveReserve, resolveLimits, resolveReadBudget, type BoardLimits, type ReadBudget } from './limits.js';
+import { MAX_TIMER_MS, WriteRate, applyReadBudget, effectiveReserve, resolveLimits, resolveReadBudget, type BoardLimits, type ReadBudget } from './limits.js';
 import { LeaseError, LeaseTable, monotonicClock, monotonicNow, type Clock, type Lease } from './lease.js';
 import { BoardAuthority, principalKey, type Principal } from './principals.js';
 import { BoardStoreError, MAX_JOURNAL_LINE_BYTES, validateBoardEvent, type BoardStore } from './store.js';
@@ -298,7 +298,7 @@ export class InvestigationBoard {
     this.#content = gate;
     this.#ungated = isUnsafeNoContentGate(gate);
     const timeout = options.contentGateTimeoutMs ?? DEFAULT_CONTENT_GATE_TIMEOUT_MS;
-    if (!Number.isFinite(timeout) || timeout <= 0) throw new BoardError('bad_input', 'contentGateTimeoutMs must be a positive number');
+    if (!Number.isFinite(timeout) || timeout <= 0 || timeout > MAX_TIMER_MS) throw new BoardError('bad_input', `contentGateTimeoutMs must be a positive number up to ${MAX_TIMER_MS}`);
     this.#gateTimeoutMs = timeout;
     const rounds = options.contentGateMaxRounds ?? DEFAULT_CONTENT_GATE_MAX_ROUNDS;
     if (!Number.isInteger(rounds) || rounds < 1 || rounds > 10) throw new BoardError('bad_input', 'contentGateMaxRounds must be an integer from 1 to 10');
