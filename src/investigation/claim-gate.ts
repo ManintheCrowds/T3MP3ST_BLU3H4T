@@ -104,7 +104,8 @@ export class ClaimGate {
       return { allowed: true, tier: gate.tier, humanApproved: false };
     }
     if (!gate.requiresApproval) {
-      return { allowed: false, tier: gate.tier, humanApproved: false, reason: gate.reason ?? 'risk-tier gate refused' };
+      // Fixed reason: the risk-tier gate's own reason can echo the target.
+      return { allowed: false, tier: gate.tier, humanApproved: false, reason: 'risk-tier gate refused' };
     }
     if (!this.hitl) {
       return { allowed: false, tier: gate.tier, humanApproved: false, reason: 'APPROVAL_NEEDED: no HITL gate configured' };

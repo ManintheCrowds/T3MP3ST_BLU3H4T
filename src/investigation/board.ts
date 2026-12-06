@@ -60,13 +60,23 @@ export type BoardErrorCode =
   | 'store_failed'
   | 'replay_failed';
 
+/**
+ * Board errors carry a code and a fixed message. Messages never include
+ * caller input, gate verdict reasons, target text or store error text.
+ * Diagnostic detail, when there is any, sits in the non-enumerable
+ * `detail` property so it does not reach logs or JSON by accident.
+ */
 export class BoardError extends Error {
+  declare readonly detail?: unknown;
+
   constructor(
     readonly code: BoardErrorCode,
     message: string,
+    detail?: unknown,
   ) {
     super(message);
     this.name = 'BoardError';
+    if (detail !== undefined) Object.defineProperty(this, 'detail', { value: detail, enumerable: false, writable: false, configurable: false });
   }
 }
 
@@ -250,7 +260,7 @@ export class InvestigationBoard {
       try {
         this.#apply(event);
       } catch (err) {
-        throw new BoardError('replay_failed', `journal event ${event.seq} does not apply: ${(err as Error).message}`);
+        throw new BoardError('replay_failed', `journal event ${event.seq} does not apply`, err);
       }
       this.#journal.push(structuredClone(event));
       last = event.seq;
@@ -487,7 +497,7 @@ export class InvestigationBoard {
       return shape.action === 'allow' ? { action: 'allow' as const, view: checkReadView(view, shape.view) } : shape;
     });
     if (verdict.action !== 'allow') {
-      throw new BoardError('content_rejected', `board read refused: ${verdict.reason}`);
+      throw new BoardError('content_rejected', 'board read refused', { reason: verdict.reason });
     }
     return verdict.view;
   }
@@ -567,7 +577,7 @@ export class InvestigationBoard {
         ),
       );
       if (verdict.action !== 'allow') {
-        throw new BoardError('content_rejected', `board write refused: ${verdict.reason}`);
+        throw new BoardError('content_rejected', 'board write refused', { reason: verdict.reason });
       }
       const screened = requireText(verdict.text, `${kind} text`);
       if (screened.length > MAX_BOARD_TEXT_LENGTH) throw new BoardError('bad_input', `${kind} text too long`);
@@ -595,7 +605,7 @@ export class InvestigationBoard {
   #exclusive<T>(fn: () => T | Promise<T>): Promise<T> {
     const guarded = async (): Promise<T> => {
       if (this.#storeFailure) {
-        throw new BoardError('store_failed', `board journal failed earlier: ${this.#storeFailure.message}`);
+        throw new BoardError('store_failed', 'board journal failed earlier', this.#storeFailure);
       }
       try {
         this.#noteUngated();
@@ -651,7 +661,7 @@ export class InvestigationBoard {
       await this.#store.append(batch);
     } catch (err) {
       this.#storeFailure = err instanceof Error ? err : new Error(String(err));
-      throw new BoardError('store_failed', `board journal write failed: ${this.#storeFailure.message}`);
+      throw new BoardError('store_failed', 'board journal write failed', this.#storeFailure);
     }
   }
 
@@ -742,7 +752,7 @@ export class InvestigationBoard {
         return;
       default: {
         const unknown: never = event;
-        throw new BoardError('bad_input', `unknown board event ${(unknown as { type?: string }).type}`);
+        throw new BoardError('bad_input', 'unknown board event', { type: (unknown as { type?: unknown }).type });
       }
     }
   }
@@ -852,7 +862,9 @@ export class InvestigationBoard {
       return fn();
     } catch (err) {
       if (err instanceof LeaseError) {
-        throw new BoardError(err.code === 'expired' ? 'expired' : err.code === 'bad_input' ? 'bad_input' : 'not_held', err.message);
+        if (err.code === 'expired') throw new BoardError('expired', 'lease expired');
+        if (err.code === 'bad_input') throw new BoardError('bad_input', 'lease request malformed');
+        throw new BoardError('not_held', 'principal does not hold this lease');
       }
       throw err;
     }

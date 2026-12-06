@@ -68,12 +68,12 @@ export function validateBoardEvent(value: unknown): BoardEvent {
     throw new BoardStoreError('event is not an object');
   }
   const event = value as Record<string, unknown>;
-  if (event.v !== BOARD_EVENT_VERSION) throw new BoardStoreError(`unsupported event version ${String(event.v)}`);
+  if (event.v !== BOARD_EVENT_VERSION) throw new BoardStoreError('unsupported event version');
   if (!Number.isSafeInteger(event.seq) || (event.seq as number) < 1) throw new BoardStoreError('bad event seq');
   if (!isNonEmptyString(event.at) || Number.isNaN(Date.parse(event.at))) throw new BoardStoreError('bad event time');
   if (!isNonEmptyString(event.missionId)) throw new BoardStoreError('bad event missionId');
   if (!isNonEmptyString(event.type) || !BOARD_EVENT_TYPES.has(event.type as BoardEvent['type'])) {
-    throw new BoardStoreError(`unknown event type ${String(event.type)}`);
+    throw new BoardStoreError('unknown event type');
   }
   const type = event.type as BoardEvent['type'];
   for (const field of STRING_FIELDS[type]) {
