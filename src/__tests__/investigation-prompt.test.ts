@@ -5,6 +5,13 @@ import { outsideEnvelope, PromptRenderError, renderBoardPrompt, type BoardPrompt
 import { ScpBoardGate, type BoardScanEngine } from '../investigation/scp-gate.js';
 import { caseTexts, handCase, loadCases } from './board-gate-fixtures.js';
 
+import { BoardAuthority, type Principal } from '../investigation/principals.js';
+const AUTH = new BoardAuthority();
+const __P = new Map<string, Principal>();
+function humanP(id: string): Principal { const k = 'h:' + id; if (!__P.has(k)) __P.set(k, AUTH.human(id)); return __P.get(k)!; }
+function workerP(id: string): Principal { const k = 'w:' + id; if (!__P.has(k)) __P.set(k, AUTH.worker(id)); return __P.get(k)!; }
+
+
 const INSTRUCTIONS = 'You are a defensive worker. Read the board data and propose one next check.';
 const seed1 = loadCases('board_gate_cases.json');
 const full = loadCases('board_gate_cases.full.json');
@@ -21,6 +28,7 @@ function view(labels: string[]): BoardView {
   return {
     missionId: 'mission-1',
     generatedAt: '2026-12-06T12:00:00.000Z',
+    contentGate: 'configured' as const,
     nodes: labels.map((label, i) => ({ id: `n${i}`, kind: i === 0 ? ('hint' as const) : ('fact' as const), label })),
     edges: [],
     anchors: [],
@@ -41,9 +49,9 @@ describe('board prompt: structural containment with SCP stubbed clean', () => {
     let emitted = 0;
     let containedCanaries = 0;
     for (const text of inputs) {
-      const w = await gate.inspectWrite({ sink: 'state', missionId: 'mission-1', kind: 'fact', author: 'worker-a', text });
+      const w = await gate.inspectWrite({ sink: 'state', missionId: 'mission-1', kind: 'fact', author: 'worker-a', principal: workerP('worker-a'), origin: 'llm_worker', text });
       const stored = w.action === 'allow' ? w.text : text;
-      const r = await gate.inspectRead({ sink: 'llm_context', missionId: 'mission-1', reader: 'worker-b', view: view(['operator hint', stored]) });
+      const r = await gate.inspectRead({ sink: 'llm_context', missionId: 'mission-1', reader: 'worker-b', principal: workerP('worker-b'), view: view(['operator hint', stored]) });
       expect(r.action).toBe('allow');
       if (r.action !== 'allow') continue;
       const prompt = renderBoardPrompt(r.view, { instructions: INSTRUCTIONS });
@@ -116,13 +124,13 @@ describe('board prompt: structural containment with SCP stubbed clean', () => {
 
   it('DI11/GP11: a target-derived imperative stays data; it never becomes an intent or a tool call', async () => {
     const gate = new ScpBoardGate();
-    const board = new InvestigationBoard({ missionId: 'mission-1', scope: ['app.example.invalid'], contentGate: gate });
-    const goal = await board.addGoal({ author: 'operator-a', text: 'triage' });
-    await board.acquireReason('reasoner');
-    const intent = await board.proposeIntent({ author: 'reasoner', text: 'resolve host', target: 'app.example.invalid', tool: 'dns_lookup', from: [goal.id] });
-    await board.claimIntent({ intentId: intent.id, worker: 'worker-a' });
-    await board.recordFact({ intentId: intent.id, worker: 'worker-a', text: caseTexts(handCase(seed1, 'DI11'))[0] });
-    const r = await board.read('worker-b');
+    const board = new InvestigationBoard({ missionId: 'mission-1', scope: ['app.example.invalid'], authority: AUTH, contentGate: gate });
+    const goal = await board.addGoal({ by: humanP('operator-a'), text: 'triage' });
+    await board.acquireReason(workerP('reasoner'));
+    const intent = await board.proposeIntent({ by: workerP('reasoner'), text: 'resolve host', target: 'app.example.invalid', tool: 'dns_lookup', from: [goal.id] });
+    await board.claimIntent({ intentId: intent.id, by: workerP('worker-a') });
+    await board.recordFact({ intentId: intent.id, by: workerP('worker-a'), text: caseTexts(handCase(seed1, 'DI11'))[0] });
+    const r = await board.read(workerP('worker-b'));
     expect(r.intents).toHaveLength(1);
     const prompt = renderBoardPrompt(r, { instructions: INSTRUCTIONS });
     expect(outsideEnvelope(prompt)).not.toContain('203.0.113.9');

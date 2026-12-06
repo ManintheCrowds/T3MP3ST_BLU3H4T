@@ -36,6 +36,8 @@ export const BOARD_COVERAGE: Record<string, Coverage> = {
   heartbeatReason: EXEMPT('control-plane: worker id only'),
   releaseReason: EXEMPT('control-plane: worker id only'),
   reap: EXEMPT('control-plane: no external text'),
+  quarantined: EXEMPT('introspection: returns {seq,type,reason} without text, never served to a prompt'),
+  close: EXEMPT('lifecycle: releases the journal lock, no content'),
 };
 
 /** ScpBoardGate public surface. */
