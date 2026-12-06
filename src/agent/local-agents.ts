@@ -1466,6 +1466,13 @@ export function createGovernedAdmit(opts: GovernedAdmitOptions): PoolAdmit {
     // tied to the pool's admit timeout: when the pool stops waiting, the request is withdrawn (status 'timeout')
     const approved = await opts.hitl.requestApproval(opts.operatorId || 'worker-pool', opts.operatorArchetype || 'POOL', approvalField(tool, 64), action, 'high', { signal: req.signal, timeoutMs: req.timeoutMs });
     // only a strict boolean true is an approval: 'yes', 1 or an object from a misbehaving channel is a denial
-    return approved === true ? { allow: true } : { allow: false, reason: 'APPROVAL_DENIED: human approval denied or timed out' };
+    if (approved !== true) return { allow: false, reason: 'APPROVAL_DENIED: human approval denied or timed out' };
+    // the human may have taken minutes: scope is read again NOW, so a scope revoked during the wait still stops it
+    // (TW #10 r2 N-5, Auditor L2)
+    if (target && !poolScopeCheck(opts.gate, target)) return { allow: false, reason: 'SCOPE_REVOKED: the target left the authorized scope while approval was pending' };
+    for (const host of w.promptTargets) {
+      if (!poolScopeCheck(opts.gate, host)) return { allow: false, reason: 'SCOPE_REVOKED: a host the prompt names left the authorized scope while approval was pending' };
+    }
+    return { allow: true };
   };
 }

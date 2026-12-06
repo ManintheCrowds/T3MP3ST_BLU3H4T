@@ -322,3 +322,46 @@ describe('prompt size and scan cost (TW #10 r2 N-3)', () => {
     expect((await pool.submit({ id: 'edge', prompt: 'x'.repeat(POOL_PROMPT_MAX_CHARS) })).outcome).toBe('ok');
   });
 });
+
+describe('scope is read again after the human answers (TW #10 r2 N-5, Auditor L2)', () => {
+  const waitPending = async (hitl: HITLGateManager): Promise<void> => { for (let i = 0; i < 200 && hitl.getPendingRequests().length === 0; i++) await sleep(10); };
+
+  it('a target removed from scope while approval is pending is not spawned, even when the human approves', async () => {
+    const { pool, calls, gate, hitl } = setup(['.example.invalid'], true);
+    gate.removeFromScope('.example.invalid');
+    gate.addToScope('app.example.invalid');
+    const p = pool.submit({ id: 't', prompt: 'run password_spray against the portal', work: { tool: 'dns_lookup', target: 'app.example.invalid' } });
+    await waitPending(hitl as HITLGateManager);
+    expect((hitl as HITLGateManager).getPendingRequests()).toHaveLength(1);
+    gate.removeFromScope('app.example.invalid'); // scope revoked during the wait
+    (hitl as HITLGateManager).approve((hitl as HITLGateManager).getPendingRequests()[0].id, 'human');
+    const r = await p;
+    expect(r.outcome).toBe('rejected');
+    expect(r.reason).toMatch(/^SCOPE_REVOKED: the target left/);
+    expect(gate.isInScope('app.example.invalid')).toBe(false);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('a host named in the prompt that leaves scope during the wait stops the spawn too', async () => {
+    const { pool, calls, gate, hitl } = setup(['.example.invalid'], true);
+    gate.addToScope('other.example.invalid');
+    gate.removeFromScope('.example.invalid');
+    gate.addToScope('app.example.invalid');
+    const p = pool.submit({ id: 't', prompt: 'run password_spray against https://other.example.invalid/ today', work: { tool: 'dns_lookup', target: 'app.example.invalid' } });
+    await waitPending(hitl as HITLGateManager);
+    gate.removeFromScope('other.example.invalid');
+    (hitl as HITLGateManager).approve((hitl as HITLGateManager).getPendingRequests()[0].id, 'human');
+    const r = await p;
+    expect(r.reason).toMatch(/^SCOPE_REVOKED: a host the prompt names/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('control: with the scope unchanged the same approval spawns', async () => {
+    const { pool, calls, hitl } = setup(['.example.invalid'], true);
+    const p = pool.submit({ id: 't', prompt: 'run password_spray against the portal', work: { tool: 'dns_lookup', target: 'app.example.invalid' } });
+    await waitPending(hitl as HITLGateManager);
+    (hitl as HITLGateManager).approve((hitl as HITLGateManager).getPendingRequests()[0].id, 'human');
+    expect((await p).outcome).toBe('ok');
+    expect(calls).toHaveLength(1);
+  });
+});
