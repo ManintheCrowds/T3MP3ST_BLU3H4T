@@ -70,7 +70,7 @@ describe('scope match: strict target grammar', () => {
     expect(isTargetInAuthorizedScope('https://app.example.invalid/path?q=1', SUFFIX)).toBe(true);
     expect(isTargetInAuthorizedScope('https://evil.test/#.example.invalid', SUFFIX)).toBe(false);
     expect(isTargetInAuthorizedScope('https://evil.test/app.example.invalid', SUFFIX)).toBe(false);
-    expect(isTargetInAuthorizedScope('http://0x7f.1/', ['127.0.0.1'])).toBe(false);
+    expect(isTargetInAuthorizedScope('http://0xc0.0.2.1/', ['192.0.2.1'])).toBe(false);
     expect(isTargetInAuthorizedScope('https://app.example.invalid/$(id)', SUFFIX)).toBe(false);
   });
 
@@ -97,7 +97,7 @@ describe('scope match: strict target grammar', () => {
 
   it('handles CIDR containment and edge cases', () => {
     expect(isTargetInAuthorizedScope('192.0.2.10', ['192.0.2.0/24'])).toBe(true);
-    expect(isTargetInAuthorizedScope('192.0.3.10', ['192.0.2.0/24'])).toBe(false);
+    expect(isTargetInAuthorizedScope('198.51.100.10', ['192.0.2.0/24'])).toBe(false);
     expect(isTargetInAuthorizedScope('192.0.2.128/25', ['192.0.2.0/24'])).toBe(true);
     expect(isTargetInAuthorizedScope('192.0.2.0/23', ['192.0.2.0/24'])).toBe(false);
     expect(isTargetInAuthorizedScope('192.0.2.10/24', ['192.0.2.0/24'])).toBe(false);
@@ -112,9 +112,9 @@ describe('scope match: strict target grammar', () => {
   });
 
   it('keeps the existing pattern forms working', () => {
-    expect(isTargetInAuthorizedScope('https://app.example.com', ['.example.com'])).toBe(true);
-    expect(isTargetInAuthorizedScope('http://127.0.0.1:3333/ui/', ['http://127.0.0.1:3333/ui/'])).toBe(true);
-    expect(isTargetInAuthorizedScope('http://127.0.0.1:3333/other', ['http://127.0.0.1:3333/ui/'])).toBe(false);
+    expect(isTargetInAuthorizedScope('https://app.example.test', ['.example.test'])).toBe(true);
+    expect(isTargetInAuthorizedScope('http://192.0.2.1:3333/ui/', ['http://192.0.2.1:3333/ui/'])).toBe(true);
+    expect(isTargetInAuthorizedScope('http://192.0.2.1:3333/other', ['http://192.0.2.1:3333/ui/'])).toBe(false);
     expect(isTargetInAuthorizedScope('localhost', ['localhost'])).toBe(true);
     expect(isTargetInAuthorizedScope('app.example/health', ['app.example'])).toBe(true);
     expect(isTargetInAuthorizedScope('app.example.invalid', [])).toBe(false);

@@ -240,7 +240,7 @@ function hostMatches(target: CanonicalTarget, pattern: ScopePattern): boolean {
  * Returns true when `target` is authorized by at least one pattern in `scopePatterns`.
  *
  * Patterns:
- * - `.example.com`: that domain and any subdomain, on whole labels
+ * - `.example.test`: that domain and any subdomain, on whole labels
  * - a hostname or IP: exactly that host (any port or path on it)
  * - a CIDR block: any address or narrower block inside it
  * - a URL or host with port/path: exactly that canonical target
