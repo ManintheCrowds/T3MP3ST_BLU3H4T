@@ -684,6 +684,11 @@ export interface PoolTaskResult {
    * attacker-influenced; it passed only task.validate. Re-check it (scope, quote gate, content gate) before use.
    */
   recovered?: string;
+  /**
+   * true when the answering prompt embedded prior, untrusted output (an ok result on a requeue that carried
+   * the stopped attempt's partial or notes). Treat its claims like salvaged ones: re-check before use.
+   */
+  carriedUntrusted?: boolean;
   error?: string;
   /** why the task was rejected / cancelled */
   reason?: string;
@@ -1049,7 +1054,8 @@ export class WorkerPool {
     const unusable = !r.timedOut && !!task.validate && !safeValidate(task.validate, r.output);
     if (r.ok && !unusable) {
       record('ok');
-      this.finish(entry, { outcome: 'ok', agent, output: r.output });
+      // a requeue's prompt carried the stopped attempt's (untrusted) output: say so, so callers re-check it
+      this.finish(entry, { outcome: 'ok', agent, output: r.output, ...(prompt !== task.prompt ? { carriedUntrusted: true } : {}) });
       return;
     }
 

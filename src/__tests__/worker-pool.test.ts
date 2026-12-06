@@ -273,6 +273,20 @@ describe('WorkerPool — drain() means no new spawns, even for running tasks (TW
   });
 });
 
+describe('WorkerPool — a requeued success is flagged (TW #10 S7)', () => {
+  it('an ok answer to a prompt that carried prior output is carriedUntrusted; a first-attempt ok is not', async () => {
+    let n = 0;
+    const f = fakeRunner(() => (n++ === 0 ? { ok: false, latencyMs: 1, output: 'half done', error: 'timed out', timedOut: true } : { ok: true, latencyMs: 1, output: '[2]' }));
+    const pool = new WorkerPool({ admit: (r) => (r.stage === 'salvage' ? { allow: false, reason: 'skip' } : { allow: true }), maxAttempts: 2, deps: { run: f.run, detect: detectAll(['claude']) } });
+    const r = await pool.submit(task('t', { validate: (s) => s.startsWith('[') }));
+    expect(r.outcome).toBe('ok');
+    expect(r.attempts).toBe(2);
+    expect(r.carriedUntrusted).toBe(true);
+    const first = await pool.submit(task('u'));
+    expect(first.carriedUntrusted).toBeUndefined();
+  });
+});
+
 describe('WorkerPool — numbers must be finite (Auditor #10 L2)', () => {
   it('a task with a NaN, infinite, zero or negative timeout, or a NaN priority, is rejected before admit', async () => {
     const f = fakeRunner();

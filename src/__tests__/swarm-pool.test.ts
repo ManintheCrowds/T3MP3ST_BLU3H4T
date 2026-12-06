@@ -36,6 +36,8 @@ case "$last" in
      case "$FAKE_INJECTION" in
        hang) echo "partial: eval(userInput) in lib/a.js"; echo "looked at lib/a.js" >&2; hang_bg ;;
        hang-silent) hang_bg ;;
+       requeue) case "$last" in *"a previous attempt at this task"*) reply "$FAKE_INJECTION_REPLY"; exit 0 ;; esac
+                echo "partial: looking at lib/a.js"; hang_bg ;;
        hang-nul) printf 'partial \\000 binary-ish\\n'; hang_bg ;;
        *) reply "$FAKE_INJECTION_REPLY"; exit 0 ;;
      esac ;;
@@ -194,6 +196,21 @@ describe.skipIf(!posix)('cli-swarm worker pool with a fake codex', () => {
     expect(r.transcript.backend.rateLimited).toBeFalsy();
     expect(r.transcript.verdict).toBe('FINDINGS');
     expect(r.status).toBe(0);
+  });
+
+  it('a requeued success is flagged carriedUntrusted and quote-checked: a fabricated claim is dropped (TW #10 S7)', () => {
+    const fake = finding('child_process.exec(req.query.cmd)'); // not in the target
+    const r = swarm({ FAKE_INJECTION: 'requeue', FAKE_INJECTION_REPLY: fake, FAKE_CONCLUDE: 'no json at all' }, ['--max-attempts', '2']);
+    expect(r.transcript.rounds[0].specialists.find((x: { lens: string }) => x.lens === 'injection')).toMatchObject({ attempts: 2, salvaged: false, carriedUntrusted: true });
+    expect(r.transcript.confirmed ?? []).toHaveLength(0);
+    expect(r.transcript.verdict).not.toBe('FINDINGS');
+    expect(r.transcript.pool.salvageRejected).toBe(1);
+  });
+
+  it('a requeued success that quotes real code is kept, flagged carriedUntrusted', () => {
+    const r = swarm({ FAKE_INJECTION: 'requeue', FAKE_INJECTION_REPLY: finding('return eval(userInput);'), FAKE_CONCLUDE: 'no json at all' }, ['--max-attempts', '2']);
+    expect(r.transcript.verdict).toBe('FINDINGS');
+    expect(r.transcript.confirmed[0].carriedUntrusted).toBe(true);
   });
 
   it('a normal run is unchanged: no salvage, a real finding, exit 0', () => {

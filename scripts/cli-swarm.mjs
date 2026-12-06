@@ -349,6 +349,8 @@ function continuationPrompt(prompt, partial, notes, kind) {
  * Result: {ok, items, attempts, salvaged, partial, error}
  *   ok:true  salvaged:false  a clean answer
  *   ok:true  salvaged:true   recovered by the conclude pass: INCOMPLETE coverage, claims unverified
+ *   carriedUntrusted:true    the answering prompt embedded prior (untrusted) output: a salvage, or a requeue
+ *                            success. Its claims go through the same quote gate as salvaged ones.
  *   ok:false                 lost (rate limit, spawn error, or still unrecoverable after maxAttempts)
  * A rate-limit reply is never salvaged or retried: it is an error message, not partial work.
  */
@@ -363,7 +365,8 @@ async function runWithSalvage({ run: rawRun, parse, prompt, label, timeoutMs, sa
     if (r.rateLimited) return { ok: false, items: [], attempts: attempt, salvaged: false, error: r.error || 'rate-limited', rateLimited: true };
     if (r.ok) {
       const items = parse(r.text);
-      if (items !== null) return { ok: true, items, attempts: attempt, salvaged: false };
+      // a success on a requeue answered a prompt that CARRIED untrusted prior output: flag it for the quote gate
+      if (items !== null) return { ok: true, items, attempts: attempt, salvaged: false, carriedUntrusted: p !== prompt };
       lastKind = 'unparseable';
     } else if (r.error === 'timeout') {
       lastKind = 'timeout';
@@ -380,7 +383,7 @@ async function runWithSalvage({ run: rawRun, parse, prompt, label, timeoutMs, sa
       if (c.rateLimited) return { ok: false, items: [], attempts: attempt, salvaged: false, error: c.error || 'rate-limited', rateLimited: true };
       if (c.ok) {
         const items = parse(c.text);
-        if (items !== null) return { ok: true, items, attempts: attempt, salvaged: true, partial: true, kind: lastKind };
+        if (items !== null) return { ok: true, items, attempts: attempt, salvaged: true, carriedUntrusted: true, partial: true, kind: lastKind };
       }
     }
   }
@@ -559,6 +562,10 @@ async function selfTest() {
     await runWithSalvage({ run: m3.run, parse, prompt: 'P', label: 'l', timeoutMs: 1, salvageTimeoutMs: 1 });
     ok('requeue: default is a single attempt (no retry)', m3.calls.filter((c) => !/:salvage$/.test(c.label)).length === 1); }
   ok('exit code: CLEAN_PARTIAL is 5, INVALID 4, CLEAN/FINDINGS 0, unknown never 0', verdictExitCode('CLEAN_PARTIAL') === 5 && verdictExitCode('INVALID_DEGRADED') === 4 && verdictExitCode('CLEAN') === 0 && verdictExitCode('FINDINGS') === 0 && verdictExitCode('constructor') === 4 && verdictExitCode(undefined) === 4);
+  { let n = 0; const run = async (p) => (/was stopped/.test(p) ? { ok: true, text: 'no json here' } : (++n === 1 ? { ok: false, text: 'half', error: 'timeout' } : { ok: true, text: '[{"title":"t","file":"a.js","line":1,"exact_code":"const x = danger(input)"}]' }));
+    const r = await runWithSalvage({ run, parse: extractFindings, prompt: 'P', label: 'l', timeoutMs: 1, salvageTimeoutMs: 1, maxAttempts: 2 });
+    const r1 = await runWithSalvage({ run: async () => ({ ok: true, text: '[]' }), parse: extractFindings, prompt: 'P', label: 'l', timeoutMs: 1, salvageTimeoutMs: 1 });
+    ok('S7: a requeue success is flagged carriedUntrusted (it answered a prompt carrying prior output); a first-attempt answer is not', r.ok && r.attempts === 2 && !r.salvaged && r.carriedUntrusted === true && r1.ok && r1.carriedUntrusted === false); }
   { const m = { run: async () => { throw Object.assign(new Error('bad arg'), { code: 'ERR_INVALID_ARG_VALUE' }); } };
     const r = await runWithSalvage({ run: m.run, parse, prompt: 'P', label: 'l', timeoutMs: 1, salvageTimeoutMs: 1 });
     ok('M6: a runner that throws is a lost call (ok:false), not an exception', !r.ok && /spawn failed \(ERR_INVALID_ARG_VALUE\)/.test(r.error)); }
@@ -689,13 +696,13 @@ async function main() {
       } else {
         console.log(`  • ${lens.name.padEnd(22)} ${r.items.length} item(s) (${conf} confirmed/high) (${secs}s)${r.attempts > 1 ? ` [attempt ${r.attempts}]` : ''}`);
       }
-      roundRec.specialists.push({ lens: lens.key, n: r.items.length, secs: +secs, attempts: r.attempts, salvaged: r.salvaged });
-      return { lens, items: r.items, salvaged: r.salvaged };
+      roundRec.specialists.push({ lens: lens.key, n: r.items.length, secs: +secs, attempts: r.attempts, salvaged: r.salvaged, carriedUntrusted: !!r.carriedUntrusted });
+      return { lens, items: r.items, salvaged: r.salvaged, carried: !!r.carriedUntrusted };
     }, (lens) => lensPriority(lens, state, lostLensKeys));
 
     // pool + dedupe
     const fresh = [];
-    for (const { lens, items, failed, salvaged } of runs) {
+    for (const { lens, items, failed, salvaged, carried } of runs) {
       if (failed) continue; // a lost specialist is NOT clean: it never finished its sweep
       if (!items.length) {
         // a salvaged empty answer is incomplete coverage, never a clean bill of health
@@ -707,9 +714,10 @@ async function main() {
         const f = normalizeFinding(raw, project, commit, 'swarm');
         f.confidence = raw.confidence || 'medium'; f.status = raw.status || (raw.confidence === 'high' ? 'confirmed' : 'lead'); f.lens = lens.key;
         if (!inScope(f.file)) { roundRec.outOfScope++; continue; } // demo/test/bench code ≠ library vuln
-        if (salvaged) {
-          f.salvaged = true;
-          // salvaged claims must quote real code from the target before they may even become a lead
+        if (salvaged) f.salvaged = true;
+        if (salvaged || carried) {
+          f.carriedUntrusted = true;
+          // salvaged and requeued claims must quote real code from the target before they may even become a lead
           if (!quoteInRepo(repo, f)) { poolStats.salvageRejected++; roundRec.salvageRejected = (roundRec.salvageRejected || 0) + 1; continue; }
         }
         if (titleSeen(state.confirmed, f) || titleSeen(state.refuted, f) || titleSeen(fresh, f)) continue;
