@@ -33,7 +33,8 @@
  *
  * READ-ONLY over the target. "Clean" after a deep swarm is a STRONG, respected
  * result. The prompts fight fabrication; a false finding is worse than none.
- * Exit 0 = ran (findings or clean) · 2 = bad input · 3 = backend error.
+ * Exit 0 = ran (FINDINGS or CLEAN) · 2 = bad input · 3 = backend error · 4 = INVALID_DEGRADED
+ *      · 5 = CLEAN_PARTIAL (no findings, but coverage is incomplete: NOT a clean pass).
  */
 
 import fs from 'node:fs';
@@ -407,6 +408,7 @@ async function selfTest() {
     const m3 = mk(() => T('p'));
     await runWithSalvage({ run: m3.run, parse, prompt: 'P', label: 'l', timeoutMs: 1, salvageTimeoutMs: 1 });
     ok('requeue: default is a single attempt (no retry)', m3.calls.filter((c) => !/:salvage$/.test(c.label)).length === 1); }
+  ok('exit code: CLEAN_PARTIAL is 5, INVALID 4, CLEAN/FINDINGS 0, unknown never 0', verdictExitCode('CLEAN_PARTIAL') === 5 && verdictExitCode('INVALID_DEGRADED') === 4 && verdictExitCode('CLEAN') === 0 && verdictExitCode('FINDINGS') === 0 && verdictExitCode('constructor') === 4 && verdictExitCode(undefined) === 4);
   ok('scrub: credential shapes are redacted and only the tail is kept', (() => { const t = scrubText('Authorization: Bearer abcdef1234567890 sk-PLACEHOLDER000000000 api_key=PLACEHOLDER ' + 'z'.repeat(20)); return !/abcdef1234567890|sk-PLACEHOLDER|=PLACEHOLDER/.test(t) && t.includes('[redacted]') && scrubText('a'.repeat(50) + 'END', 10).length === 10; })());
 
   // ── salvaged claims must quote real code ──
@@ -633,7 +635,13 @@ async function main() {
   if (state.leads.length) console.log(`  ◷ ${state.leads.length} open lead(s) held for follow-up (unproven — NOT findings).`);
   if (state.refuted.length) console.log(`  ✗ ${state.refuted.length} candidate(s) adversarially refuted and dropped (anti-fabrication working).`);
   console.log(`  📄 full audit transcript: ${path.relative(REPO_ROOT, outPath)}\n`);
-  process.exit(degraded ? 4 : 0);
+  process.exit(verdictExitCode(transcript.verdict));
+}
+
+// the process exit code is the swarm's machine-readable verdict for callers that only see exit status
+const VERDICT_EXIT = { CLEAN: 0, FINDINGS: 0, INVALID_DEGRADED: 4, CLEAN_PARTIAL: 5 };
+function verdictExitCode(verdict) {
+  return Object.hasOwn(VERDICT_EXIT, verdict) ? VERDICT_EXIT[verdict] : 4; // unknown verdict: never 0
 }
 
 // extract trailing JSON object(s) (for the skeptic verdict)
@@ -651,4 +659,4 @@ function extractObjects(text) {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) main();
 
-export { LENSES, codexArgs, pool, runWithSalvage, concludePrompt, continuationPrompt, quoteInRepo, scrubText, lensPriority, vetPriority, specialistPrompt, skepticPrompt, triagePrompt, triagePass, renderBoard, dedupKey, extractObjects, inScope, isRateLimited };
+export { LENSES, verdictExitCode, codexArgs, pool, runWithSalvage, concludePrompt, continuationPrompt, quoteInRepo, scrubText, lensPriority, vetPriority, specialistPrompt, skepticPrompt, triagePrompt, triagePass, renderBoard, dedupKey, extractObjects, inScope, isRateLimited };

@@ -92,6 +92,7 @@ describe.skipIf(!posix)('cli-swarm worker pool with a fake codex', () => {
     expect(r.out).toMatch(/COVERAGE IS INCOMPLETE/);
     expect(r.transcript.verdict).toBe('CLEAN_PARTIAL');
     expect(r.transcript.clean_lenses).toEqual(['Crypto / secrets']); // the salvaged-empty lens is not listed clean
+    expect(r.status).toBe(5); // CLEAN_PARTIAL has its own exit code (TW #10 S4)
     expect(r.out).toMatch(/SALVAGED COVERAGE/);
   });
 
@@ -111,6 +112,7 @@ describe.skipIf(!posix)('cli-swarm worker pool with a fake codex', () => {
     expect(r.transcript.verdict).toBe('CLEAN_PARTIAL');
     expect(r.out).not.toMatch(/✅ CLEAN —/);
     expect(r.transcript.clean_lenses).not.toContain('Path traversal');
+    expect(r.status).toBe(5);
   });
 
   it('a normal run is unchanged: no salvage, a real finding, exit 0', () => {
