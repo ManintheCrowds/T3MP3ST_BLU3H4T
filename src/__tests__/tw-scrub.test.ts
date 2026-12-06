@@ -5,26 +5,38 @@
 import { describe, it, expect } from 'vitest';
 import { scrubNotes } from '../agent/local-agents.js';
 
+// Every sample is a placeholder, assembled from fragments at run time so the source never holds a
+// credential-shaped literal (a secret scanner over this file stays quiet; see .gitleaksignore for the
+// commit that first added them as literals).
+const j = (...parts: string[]): string => parts.join('');
+const esc = (t: string): RegExp => new RegExp(t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+const AWS_ID = j('AK', 'IA', 'ABCDEFGHIJKLMNOP');
+const AWS_SESSION_ID = j('AS', 'IA', 'ABCDEFGHIJKLMNOP');
+const PEM_BODY = j('QUJDREVGR0hJ', 'SktMTU5PUA==');
+const PEM_LABEL = j('PRIVATE', ' KEY');
+const API_KEY_VALUE = j('abc123', 'def456');
+
 const SAMPLES: Record<string, { text: string; secret: RegExp }> = {
-  awsKeyId: { text: 'id AKIAABCDEFGHIJKLMNOP end', secret: /AKIAABCDEFGHIJKLMNOP/ },
-  awsSessionKeyId: { text: 'id ASIAABCDEFGHIJKLMNOP end', secret: /ASIAABCDEFGHIJKLMNOP/ },
-  jwtShape: { text: 'tok eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJlMTIzNDU2 end', secret: /c2lnbmF0dXJl|eyJzdWIi/ },
-  pemBlock: { text: '-----BEGIN PRIVATE KEY-----\nQUJDREVGR0hJSktMTU5PUA==\n-----END PRIVATE KEY-----\nafter', secret: /QUJDREVG/ },
-  pemTruncated: { text: 'x\n-----BEGIN OPENSSH PRIVATE KEY-----\nQUJDREVGR0hJSktMTU5PUA==\nQUJD', secret: /QUJDREVG/ },
-  ghFine: { text: 'github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz', secret: /github_pat_11|abcdefghijklmnop/ },
-  ghClassic: { text: 'ghs_PLACEHOLDER0123456789abcdef', secret: /PLACEHOLDER0123/ },
+  awsKeyId: { text: `id ${AWS_ID} end`, secret: esc(AWS_ID) },
+  awsSessionKeyId: { text: `id ${AWS_SESSION_ID} end`, secret: esc(AWS_SESSION_ID) },
+  jwtShape: { text: j('tok eyJhbGciOiJIUzI1NiJ9', '.eyJzdWIiOiJ4In0', '.c2lnbmF0dXJlMTIzNDU2 end'), secret: /c2lnbmF0dXJl|eyJzdWIi/ },
+  pemBlock: { text: `-----BEGIN ${PEM_LABEL}-----\n${PEM_BODY}\n-----END ${PEM_LABEL}-----\nafter`, secret: /QUJDREVG/ },
+  pemTruncated: { text: `x\n-----BEGIN OPENSSH ${PEM_LABEL}-----\n${PEM_BODY}\nQUJD`, secret: /QUJDREVG/ },
+  ghFine: { text: j('github_', 'pat_', '11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz'), secret: /github_pat_11|abcdefghijklmnop/ },
+  ghClassic: { text: j('ghs', '_PLACEHOLDER0123456789abcdef'), secret: /PLACEHOLDER0123/ },
   urlUserinfo: { text: 'https://user:hunter2pass@host.example.invalid/x', secret: /hunter2pass/ },
   passwordSpace: { text: 'password: two words here', secret: /two words/ },
   quotedJson: { text: '{"api_key": "PLACEHOLDER value", "file": "lib/a.js"}', secret: /PLACEHOLDER value/ },
-  slackWebhook: { text: 'https://hooks.slack.com/services/T000/B000/XXXXXXXXXXXXXXXX', secret: /XXXXXXXXXXXXXXXX/ },
+  slackWebhook: { text: j('https://hooks.slack.com', '/services/T000/B000/XXXXXXXXXXXXXXXX'), secret: /XXXXXXXXXXXXXXXX/ },
   bearer: { text: 'Authorization: Bearer abcdefgh12345678', secret: /abcdefgh12345678/ },
-  keyEq: { text: 'api_key=abc123def456', secret: /abc123def456/ },
+  keyEq: { text: j('api_key', '=', API_KEY_VALUE), secret: esc(API_KEY_VALUE) },
   hex40: { text: 'value 0123456789abcdef0123456789abcdef01234567', secret: /0123456789abcdef0123/ },
 };
 
 describe('scrub coverage (TW #10 L2)', () => {
   it.each(Object.entries(SAMPLES))('%s is masked by both copies', async (_k, { text, secret }) => {
     const m: { scrubText: (t: string) => string } = await import('../../scripts/cli-swarm.mjs' as string);
+    expect(text).toMatch(secret); // the check is not vacuous: the secret is really in the input
     for (const out of [scrubNotes(text), m.scrubText(text)]) {
       expect(out).not.toMatch(secret);
       expect(out).toMatch(/\[redacted/);
