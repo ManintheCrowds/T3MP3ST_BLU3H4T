@@ -4,18 +4,45 @@
  *
  * Loading validates every line and fails closed on anything malformed,
  * except an unterminated final line, which is what a crash mid-append
- * leaves behind and is skipped.
+ * leaves behind: it is ignored on load and cut before the next append.
  */
 
-import { promises as fs } from 'node:fs';
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { constants as fsc, promises as fs } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
 import { BOARD_EVENT_TYPES, BOARD_EVENT_VERSION, type BoardEvent } from './events.js';
 import { MAX_HINT_LENGTH } from './index.js';
+import { PRINCIPAL_ID } from './principals.js';
+import { FINDING_REF_FIELD, ID_FIELD, TOOL_FIELD, canonicalIntentTarget } from './fields.js';
+
+const FIELD_GRAMMAR: Record<string, RegExp> = {
+  nodeId: ID_FIELD,
+  intentId: ID_FIELD,
+  assetId: ID_FIELD,
+  about: ID_FIELD,
+  missionId: ID_FIELD,
+  tool: TOOL_FIELD,
+  findingRef: FINDING_REF_FIELD,
+};
+
+/** One stored event and whether the store could prove it wrote it. */
+export interface JournalRecord {
+  event: BoardEvent;
+  /**
+   * True only when the store vouches for the record (a valid MAC chain link
+   * for JsonlBoardStore; always for MemoryBoardStore). The board
+   * quarantines unverified records on replay.
+   */
+  verified: boolean;
+}
 
 export interface BoardStore {
   /** Appends events in order. Resolves once they are durable enough to replay. */
   append(events: readonly BoardEvent[]): Promise<void>;
-  /** Every stored event, in order. */
-  load(): Promise<BoardEvent[]>;
+  /** Every stored record, in order. */
+  load(): Promise<JournalRecord[]>;
+  /** Releases any lock or handle the store holds. Optional. */
+  close?(): Promise<void>;
 }
 
 export class BoardStoreError extends Error {
@@ -29,21 +56,24 @@ export class BoardStoreError extends Error {
 export const MAX_JOURNAL_LINE_BYTES = 64 * 1024;
 
 const STRING_FIELDS: Record<BoardEvent['type'], readonly string[]> = {
-  goal_added: ['nodeId', 'author', 'text'],
-  intent_proposed: ['nodeId', 'author', 'text', 'target', 'tool'],
-  intent_claimed: ['intentId', 'worker', 'tier'],
-  intent_released: ['intentId', 'worker'],
-  intent_expired: ['intentId', 'worker'],
-  intent_concluded: ['intentId', 'worker'],
-  fact_recorded: ['nodeId', 'intentId', 'author', 'text'],
-  finding_linked: ['nodeId', 'intentId', 'author', 'findingRef'],
-  hint_added: ['nodeId', 'creator', 'text'],
-  anchor_added: ['nodeId', 'assetId', 'author'],
-  reason_acquired: ['worker'],
-  reason_released: ['worker'],
-  reason_expired: ['worker'],
+  goal_added: ['nodeId', 'text'],
+  intent_proposed: ['nodeId', 'text', 'target', 'tool'],
+  intent_claimed: ['intentId', 'tier'],
+  intent_released: ['intentId'],
+  intent_expired: ['intentId'],
+  intent_finished: ['intentId'],
+  fact_recorded: ['nodeId', 'intentId', 'text'],
+  finding_linked: ['nodeId', 'intentId', 'findingRef'],
+  hint_added: ['nodeId', 'text'],
+  anchor_added: ['nodeId', 'assetId'],
+  reason_acquired: [],
+  reason_released: [],
+  reason_expired: [],
   leases_dropped_on_open: [],
+  board_opened_ungated: [],
 };
+
+const NO_PRINCIPAL: ReadonlySet<BoardEvent['type']> = new Set(['leases_dropped_on_open', 'board_opened_ungated']);
 
 const isNonEmptyString = (value: unknown): value is string => typeof value === 'string' && value.length > 0;
 
@@ -53,16 +83,43 @@ export function validateBoardEvent(value: unknown): BoardEvent {
     throw new BoardStoreError('event is not an object');
   }
   const event = value as Record<string, unknown>;
-  if (event.v !== BOARD_EVENT_VERSION) throw new BoardStoreError(`unsupported event version ${String(event.v)}`);
+  if (event.v !== BOARD_EVENT_VERSION) throw new BoardStoreError('unsupported event version');
   if (!Number.isSafeInteger(event.seq) || (event.seq as number) < 1) throw new BoardStoreError('bad event seq');
   if (!isNonEmptyString(event.at) || Number.isNaN(Date.parse(event.at))) throw new BoardStoreError('bad event time');
   if (!isNonEmptyString(event.missionId)) throw new BoardStoreError('bad event missionId');
   if (!isNonEmptyString(event.type) || !BOARD_EVENT_TYPES.has(event.type as BoardEvent['type'])) {
-    throw new BoardStoreError(`unknown event type ${String(event.type)}`);
+    throw new BoardStoreError('unknown event type');
   }
   const type = event.type as BoardEvent['type'];
   for (const field of STRING_FIELDS[type]) {
     if (!isNonEmptyString(event[field])) throw new BoardStoreError(`${type} needs ${field}`);
+  }
+  if (!NO_PRINCIPAL.has(type)) {
+    const by = event.by as Record<string, unknown> | undefined;
+    if (
+      typeof by !== 'object' ||
+      by === null ||
+      (by.kind !== 'human' && by.kind !== 'worker') ||
+      typeof by.id !== 'string' ||
+      !PRINCIPAL_ID.test(by.id) ||
+      Object.keys(by).length !== 2
+    ) {
+      throw new BoardStoreError(`${type} needs a principal`);
+    }
+  }
+  for (const [name, grammar] of Object.entries(FIELD_GRAMMAR)) {
+    if (event[name] !== undefined && (typeof event[name] !== 'string' || !grammar.test(event[name] as string))) {
+      throw new BoardStoreError(`${type} has a malformed ${name}`);
+    }
+  }
+  if (event.target !== undefined) {
+    let canonical: string | undefined;
+    try {
+      canonical = canonicalIntentTarget(event.target);
+    } catch {
+      canonical = undefined;
+    }
+    if (canonical !== event.target) throw new BoardStoreError(`${type} has a malformed target`);
   }
   if (typeof event.text === 'string' && event.text.length > MAX_HINT_LENGTH) {
     throw new BoardStoreError(`${type} text too long`);
@@ -78,6 +135,7 @@ export function validateBoardEvent(value: unknown): BoardEvent {
             typeof item === 'object' &&
             item !== null &&
             isNonEmptyString((item as Record<string, unknown>).nodeId) &&
+            ID_FIELD.test((item as Record<string, unknown>).nodeId as string) &&
             ['spawns', 'derived_from'].includes((item as Record<string, unknown>).edge as string),
         );
       if (!ok) throw new BoardStoreError('intent_proposed needs from');
@@ -92,7 +150,7 @@ export function validateBoardEvent(value: unknown): BoardEvent {
       if (event.about !== undefined && !isNonEmptyString(event.about)) throw new BoardStoreError('hint_added about must be an id');
       break;
     case 'leases_dropped_on_open':
-      if (!Array.isArray(event.intentIds) || !event.intentIds.every(isNonEmptyString)) {
+      if (!Array.isArray(event.intentIds) || !event.intentIds.every((id) => isNonEmptyString(id) && ID_FIELD.test(id))) {
         throw new BoardStoreError('leases_dropped_on_open needs intentIds');
       }
       break;
@@ -109,60 +167,296 @@ export class MemoryBoardStore implements BoardStore {
     for (const event of events) this.events.push(structuredClone(validateBoardEvent(event)));
   }
 
-  async load(): Promise<BoardEvent[]> {
-    return this.events.map((event) => structuredClone(event));
+  /** In-process memory: every record is one this store wrote, so all are verified. */
+  async load(): Promise<JournalRecord[]> {
+    return this.events.map((event) => ({ event: structuredClone(event), verified: true }));
   }
 }
 
+/** Env var holding the journal MAC key when none is passed in options. */
+export const JOURNAL_KEY_ENV = 'T3MP3ST_BOARD_JOURNAL_KEY';
+const MIN_KEY_BYTES = 32;
+/** Room for the {"e":…,"mac":"…"} wrapper around one event. */
+const SEAL_OVERHEAD_BYTES = 128;
+
+/**
+ * The MAC for one journal line: HMAC-SHA256 over the previous line's stored
+ * MAC and this line's event JSON. Chaining on the stored MAC means an edited
+ * or inserted line fails, and so does the line after a deleted one.
+ */
+export function journalMac(key: Buffer, prevMac: string, eventJson: string): string {
+  return createHmac('sha256', key).update(prevMac).update('\n').update(eventJson).digest('hex');
+}
+
+/** One sealed journal line (no newline). */
+export function sealJournalLine(key: Buffer, prevMac: string, event: BoardEvent): { line: string; mac: string } {
+  const eventJson = JSON.stringify(event);
+  const mac = journalMac(key, prevMac, eventJson);
+  return { line: `{"e":${eventJson},"mac":"${mac}"}`, mac };
+}
+
+function resolveKey(key: string | Buffer | undefined): Buffer {
+  const raw = key ?? process.env[JOURNAL_KEY_ENV];
+  const bytes = typeof raw === 'string' ? Buffer.from(raw, 'utf8') : raw;
+  if (!bytes || bytes.length < MIN_KEY_BYTES) {
+    throw new BoardStoreError(`a journal MAC key of at least ${MIN_KEY_BYTES} bytes is required (options.key or ${JOURNAL_KEY_ENV})`);
+  }
+  return Buffer.from(bytes);
+}
+
+export interface JsonlBoardStoreOptions {
+  /**
+   * HMAC key for the journal chain, at least 32 bytes. Defaults to the
+   * T3MP3ST_BOARD_JOURNAL_KEY env var. Keep it out of the repo and out of
+   * the journal's directory. Without a key the store refuses to start.
+   */
+  key?: string | Buffer;
+  /** Largest journal file accepted, in bytes. Default 64 MiB. */
+  maxBytes?: number;
+  /** Most events the journal may hold. Default 100 000. */
+  maxEvents?: number;
+}
+
+export const DEFAULT_JOURNAL_MAX_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_JOURNAL_MAX_EVENTS = 100_000;
+
 export class JsonlBoardStore implements BoardStore {
-  constructor(readonly path: string) {
+  readonly maxBytes: number;
+  readonly maxEvents: number;
+  readonly #key: Buffer;
+  #lastMac?: string;
+  #eventCount?: number;
+  #tailChecked = false;
+  #locked = false;
+  #closed = false;
+
+  /**
+   * `path` must come from operator configuration or code, never from
+   * mission input, agent output or a request: the store trusts it as the
+   * place to write. Symlinks are refused and the file is kept private.
+   */
+  constructor(
+    readonly path: string,
+    options: JsonlBoardStoreOptions = {},
+  ) {
     if (!path) throw new BoardStoreError('journal path is required');
+    this.maxBytes = options.maxBytes ?? DEFAULT_JOURNAL_MAX_BYTES;
+    this.maxEvents = options.maxEvents ?? DEFAULT_JOURNAL_MAX_EVENTS;
+    this.#key = resolveKey(options.key);
+    if (!Number.isSafeInteger(this.maxBytes) || this.maxBytes <= 0 || !Number.isSafeInteger(this.maxEvents) || this.maxEvents <= 0) {
+      throw new BoardStoreError('journal limits must be positive integers');
+    }
+  }
+
+  /**
+   * Opens the journal without following a symlink, then checks it is a
+   * regular file owned by this user. A group- or world-accessible file is
+   * tightened to 0600; one owned by someone else is refused.
+   */
+  async #open(flags: number): Promise<FileHandle> {
+    let handle: FileHandle;
+    try {
+      handle = await fs.open(this.path, flags | (fsc.O_NOFOLLOW ?? 0), 0o600);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ELOOP' || code === 'EMLINK') throw new BoardStoreError('journal path is a symlink');
+      throw err;
+    }
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile()) throw new BoardStoreError('journal path is not a regular file');
+      const uid = process.getuid?.();
+      if (uid !== undefined && stat.uid !== uid) throw new BoardStoreError('journal file is owned by another user');
+      if ((stat.mode & 0o077) !== 0) await handle.chmod(0o600);
+      return handle;
+    } catch (err) {
+      await handle.close();
+      throw err;
+    }
+  }
+
+  get lockPath(): string {
+    return `${this.path}.lock`;
+  }
+
+  /**
+   * Takes the single-writer lock: `<path>.lock`, created with O_EXCL and
+   * holding this process id. A lock left by a process that no longer
+   * exists (process.kill(pid, 0) reports ESRCH) is removed and retaken
+   * once. A live holder, including another store in this process, or an
+   * unreadable lock file, is refused.
+   */
+  async #lock(): Promise<void> {
+    if (this.#closed) throw new BoardStoreError('journal store is closed');
+    if (this.#locked) return;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const handle = await fs.open(this.lockPath, fsc.O_WRONLY | fsc.O_CREAT | fsc.O_EXCL | (fsc.O_NOFOLLOW ?? 0), 0o600);
+        try {
+          await handle.writeFile(`${process.pid}\n`, 'utf8');
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+        this.#locked = true;
+        return;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST' || attempt > 0) {
+          if ((err as NodeJS.ErrnoException).code === 'EEXIST') throw new BoardStoreError('journal is locked by another writer');
+          throw err;
+        }
+        if (!(await this.#lockIsStale())) throw new BoardStoreError('journal is locked by another writer');
+        await fs.unlink(this.lockPath);
+      }
+    }
+  }
+
+  async #lockIsStale(): Promise<boolean> {
+    let text: string;
+    try {
+      const handle = await fs.open(this.lockPath, fsc.O_RDONLY | (fsc.O_NOFOLLOW ?? 0));
+      try {
+        text = await handle.readFile('utf8');
+      } finally {
+        await handle.close();
+      }
+    } catch {
+      return false;
+    }
+    const match = /^(\d{1,10})\n?$/.exec(text);
+    if (!match) return false;
+    const pid = Number(match[1]);
+    if (pid === process.pid || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code === 'ESRCH';
+    }
+  }
+
+  /** Releases the writer lock. The store cannot be used afterwards. */
+  async close(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    if (!this.#locked) return;
+    this.#locked = false;
+    await fs.unlink(this.lockPath).catch(() => undefined);
   }
 
   async append(events: readonly BoardEvent[]): Promise<void> {
     if (events.length === 0) return;
+    await this.#lock();
+    for (const event of events) {
+      if (Buffer.byteLength(JSON.stringify(validateBoardEvent(event))) > MAX_JOURNAL_LINE_BYTES) throw new BoardStoreError('event too large for the journal');
+    }
+    if (!this.#tailChecked) {
+      await this.#repairTail();
+      this.#tailChecked = true;
+    }
+    if (this.#eventCount === undefined || this.#lastMac === undefined) await this.load();
+    const count = this.#eventCount ?? 0;
+    if (count + events.length > this.maxEvents) throw new BoardStoreError('journal event limit reached');
+    let prev = this.#lastMac ?? '';
     const lines = events.map((event) => {
-      const line = JSON.stringify(validateBoardEvent(event));
-      if (Buffer.byteLength(line) > MAX_JOURNAL_LINE_BYTES) throw new BoardStoreError('event too large for the journal');
-      return `${line}\n`;
+      const sealed = sealJournalLine(this.#key, prev, event);
+      prev = sealed.mac;
+      return `${sealed.line}\n`;
     });
-    const handle = await fs.open(this.path, 'a', 0o600);
+    const payload = lines.join('');
+    const handle = await this.#open(fsc.O_WRONLY | fsc.O_APPEND | fsc.O_CREAT);
     try {
-      await handle.appendFile(lines.join(''), 'utf8');
+      const { size } = await handle.stat();
+      if (size + Buffer.byteLength(payload) > this.maxBytes) throw new BoardStoreError('journal size limit reached');
+      await handle.appendFile(payload, 'utf8');
+      await handle.sync();
+      this.#eventCount = count + events.length;
+      this.#lastMac = prev;
+    } finally {
+      await handle.close();
+    }
+  }
+
+  /**
+   * A crash mid-append can leave a last line with no newline. It was never
+   * acknowledged, and appending after it would weld the next event onto it
+   * and corrupt both. Before the first append, cut the file back to its
+   * last newline.
+   */
+  async #repairTail(): Promise<void> {
+    let handle;
+    try {
+      handle = await this.#open(fsc.O_RDWR);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw err;
+    }
+    try {
+      const { size } = await handle.stat();
+      if (size === 0) return;
+      const window = Math.min(size, MAX_JOURNAL_LINE_BYTES + 1);
+      const buffer = Buffer.alloc(window);
+      await handle.read(buffer, 0, window, size - window);
+      if (buffer[window - 1] === 0x0a) return;
+      const lastNewline = buffer.lastIndexOf(0x0a);
+      if (lastNewline === -1 && window < size) throw new BoardStoreError('journal tail is too large to repair');
+      await handle.truncate(lastNewline === -1 ? 0 : size - window + lastNewline + 1);
       await handle.sync();
     } finally {
       await handle.close();
     }
   }
 
-  async load(): Promise<BoardEvent[]> {
-    let raw: string;
+  async load(): Promise<JournalRecord[]> {
+    await this.#lock();
+    let handle: FileHandle;
     try {
-      raw = await fs.readFile(this.path, 'utf8');
+      handle = await this.#open(fsc.O_RDONLY);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        this.#eventCount = 0;
+        this.#lastMac = '';
+        return [];
+      }
       throw err;
     }
+    let raw: string;
+    try {
+      const { size } = await handle.stat();
+      if (size > this.maxBytes) throw new BoardStoreError('journal is larger than its size limit');
+      raw = await handle.readFile('utf8');
+    } finally {
+      await handle.close();
+    }
     const lines = raw.split('\n');
-    const unterminated = lines.pop() ?? '';
-    const events: BoardEvent[] = [];
+    // Whatever follows the last newline was never acknowledged (a crash
+    // mid-append). It is ignored here and cut before the next append.
+    lines.pop();
+    const records: JournalRecord[] = [];
+    let prev = '';
     lines.forEach((line, index) => {
       if (line.trim() === '') return;
-      events.push(parseLine(line, index + 1));
+      if (records.length >= this.maxEvents) throw new BoardStoreError('journal holds more events than its limit');
+      const { event, eventJson, mac } = parseLine(line, index + 1);
+      const expected = journalMac(this.#key, prev, eventJson);
+      const verified = mac !== undefined && mac.length === expected.length && timingSafeEqual(Buffer.from(mac), Buffer.from(expected));
+      records.push({ event, verified });
+      // Chain on what is stored, so one bad line does not condemn every later one.
+      prev = mac ?? '';
     });
-    if (unterminated.trim() !== '') {
-      try {
-        events.push(parseLine(unterminated, lines.length + 1));
-      } catch {
-        // A crash mid-append leaves a partial last line. Skip it; it was never acknowledged.
-      }
-    }
-    return events;
+    this.#eventCount = records.length;
+    this.#lastMac = prev;
+    return records;
   }
 }
 
-function parseLine(line: string, lineNumber: number): BoardEvent {
-  if (Buffer.byteLength(line) > MAX_JOURNAL_LINE_BYTES) {
+/**
+ * Parses one journal line. A sealed line is {"e": event, "mac": hex}; any
+ * other JSON object is read as a bare event with no MAC (unverified).
+ * Unparseable or invalid events fail closed.
+ */
+function parseLine(line: string, lineNumber: number): { event: BoardEvent; eventJson: string; mac?: string } {
+  if (Buffer.byteLength(line) > MAX_JOURNAL_LINE_BYTES + SEAL_OVERHEAD_BYTES) {
     throw new BoardStoreError(`journal line ${lineNumber} is too large`);
   }
   let parsed: unknown;
@@ -171,9 +465,18 @@ function parseLine(line: string, lineNumber: number): BoardEvent {
   } catch {
     throw new BoardStoreError(`journal line ${lineNumber} is not JSON`);
   }
+  let body: unknown = parsed;
+  let mac: string | undefined;
+  if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) && Object.keys(parsed).length === 2 && 'e' in parsed && 'mac' in parsed) {
+    const sealed = parsed as { e: unknown; mac: unknown };
+    body = sealed.e;
+    if (typeof sealed.mac === 'string' && /^[0-9a-f]{64}$/.test(sealed.mac)) mac = sealed.mac;
+  }
+  let event: BoardEvent;
   try {
-    return validateBoardEvent(parsed);
+    event = validateBoardEvent(body);
   } catch (err) {
     throw new BoardStoreError(`journal line ${lineNumber}: ${(err as Error).message}`);
   }
+  return { event, eventJson: JSON.stringify(body), mac };
 }

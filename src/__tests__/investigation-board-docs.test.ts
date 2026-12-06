@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { passThroughContentGate } from '../investigation/content-gate.js';
+import { UNSAFE_NO_CONTENT_GATE } from '../investigation/content-gate.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..', '..');
 const doc = readFileSync(path.join(ROOT, 'docs/governance/investigation-board.md'), 'utf8');
@@ -14,7 +14,10 @@ describe('investigation board docs', () => {
   });
 
   it('documents the content-gate methods the SCP follow-up will implement', () => {
-    for (const method of Object.keys(passThroughContentGate)) expect(doc).toContain(method);
+    for (const method of ['inspectWrite', 'inspectRead'] as const) {
+      expect(typeof UNSAFE_NO_CONTENT_GATE[method]).toBe('function');
+      expect(doc).toContain(method);
+    }
     expect(doc).toContain("'state'");
     expect(doc).toContain("'llm_context'");
   });

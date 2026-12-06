@@ -96,7 +96,11 @@ export class RiskTierGate extends EventEmitter<RiskTierEvents> {
   }
 
   getToolTier(toolName: string): RiskTier {
-    return TOOL_RISK_MAP[toolName] ?? 'high';
+    // Own keys only: "constructor", "toString" or "__proto__" must not resolve
+    // to an Object.prototype member. Unknown tools are high tier.
+    if (typeof toolName !== 'string' || !Object.hasOwn(TOOL_RISK_MAP, toolName)) return 'high';
+    const tier = TOOL_RISK_MAP[toolName];
+    return tier === 'low' || tier === 'med' || tier === 'high' ? tier : 'high';
   }
 
   addToScope(target: string): void {
