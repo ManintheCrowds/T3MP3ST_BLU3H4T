@@ -6,7 +6,7 @@ import { describe, it, expect } from 'vitest';
 import { mkdtempSync, writeFileSync, chmodSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { WorkerPool, createGovernedAdmit, makeFence, runLocalAgent, spawnDigest } from '../agent/local-agents.js';
+import { WorkerPool, appendCapped, createGovernedAdmit, makeFence, runLocalAgent, spawnDigest } from '../agent/local-agents.js';
 import { RiskTierGate } from '../governance/risk-tiers.js';
 import { HITLGateManager } from '../governance/hitl.js';
 import type { AgentDetection, AgentRunResult, LocalAgentId, PoolAdmitRequest, PoolTask, WorkerPoolDeps } from '../agent/local-agents.js';
@@ -284,6 +284,40 @@ describe('WorkerPool — a requeued success is flagged (TW #10 S7)', () => {
     expect(r.carriedUntrusted).toBe(true);
     const first = await pool.submit(task('u'));
     expect(first.carriedUntrusted).toBeUndefined();
+  });
+});
+
+describe('WorkerPool — resource caps (TW #10 L3)', () => {
+  it('appendCapped truncates on append: one huge chunk never overshoots', () => {
+    expect(appendCapped('', 'x'.repeat(10_000), 100)).toHaveLength(100);
+    expect(appendCapped('a'.repeat(99), 'bcd', 100)).toBe('a'.repeat(99) + 'b');
+    expect(appendCapped('a'.repeat(100), 'more', 100)).toHaveLength(100);
+    expect(appendCapped('ab', Buffer.from('cd'), 100)).toBe('abcd');
+  });
+
+  it('a submit past maxQueue is rejected QUEUE_FULL; queued work still runs', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const f = fakeRunner(async () => { await gate; return { ok: true, latencyMs: 1, output: 'out' }; });
+    const pool = new WorkerPool({ admit: allowAll, concurrency: 1, maxQueue: 2, deps: { run: f.run, detect: detectAll(['claude']) } });
+    const p = [pool.submit(task('a')), pool.submit(task('b')), pool.submit(task('c'))];
+    const r3 = await p[2];
+    expect(r3.outcome).toBe('rejected');
+    expect(r3.reason).toMatch(/^QUEUE_FULL/);
+    release();
+    const [r1, r2] = await Promise.all(p.slice(0, 2));
+    expect([r1.outcome, r2.outcome]).toEqual(['ok', 'ok']);
+    // the queue frees up as work completes
+    expect((await pool.submit(task('d'))).outcome).toBe('ok');
+  });
+
+  it('defaults maxQueue to 1000', async () => {
+    const f = fakeRunner(() => new Promise(() => { /* never settles */ }));
+    const pool = new WorkerPool({ admit: allowAll, concurrency: 1, deps: { run: f.run, detect: detectAll(['claude']) } });
+    const all = Array.from({ length: 1001 }, (_, i) => pool.submit(task(`t${i}`)));
+    const last = await all[1000];
+    expect(last.reason).toMatch(/^QUEUE_FULL: 1000/);
+    pool.drain('test over');
   });
 });
 

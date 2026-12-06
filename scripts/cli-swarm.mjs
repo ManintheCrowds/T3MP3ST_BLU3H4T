@@ -266,8 +266,9 @@ function runCodexAsync(repo, prompt, { model, label, timeoutMs = 10 * 60 * 1000 
     const readLast = () => { try { return fs.existsSync(outFile) ? fs.readFileSync(outFile, 'utf8') : ''; } catch { return ''; } };
     // resolve ON THE TIMER: a grandchild that still holds stdout must not keep the lens "running"
     const timer = setTimeout(() => settle({ ok: false, text: readLast() || stdout, error: 'timeout', stderr: stderr.slice(-400), label }), timeoutMs);
-    child.stdout.on('data', (d) => { stdout += d.toString(); });
-    child.stderr.on('data', (d) => { stderr += d.toString(); });
+    // capped on append (TW #10 L3): keep the head of stdout, the tail of stderr
+    child.stdout.on('data', (d) => { stdout = appendCapped(stdout, d, STDOUT_CAP); });
+    child.stderr.on('data', (d) => { stderr = (stderr + d.toString()).slice(-STDERR_CAP); });
     child.on('error', (e) => settle({ ok: false, text: '', error: e.message, label }));
     child.on('close', () => {
       if (done) return;
@@ -279,6 +280,15 @@ function runCodexAsync(repo, prompt, { model, label, timeoutMs = 10 * 60 * 1000 
       settle({ ok: true, text: out, label });
     });
   });
+}
+
+const STDOUT_CAP = 1_000_000;
+const STDERR_CAP = 64_000;
+// append without passing `cap`: one large chunk is truncated, never overshoots
+function appendCapped(buf, chunk, cap) {
+  if (buf.length >= cap) return buf;
+  const c = String(chunk);
+  return buf + (c.length > cap - buf.length ? c.slice(0, cap - buf.length) : c);
 }
 
 // run thunks with bounded concurrency; higher priorityOf(item, idx) starts first, ties keep input order.
@@ -647,6 +657,7 @@ async function selfTest() {
   { const e = childEnv({ PATH: '/bin', HOME: '/h', LC_ALL: 'C', GITHUB_TOKEN: 'PLACEHOLDER-gh', AWS_SECRET_ACCESS_KEY: 'PLACEHOLDER-aws', OPENAI_API_KEY: 'PLACEHOLDER-oa', FAKE_X: '1', T3MP3ST_AGENT_ENV_ALLOW: 'FAKE_X,OPENAI_API_KEY' });
     ok('M3: child env is an allow-list (no GITHUB_TOKEN / AWS / provider keys; PATH, HOME, LC_* and opted-in names kept)', !('GITHUB_TOKEN' in e) && !('AWS_SECRET_ACCESS_KEY' in e) && !('OPENAI_API_KEY' in e) && e.PATH === '/bin' && e.HOME === '/h' && e.LC_ALL === 'C' && e.FAKE_X === '1'); }
   ok('M3: codexArgs keeps the read-only sandbox and approval never', (() => { const a = codexArgs('/tmp/o'); return a[a.indexOf('--sandbox') + 1] === 'read-only' && a.includes('approval_policy="never"') && !a.some((x) => /danger|bypass|full-auto|yolo/.test(x)); })());
+  ok('L3: appendCapped truncates on append — a single huge chunk cannot overshoot the cap', appendCapped('', 'x'.repeat(5000), 100).length === 100 && appendCapped('a'.repeat(99), 'bcd', 100) === 'a'.repeat(99) + 'b' && appendCapped('a'.repeat(100), 'z', 100).length === 100);
   ok('scrub: credential shapes are redacted and only the tail is kept', (() => { const t = scrubText('Authorization: Bearer abcdef1234567890 sk-PLACEHOLDER000000000 api_key=PLACEHOLDER ' + 'z'.repeat(20)); return !/abcdef1234567890|sk-PLACEHOLDER|=PLACEHOLDER/.test(t) && t.includes('[redacted]') && scrubText('a'.repeat(50) + 'END', 10).length === 10; })());
 
   // ── salvaged claims must quote real code ──
@@ -923,4 +934,4 @@ function extractObjects(text) {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) main();
 
-export { LENSES, childEnv, resolveBin, codexStdin, makeFence, verdictExitCode, codexArgs, pool, runWithSalvage, concludePrompt, continuationPrompt, quoteInRepo, scrubText, lensPriority, vetPriority, specialistPrompt, skepticPrompt, triagePrompt, triagePass, renderBoard, dedupKey, extractObjects, inScope, isRateLimited };
+export { LENSES, appendCapped, childEnv, resolveBin, codexStdin, makeFence, verdictExitCode, codexArgs, pool, runWithSalvage, concludePrompt, continuationPrompt, quoteInRepo, scrubText, lensPriority, vetPriority, specialistPrompt, skepticPrompt, triagePrompt, triagePass, renderBoard, dedupKey, extractObjects, inScope, isRateLimited };

@@ -360,6 +360,16 @@ export function stripControl(text: string): string {
   return String(text ?? '').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
 }
 
+/**
+ * Append a chunk without letting the buffer pass `cap` characters: the chunk is truncated on append,
+ * so one large chunk cannot overshoot (TW #10 L3). Keeps the head of the stream.
+ */
+export function appendCapped(buf: string, chunk: unknown, cap: number): string {
+  if (buf.length >= cap) return buf;
+  const c = String(chunk);
+  return buf + (c.length > cap - buf.length ? c.slice(0, cap - buf.length) : c);
+}
+
 /** Best-effort scrub of obvious credential shapes, then keep only the tail. Never trusted as a full redactor. */
 export function scrubNotes(text: string, maxChars = NOTES_MAX_CHARS): string {
   return stripControl(String(text || ''))
@@ -446,8 +456,8 @@ export function runLocalAgent(
     const timer = setTimeout(() => {
       finish({ ok: false, latencyMs: Date.now() - t0, output: out.trim().slice(0, maxChars), error: `timed out after ${timeoutMs}ms`, timedOut: true, notes: scrubNotes(errOut) });
     }, timeoutMs);
-    child.stdout?.on('data', (d) => { if (out.length < 1_000_000) out += String(d); });
-    child.stderr?.on('data', (d) => { if (errOut.length < 100_000) errOut += String(d); });
+    child.stdout?.on('data', (d) => { out = appendCapped(out, d, 1_000_000); });
+    child.stderr?.on('data', (d) => { errOut = appendCapped(errOut, d, 100_000); });
     child.on('error', (e) => finish({ ok: false, latencyMs: Date.now() - t0, output: '', error: (e as Error).message }));
     child.on('close', (code) => {
       const latencyMs = Date.now() - t0;
@@ -520,8 +530,8 @@ export function localAgentChat(id: string, prompt: string, opts: { model?: strin
     let done = false;
     const finish = (fn: () => void) => { if (!done) { done = true; clearTimeout(timer); killProcessTree(child); cleanup(); fn(); } };
     const timer = setTimeout(() => { finish(() => reject(new Error(`${id} timed out after ${timeoutMs}ms`))); }, timeoutMs);
-    child.stdout?.on('data', (d) => { if (out.length < 8_000_000) out += String(d); });
-    child.stderr?.on('data', (d) => { if (errOut.length < 200_000) errOut += String(d); });
+    child.stdout?.on('data', (d) => { out = appendCapped(out, d, 8_000_000); });
+    child.stderr?.on('data', (d) => { errOut = appendCapped(errOut, d, 200_000); });
     child.on('error', (e) => finish(() => reject(e)));
     child.on('close', (code) => {
       let content = out.trim();
@@ -749,6 +759,8 @@ export interface WorkerPoolOptions {
     /** build the conclude prompt; the default asks the agent to restate only what the partial output supports */
     buildPrompt?: (ctx: SalvageContext) => string;
   };
+  /** most tasks that may wait (queued, not yet running) at once; a submit past it is rejected QUEUE_FULL. Default 1000. */
+  maxQueue?: number;
   /** test seam: replace spawning and detection */
   deps?: Partial<WorkerPoolDeps>;
 }
@@ -788,6 +800,9 @@ export class WorkerPool {
   protected readonly maxConsecutiveFailures: number;
   protected readonly maxAttempts: number;
   protected readonly requeueTimeoutFactor: number;
+  protected readonly maxQueue: number;
+  /** submits accepted but not yet in `pending` (waiting on the health check); they count toward maxQueue */
+  protected submitting = 0;
   protected readonly salvageOpts: NonNullable<WorkerPoolOptions['salvage']>;
   protected readonly deps: WorkerPoolDeps;
   protected readonly sched = new Map<LocalAgentId, { priority: number; maxRunning: number }>();
@@ -813,6 +828,7 @@ export class WorkerPool {
     this.maxConsecutiveFailures = Math.max(1, Math.floor(finiteOr(opts.maxConsecutiveFailures, 3)));
     this.maxAttempts = Math.min(POOL_MAX_ATTEMPTS, Math.max(1, Math.floor(finiteOr(opts.maxAttempts, 1))));
     this.requeueTimeoutFactor = Math.min(4, Math.max(1, finiteOr(opts.requeueTimeoutFactor, 1)));
+    this.maxQueue = Math.max(1, Math.floor(finiteOr(opts.maxQueue, 1000)));
     this.salvageOpts = opts.salvage ?? {};
     this.deps = {
       run: opts.deps?.run ?? ((id, prompt, o) => runLocalAgent(id, prompt, o)),
@@ -862,8 +878,14 @@ export class WorkerPool {
       const id = (() => { try { return String(task?.id); } catch { return 'unknown'; } })();
       return Promise.resolve({ id, outcome: 'rejected', attempts: 0, output: '', reason: 'INVALID_TASK: prompt must be a string, numbers finite (timeouts and sizes positive), meta cloneable', durationMs: 0, history: [] });
     }
+    // bounded queue: requeues of running work are not counted here (they replace a running slot)
+    if (this.pending.length + this.submitting >= this.maxQueue) {
+      return Promise.resolve({ id: snap.id, outcome: 'rejected', attempts: 0, output: '', reason: `QUEUE_FULL: ${this.maxQueue} tasks already waiting`, durationMs: 0, history: [] });
+    }
+    this.submitting++;
     return new Promise<PoolTaskResult>((resolve) => {
-      void this.healthCheck().then(() => {
+      void this.healthCheck().catch(() => undefined).then(() => {
+        this.submitting--;
         this.enqueue({ task: snap, seq: ++this.seq, attempt: 1, history: [], startedAt: Date.now(), resolve });
         this.schedulePump();
       });
