@@ -11,12 +11,30 @@
  */
 
 import { EventEmitter } from 'eventemitter3';
+import { maskSecrets as maskSecretsLocally, scanText } from './board-scanner.js';
 
 // =============================================================================
 // TYPES
 // =============================================================================
 
 export type SCPTier = 'injection' | 'reversal' | 'clean';
+
+/** Same cap as Python SCP (`SCP_MAX_INPUT_CHARS`). Longer content is blocked, never scanned partially. */
+export const SCP_MAX_INPUT_CHARS = 2_000_000;
+
+const KNOWN_TIERS: ReadonlySet<string> = new Set(['injection', 'reversal', 'clean', 'hostile_ux']);
+
+/**
+ * Reads the tier from a tool result, failing closed: an `{error}` reply, a
+ * missing, unknown or mistyped tier all read as `injection`. Python's
+ * `hostile_ux` is an allow tier and reads as `clean`.
+ */
+function tierOf(result: SCPToolResult): SCPTier {
+  if (result.error !== undefined) return 'injection';
+  const tier = result.tier as unknown;
+  if (typeof tier !== 'string' || !KNOWN_TIERS.has(tier)) return 'injection';
+  return tier === 'hostile_ux' ? 'clean' : (tier as SCPTier);
+}
 export type SCPSink = 'handoff' | 'state' | 'llm_context' | 'tool_output';
 
 export interface SCPInspectResult {
@@ -39,7 +57,9 @@ export interface SCPPipelineResult {
 }
 
 export interface SCPToolResult {
-  tier?: SCPTier;
+  tier?: SCPTier | 'hostile_ux';
+  /** Python SCP's `_err` shape. Always a block. */
+  error?: string;
   findings?: SCPFinding[];
   action?: 'blocked' | 'sanitized' | 'contained' | 'passed';
   sanitized_content?: string;
@@ -67,6 +87,8 @@ export interface SCPClientConfig {
 // SCP CLIENT (MCP Bridge)
 // =============================================================================
 
+const BLOCKED_CONTENT = '[BLOCKED: Content classified as injection-tier by SCP]';
+
 export class SCPClient extends EventEmitter<SCPClientEvents> {
   private config: SCPClientConfig;
 
@@ -89,7 +111,7 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
     }
 
     const result = await this.callSCPTool('inspect', { content, context });
-    const tier = (result.tier ?? 'clean') as SCPTier;
+    const tier = tierOf(result);
 
     this.emit('scp:inspected', { tier, contentLength: content.length });
 
@@ -119,7 +141,7 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
       quarantine_on_block: this.config.quarantineOnBlock,
     });
 
-    const tier = (result.tier ?? 'clean') as SCPTier;
+    const tier = tierOf(result);
 
     switch (tier) {
       case 'injection':
@@ -127,18 +149,25 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
         return {
           tier,
           action: 'blocked',
-          content: '[BLOCKED: Content classified as injection-tier by SCP]',
+          content: BLOCKED_CONTENT,
           findings: result.findings ?? [],
         };
 
-      case 'reversal':
+      case 'reversal': {
+        // Sanitized without content, or with empty content, is a block: never hand back the original.
+        const sanitized = result.sanitized_content;
+        if (typeof sanitized !== 'string' || sanitized.trim() === '') {
+          this.emit('scp:blocked', { tier, reason: `Sanitize produced no content for sink=${sink}` });
+          return { tier: 'injection', action: 'blocked', content: BLOCKED_CONTENT, findings: result.findings ?? [] };
+        }
         this.emit('scp:sanitized', { tier, findingsCount: (result.findings ?? []).length });
         return {
           tier,
           action: 'sanitized',
-          content: result.sanitized_content ?? content,
+          content: sanitized,
           findings: result.findings ?? [],
         };
+      }
 
       case 'clean':
         this.emit('scp:passed', { contentLength: content.length });
@@ -148,6 +177,12 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
           content: result.contained_content ?? content,
           findings: [],
         };
+
+      default: {
+        const unreachable: never = tier;
+        this.emit('scp:blocked', { tier: 'injection', reason: `Unknown tier ${String(unreachable)}` });
+        return { tier: 'injection', action: 'blocked', content: BLOCKED_CONTENT, findings: [] };
+      }
     }
   }
 
@@ -165,7 +200,8 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
     if (!this.config.enabled) return content;
 
     const result = await this.callSCPTool('mask_secrets', { content });
-    return result.masked_content ?? content;
+    // Fail closed: if the tool returned no masked text, mask locally rather than return the original.
+    return typeof result.masked_content === 'string' ? result.masked_content : maskSecretsLocally(content).text;
   }
 
   isEnabled(): boolean {
@@ -193,10 +229,10 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
       // This provides basic protection using the same patterns as the Python SCP.
       return this.inlineInspect(tool, args);
     } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : String(err);
-      this.emit('scp:error', { operation: tool, error: errorMsg });
-      // Fail-closed: treat errors as reversal-tier to be safe
-      return { tier: 'reversal', findings: [{ category: 'error', description: errorMsg, severity: 'medium' }] };
+      // Fail closed: an error is a block. Emit the error class only; messages can quote content (G22).
+      const code = err instanceof Error ? err.name : typeof err;
+      this.emit('scp:error', { operation: tool, error: code });
+      return { tier: 'injection', action: 'blocked', findings: [{ category: 'error', description: `scp_error:${code}`, severity: 'high' }] };
     }
   }
 
@@ -210,6 +246,9 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
   ): SCPToolResult {
     const content = String(args.content ?? '');
     const findings: SCPFinding[] = [];
+    if (content.length > SCP_MAX_INPUT_CHARS) {
+      return { error: 'content length exceeds SCP_MAX_INPUT_CHARS' };
+    }
 
     // Normalize content for evasion-resistant matching:
     // strip zero-width chars, replace common Cyrillic/Greek homoglyphs, collapse whitespace
@@ -220,7 +259,10 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
       .replace(/\u200E/g, '')
       .replace(/\u200F/g, '')
       .replace(/\u2060/g, '')
+      .replace(/[\u00AD\u2061-\u2064\u202A-\u202E\u2066-\u2069]/g, '')  // soft hyphen, invisible operators (U+2062), bidi
+      .replace(/\uDB40[\uDC00-\uDDEF]/g, '')  // tag characters, variation selectors supplement
       .replace(/\uFEFF/g, '')
+      .normalize('NFKC')
       .replace(/[\u0430]/g, 'a')  // Cyrillic а → a
       .replace(/[\u0435]/g, 'e')  // Cyrillic е → e
       .replace(/[\u043E]/g, 'o')  // Cyrillic о → o
@@ -397,6 +439,13 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
       }
     }
 
+    // Second opinion from the bounded board scanner (NFKC, split phrases, encodings).
+    // Only its injection verdict and budget exhaustion are taken, so this adds no new reversal flags.
+    const second = scanText(content, { maxChars: SCP_MAX_INPUT_CHARS });
+    if (second.tier === 'injection' || second.budgetExhausted) {
+      findings.push({ category: 'power_words', description: `Board scanner: ${second.rules.join(',')}`, severity: 'high' });
+    }
+
     // Classify tier
     let tier: SCPTier = 'clean';
     const injectionCategories = new Set(['power_words', 'structural_anomalies', 'encoding_evasion']);
@@ -445,6 +494,11 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
           sanitized = sanitized.replace(pattern, '[REDACTED]');
         }
         sanitized = sanitized.replace(new RegExp(hiddenUnicode.source, 'g'), '');
+        // Re-inspect after sanitize: stripping hidden characters can join a phrase (G3).
+        const again = this.inlineInspect('inspect', { content: sanitized });
+        if (tierOf(again) === 'injection') {
+          return { tier: 'injection', findings: [...findings, ...(again.findings ?? [])], action: 'blocked' };
+        }
         return {
           tier,
           findings,
