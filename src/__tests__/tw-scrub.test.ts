@@ -30,7 +30,7 @@ const SAMPLES: Record<string, { text: string; secret: RegExp }> = {
   slackWebhook: { text: j('https://hooks.slack.com', '/services/T000/B000/XXXXXXXXXXXXXXXX'), secret: /XXXXXXXXXXXXXXXX/ },
   bearer: { text: 'Authorization: Bearer abcdefgh12345678', secret: /abcdefgh12345678/ },
   keyEq: { text: j('api_key', '=', API_KEY_VALUE), secret: esc(API_KEY_VALUE) },
-  googleKey: { text: j('key is AI', 'zaSyA1234567890abcdefghijklmnopqrstuv end'), secret: /zaSyA1234567890/ },
+  googleKey: { text: j('goog AI', 'za', 'SyA12345', '67890abcde', 'fghijklmno', 'pqrstuv end'), secret: /zaSyA1234567890/ },
   gitlabPat: { text: j('tok gl', 'pat-abcdefghij0123456789 end'), secret: /abcdefghij0123456789/ },
   npmToken: { text: j('tok npm', '_abcdefghijklmnopqrstuvwxyz0123456789 end'), secret: /abcdefghijklmnopqrstuvwxyz0123456789/ },
   doToken: { text: j('tok do', 'p_v1_', '0123456789abcdef'.repeat(4), ' end'), secret: /0123456789abcdef0123/ },
