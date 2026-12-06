@@ -241,6 +241,22 @@ function childEnv(src = process.env) {
   return env;
 }
 
+// Scratch HOME for the spawned codex (TW #10 r2 N-9): a fresh dir holding a symlink to ~/.codex only, so the
+// credential files elsewhere under the real home (~/.ssh, ~/.aws, ~/.config/gh) are not reachable by the agent.
+// Real home = T3MP3ST_AGENT_HOME, else the OS user database. Opt-out: T3MP3ST_AGENT_REAL_HOME=1 (and always on
+// Windows). A scratch home that cannot be built throws: the spawn fails instead of using the real home.
+function agentRunEnv(dir, src = process.env) {
+  const env = childEnv(src);
+  if (src.T3MP3ST_AGENT_REAL_HOME === '1' || process.platform === 'win32') return env;
+  let real = String(src.T3MP3ST_AGENT_HOME || '').trim();
+  if (!real) { try { real = os.userInfo().homedir; } catch { real = os.homedir(); } }
+  const home = path.join(dir, 'agent-home');
+  fs.mkdirSync(home, { mode: 0o700 });
+  if (fs.existsSync(path.join(real, '.codex'))) fs.symlinkSync(path.join(real, '.codex'), path.join(home, '.codex'));
+  env.HOME = home;
+  return env;
+}
+
 // Kill a spawned codex and everything it started (negative pid = its process group), and drop the pipes.
 function killTree(child) {
   if (!child) return;
@@ -310,7 +326,7 @@ function runCodexAsync(repo, prompt, { model, label, timeoutMs = 10 * 60 * 1000 
       const bin = resolveBin('codex');
       if (!bin) throw Object.assign(new Error('codex not found or unsafe'), { code: 'ENOBIN' });
       // detached on POSIX: codex leads its own process group, so a timeout reaches its grandchildren too
-      child = spawn(bin, args, { cwd: repo, env: childEnv(), detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
+      child = spawn(bin, args, { cwd: repo, env: agentRunEnv(outDir), detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
       trackLiveChild(child, rmOut);
       child.stdin.on('error', () => {});
       child.stdin.end(codexStdin(prompt));
@@ -729,6 +745,13 @@ async function selfTest() {
   { const e = childEnv({ PATH: '/bin', HOME: '/h', LC_ALL: 'C', GITHUB_TOKEN: 'PLACEHOLDER-gh', AWS_SECRET_ACCESS_KEY: 'PLACEHOLDER-aws', OPENAI_API_KEY: 'PLACEHOLDER-oa', FAKE_X: '1', T3MP3ST_AGENT_ENV_ALLOW: 'FAKE_X,OPENAI_API_KEY' });
     ok('M3: child env is an allow-list (no GITHUB_TOKEN / AWS / provider keys; PATH, HOME, LC_* and opted-in names kept)', !('GITHUB_TOKEN' in e) && !('AWS_SECRET_ACCESS_KEY' in e) && !('OPENAI_API_KEY' in e) && e.PATH === '/bin' && e.HOME === '/h' && e.LC_ALL === 'C' && e.FAKE_X === '1'); }
   ok('M3: codexArgs keeps the read-only sandbox and approval never', (() => { const a = codexArgs('/tmp/o'); return a[a.indexOf('--sandbox') + 1] === 'read-only' && a.includes('approval_policy="never"') && !a.some((x) => /danger|bypass|full-auto|yolo/.test(x)); })());
+  { const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-home-st-')); const real = path.join(tmp, 'real'); const dir = path.join(tmp, 'run');
+    fs.mkdirSync(path.join(real, '.codex'), { recursive: true }); fs.mkdirSync(path.join(real, '.ssh')); fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(real, '.ssh', 'id_placeholder'), 'PLACEHOLDER'); fs.writeFileSync(path.join(real, '.codex', 'auth'), 'PLACEHOLDER');
+    const e = agentRunEnv(dir, { PATH: '/bin', HOME: real, T3MP3ST_AGENT_HOME: real });
+    ok('N-9: the child gets a scratch HOME with only the codex login (no ~/.ssh), and REAL_HOME=1 opts out',
+      e.HOME !== real && fs.existsSync(path.join(e.HOME, '.codex', 'auth')) && !fs.existsSync(path.join(e.HOME, '.ssh')) && agentRunEnv(dir, { PATH: '/bin', HOME: real, T3MP3ST_AGENT_REAL_HOME: '1' }).HOME === real);
+    fs.rmSync(tmp, { recursive: true, force: true }); }
   ok('L3: appendCapped truncates on append — a single huge chunk cannot overshoot the cap', appendCapped('', 'x'.repeat(5000), 100).length === 100 && appendCapped('a'.repeat(99), 'bcd', 100) === 'a'.repeat(99) + 'b' && appendCapped('a'.repeat(100), 'z', 100).length === 100);
   ok('scrub: credential shapes are redacted and only the tail is kept', (() => { const t = scrubText('Authorization: Bearer abcdef1234567890 sk-PLACEHOLDER000000000 api_key=PLACEHOLDER ' + 'z'.repeat(20)); return !/abcdef1234567890|sk-PLACEHOLDER|=PLACEHOLDER/.test(t) && t.includes('[redacted]') && scrubText('a'.repeat(50) + 'END', 10).length === 10; })());
 
@@ -1006,4 +1029,4 @@ function extractObjects(text) {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) main();
 
-export { LENSES, killLiveGroups, appendCapped, childEnv, resolveBin, codexStdin, makeFence, verdictExitCode, codexArgs, pool, runWithSalvage, concludePrompt, continuationPrompt, quoteInRepo, scrubText, lensPriority, vetPriority, specialistPrompt, skepticPrompt, triagePrompt, triagePass, renderBoard, dedupKey, extractObjects, inScope, isRateLimited };
+export { LENSES, killLiveGroups, agentRunEnv, appendCapped, childEnv, resolveBin, codexStdin, makeFence, verdictExitCode, codexArgs, pool, runWithSalvage, concludePrompt, continuationPrompt, quoteInRepo, scrubText, lensPriority, vetPriority, specialistPrompt, skepticPrompt, triagePrompt, triagePass, renderBoard, dedupKey, extractObjects, inScope, isRateLimited };

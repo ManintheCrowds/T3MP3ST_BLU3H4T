@@ -14,7 +14,7 @@
 
 import { execFile, execFileSync, spawn } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
-import { accessSync, constants as fsConstants, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'fs';
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from 'fs';
 import { homedir, tmpdir, userInfo } from 'os';
 import { isAbsolute, join } from 'path';
 import type { RiskTierGate } from '../governance/risk-tiers.js';
@@ -97,6 +97,47 @@ export function childEnv(): NodeJS.ProcessEnv {
   const home = agentHome();
   env.HOME = home;
   if (process.platform === 'win32') env.USERPROFILE = home;
+  return env;
+}
+
+/**
+ * What each agent CLI needs from its home to stay logged in: its own config entries, nothing else. Everything
+ * else under the real home (~/.ssh, ~/.aws, ~/.config/gh, ~/.npmrc, other agents' logins) is not reachable.
+ */
+const AGENT_HOME_LINKS: Record<string, string[]> = {
+  claude: ['.claude', '.claude.json'],
+  codex: ['.codex'],
+  hermes: ['.hermes'],
+};
+
+/**
+ * Env for a spawned agent with a SCRATCH HOME (TW #10 r2 N-9). A read-only sandbox still lets the agent read
+ * files, and a prompt-injected agent could read credential files under the real home and put them in its reply.
+ * HOME is a fresh directory inside the per-spawn scratch dir that holds symlinks to the agent's OWN config
+ * entries only (AGENT_HOME_LINKS; on macOS also Library/Keychains, where claude keeps its login). The agent keeps
+ * its login; the rest of the real home is invisible. The agent's own credentials stay readable by it: that is
+ * unavoidable for a CLI that must authenticate.
+ *
+ * Opt-out: T3MP3ST_AGENT_REAL_HOME=1 (agent with credentials somewhere not listed above). Windows always uses the
+ * real home (symlinks need a privilege there). A scratch HOME that cannot be built throws, so the spawn fails
+ * rather than silently running with the real home.
+ */
+export function agentRunEnv(id: string, dir: string): NodeJS.ProcessEnv {
+  const env = childEnv();
+  if (process.env.T3MP3ST_AGENT_REAL_HOME === '1' || process.platform === 'win32') return env;
+  const real = agentHome();
+  const home = join(dir, '.agent-home');
+  mkdirSync(home, { mode: 0o700 });
+  const links = [...(AGENT_HOME_LINKS[id] ?? [])];
+  if (process.platform === 'darwin') links.push(join('Library', 'Keychains'));
+  for (const rel of links) {
+    const src = join(real, rel);
+    if (!existsSync(src)) continue;
+    const dst = join(home, rel);
+    if (rel.includes('/') || rel.includes('\\')) mkdirSync(join(dst, '..'), { recursive: true, mode: 0o700 });
+    symlinkSync(src, dst);
+  }
+  env.HOME = home;
   return env;
 }
 
@@ -489,8 +530,6 @@ export function runLocalAgent(
   const { args, stdin } = spec.oneShot(prompt, opts.model || undefined, { profile: opts.profile, allowYolo: opts.allowYolo });
   const timeoutMs = opts.timeoutMs ?? 120000;
   const maxChars = opts.maxChars ?? 4000;
-  // child env: allow-list only + HOME pinned to the real agent home (see childEnv).
-  const env = childEnv();
   return new Promise((resolve) => {
     let cwd: string | undefined;
     const cleanup = (): void => { if (cwd) { try { rmSync(cwd, { recursive: true, force: true }); } catch { /* noop */ } cwd = undefined; } };
@@ -499,6 +538,8 @@ export function runLocalAgent(
     let child: ReturnType<typeof spawn>;
     try {
       cwd = scratchDir();
+      // child env: allow-list only, HOME = a scratch home holding just the agent's own login (see agentRunEnv)
+      const env = agentRunEnv(id, cwd);
       // detached on POSIX: the agent leads its own process group, so a timeout can kill its grandchildren too
       child = spawn(binPath, args, { env, cwd, detached: POSIX, stdio: [stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
     } catch (e) {
@@ -550,8 +591,6 @@ export function pingLocalAgent(id: string, prompt?: string, timeoutMs?: number):
 export function localAgentChat(id: string, prompt: string, opts: { model?: string; timeoutMs?: number } = {}): Promise<string> {
   const spec = getSpec(id);
   if (!spec) return Promise.reject(new Error(`unknown local agent: ${id}`));
-  // child env: provider keys stripped + HOME pinned to the real agent home (see childEnv).
-  const env = childEnv();
   const model = opts.model && opts.model !== 'codex-default' && opts.model !== id ? opts.model : undefined;
   if (model !== undefined && !isSafeModelName(model)) return Promise.reject(new Error('invalid model name'));
   const binPath = resolveAgentBin(spec.bin);
@@ -579,6 +618,7 @@ export function localAgentChat(id: string, prompt: string, opts: { model?: strin
   return new Promise((resolve, reject) => {
     let child: ReturnType<typeof spawn>;
     try {
+      const env = agentRunEnv(id, cwd); // scratch HOME with only the agent's own login (see agentRunEnv)
       child = spawn(binPath, args, { env, cwd, detached: POSIX, stdio: [viaStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
     } catch (e) {
       cleanup();
