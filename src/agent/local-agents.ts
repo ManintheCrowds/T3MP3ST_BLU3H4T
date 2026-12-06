@@ -678,8 +678,13 @@ export interface WorkerPoolOptions {
   concurrency?: number;
   /** default per-task timeout in ms; default 120000 */
   defaultTimeoutMs?: number;
-  /** consulted before every spawn; absent = the first run is allowed (legacy behaviour) */
+  /** consulted before every spawn. Absent = every spawn is DENIED (code NO_ADMIT) unless unsafeNoAdmit is set. */
   admit?: PoolAdmit;
+  /**
+   * Explicit opt-out for ungoverned use (tests, offline tooling): with no admit, first runs are allowed.
+   * Salvage and requeue still never run without an admit gate.
+   */
+  unsafeNoAdmit?: boolean;
   /** an admit call that takes longer than this denies the spawn; default 300000 (a stalled human approval must not pin a slot forever) */
   admitTimeoutMs?: number;
   /** per-agent overrides of the spec's scheduling defaults */
@@ -728,6 +733,7 @@ export class WorkerPool {
   protected readonly concurrency: number;
   protected readonly defaultTimeoutMs: number;
   protected readonly admit?: PoolAdmit;
+  protected readonly unsafeNoAdmit: boolean;
   protected readonly admitTimeoutMs: number;
   protected readonly maxConsecutiveFailures: number;
   protected readonly maxAttempts: number;
@@ -751,6 +757,7 @@ export class WorkerPool {
     this.concurrency = Math.max(1, Math.floor(opts.concurrency ?? 4));
     this.defaultTimeoutMs = clampTimeout(opts.defaultTimeoutMs ?? 120000);
     this.admit = opts.admit;
+    this.unsafeNoAdmit = opts.unsafeNoAdmit === true;
     this.admitTimeoutMs = Math.max(1, Math.floor(opts.admitTimeoutMs ?? 300000));
     this.maxConsecutiveFailures = Math.max(1, Math.floor(opts.maxConsecutiveFailures ?? 3));
     this.maxAttempts = Math.min(POOL_MAX_ATTEMPTS, Math.max(1, Math.floor(opts.maxAttempts ?? 1)));
@@ -927,7 +934,10 @@ export class WorkerPool {
   }
 
   protected async admitDecision(req: PoolAdmitRequest): Promise<PoolAdmitDecision> {
-    if (!this.admit) return { allow: true };
+    if (!this.admit) {
+      // default-deny: an ungoverned pool must be asked for explicitly, and even then only first runs go
+      return this.unsafeNoAdmit && req.stage === 'run' ? { allow: true } : { allow: false, reason: 'NO_ADMIT: the pool has no admit gate' };
+    }
     let timer: NodeJS.Timeout | undefined;
     const ac = new AbortController();
     try {

@@ -33,13 +33,15 @@ function fakeRunner(behave: (c: Call) => Promise<AgentRunResult> | AgentRunResul
   };
   return { run, calls, maxLive: () => maxLive, maxByAgent: (a: string) => maxByAgent.get(a) ?? 0 };
 }
+// scheduling tests are not about governance: an explicit allow-all admit (a pool with no admit now denies)
+const allowAll = () => ({ allow: true as const });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const task = (id: string, extra: Partial<PoolTask> = {}): PoolTask => ({ id, prompt: `p-${id}`, ...extra });
 
 describe('WorkerPool — priority ordering', () => {
   it('runs higher priority first and ties first-come-first-served', async () => {
     const f = fakeRunner(async () => { await sleep(5); return { ok: true, latencyMs: 5, output: 'x' }; });
-    const pool = new WorkerPool({ concurrency: 1, agents: { claude: { maxRunning: 1 } }, deps: { run: f.run, detect: detectAll(['claude']) } });
+    const pool = new WorkerPool({ admit: allowAll, concurrency: 1, agents: { claude: { maxRunning: 1 } }, deps: { run: f.run, detect: detectAll(['claude']) } });
     await pool.runAll([task('low', { priority: 1 }), task('high', { priority: 9 }), task('mid-a', { priority: 5 }), task('mid-b', { priority: 5 }), task('default')]);
     expect(f.calls.map((c) => c.prompt)).toEqual(['p-high', 'p-mid-a', 'p-mid-b', 'p-low', 'p-default']);
   });
@@ -48,7 +50,7 @@ describe('WorkerPool — priority ordering', () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => { release = r; });
     const f = fakeRunner(async (c) => { if (c.prompt === 'p-first') await gate; return { ok: true, latencyMs: 1, output: c.prompt }; });
-    const pool = new WorkerPool({ concurrency: 4, agents: { claude: { maxRunning: 1 } }, deps: { run: f.run, detect: detectAll() } });
+    const pool = new WorkerPool({ admit: allowAll, concurrency: 4, agents: { claude: { maxRunning: 1 } }, deps: { run: f.run, detect: detectAll() } });
     const p1 = pool.submit(task('first', { agent: 'claude', priority: 9 }));
     const p2 = pool.submit(task('blocked', { agent: 'claude', priority: 8 }));
     const p3 = pool.submit(task('free', { agent: 'codex', priority: 1 }));
@@ -63,7 +65,7 @@ describe('WorkerPool — priority ordering', () => {
 describe('WorkerPool — caps and agent selection', () => {
   it('honours the global concurrency cap and per-agent maxRunning', async () => {
     const f = fakeRunner(async () => { await sleep(15); return { ok: true, latencyMs: 15, output: 'x' }; });
-    const pool = new WorkerPool({ concurrency: 3, agents: { claude: { maxRunning: 2 }, codex: { maxRunning: 1 }, hermes: { maxRunning: 1 } }, deps: { run: f.run, detect: detectAll() } });
+    const pool = new WorkerPool({ admit: allowAll, concurrency: 3, agents: { claude: { maxRunning: 2 }, codex: { maxRunning: 1 }, hermes: { maxRunning: 1 } }, deps: { run: f.run, detect: detectAll() } });
     await pool.runAll(Array.from({ length: 10 }, (_, i) => task(`t${i}`)));
     expect(f.maxLive()).toBeLessThanOrEqual(3);
     expect(f.maxByAgent('claude')).toBeLessThanOrEqual(2);
@@ -74,7 +76,7 @@ describe('WorkerPool — caps and agent selection', () => {
 
   it('prefers the highest-priority ready agent and spills to the next when its slots are full', async () => {
     const f = fakeRunner(async () => { await sleep(20); return { ok: true, latencyMs: 20, output: 'x' }; });
-    const pool = new WorkerPool({ concurrency: 4, agents: { claude: { maxRunning: 1 }, codex: { maxRunning: 1 } }, deps: { run: f.run, detect: detectAll(['claude', 'codex']) } });
+    const pool = new WorkerPool({ admit: allowAll, concurrency: 4, agents: { claude: { maxRunning: 1 }, codex: { maxRunning: 1 } }, deps: { run: f.run, detect: detectAll(['claude', 'codex']) } });
     await pool.runAll([task('a'), task('b'), task('c')]);
     expect(f.calls.slice(0, 2).map((c) => c.agent)).toEqual(['claude', 'codex']);
     expect(f.calls.every((c) => c.agent === 'claude' || c.agent === 'codex')).toBe(true);
@@ -82,7 +84,7 @@ describe('WorkerPool — caps and agent selection', () => {
 
   it('honours an agent priority override', async () => {
     const f = fakeRunner();
-    const pool = new WorkerPool({ agents: { hermes: { priority: 99 } }, deps: { run: f.run, detect: detectAll() } });
+    const pool = new WorkerPool({ admit: allowAll, agents: { hermes: { priority: 99 } }, deps: { run: f.run, detect: detectAll() } });
     await pool.submit(task('a'));
     expect(f.calls[0].agent).toBe('hermes');
   });
@@ -91,7 +93,7 @@ describe('WorkerPool — caps and agent selection', () => {
 describe('WorkerPool — health check', () => {
   it('never uses an agent that is not ready', async () => {
     const f = fakeRunner();
-    const pool = new WorkerPool({ deps: { run: f.run, detect: detectAll(['codex']) } });
+    const pool = new WorkerPool({ admit: allowAll, deps: { run: f.run, detect: detectAll(['codex']) } });
     await pool.runAll([task('a'), task('b')]);
     expect(f.calls.every((c) => c.agent === 'codex')).toBe(true);
     expect(pool.eligibleAgents()).toEqual(['codex']);
@@ -99,11 +101,11 @@ describe('WorkerPool — health check', () => {
 
   it('fails tasks cleanly when no agent is ready, or the pinned agent is not', async () => {
     const f = fakeRunner();
-    const none = new WorkerPool({ deps: { run: f.run, detect: detectAll([]) } });
+    const none = new WorkerPool({ admit: allowAll, deps: { run: f.run, detect: detectAll([]) } });
     const r1 = await none.submit(task('a'));
     expect(r1.outcome).toBe('failed');
     expect(r1.error).toMatch(/no ready agent/);
-    const some = new WorkerPool({ deps: { run: f.run, detect: detectAll(['claude']) } });
+    const some = new WorkerPool({ admit: allowAll, deps: { run: f.run, detect: detectAll(['claude']) } });
     const r2 = await some.submit(task('b', { agent: 'hermes' }));
     expect(r2.outcome).toBe('failed');
     expect(r2.error).toMatch(/not ready/);
@@ -112,7 +114,7 @@ describe('WorkerPool — health check', () => {
 
   it('treats a throwing detector as "nothing ready" rather than crashing', async () => {
     const f = fakeRunner();
-    const pool = new WorkerPool({ deps: { run: f.run, detect: async () => { throw new Error('boom'); } } });
+    const pool = new WorkerPool({ admit: allowAll, deps: { run: f.run, detect: async () => { throw new Error('boom'); } } });
     expect((await pool.submit(task('a'))).outcome).toBe('failed');
   });
 
@@ -120,7 +122,7 @@ describe('WorkerPool — health check', () => {
     const f = fakeRunner(async (c) => (c.agent === 'claude'
       ? { ok: false, latencyMs: 1, output: '', error: 'exit 1' }
       : { ok: false, latencyMs: 1, output: 'partial', error: 'timed out after 5ms', timedOut: true }));
-    const pool = new WorkerPool({ concurrency: 1, maxConsecutiveFailures: 2, deps: { run: f.run, detect: detectAll(['claude', 'codex']) } });
+    const pool = new WorkerPool({ admit: allowAll, concurrency: 1, maxConsecutiveFailures: 2, deps: { run: f.run, detect: detectAll(['claude', 'codex']) } });
     await pool.submit(task('a')); await pool.submit(task('b'));
     expect(pool.isBenched('claude')).toBe(true);
     const r = await pool.submit(task('c'));
@@ -133,7 +135,7 @@ describe('WorkerPool — health check', () => {
 describe('WorkerPool — per-task timeouts', () => {
   it('passes each task its own timeout, the pool default otherwise, and clamps extremes', async () => {
     const f = fakeRunner();
-    const pool = new WorkerPool({ defaultTimeoutMs: 7000, deps: { run: f.run, detect: detectAll(['claude']) } });
+    const pool = new WorkerPool({ admit: allowAll, defaultTimeoutMs: 7000, deps: { run: f.run, detect: detectAll(['claude']) } });
     await pool.runAll([task('own', { timeoutMs: 1234 }), task('default'), task('huge', { timeoutMs: 1e12 }), task('tiny', { timeoutMs: -5 })]);
     const by = (p: string) => f.calls.find((c) => c.prompt === p)?.timeoutMs;
     expect(by('p-own')).toBe(1234);
@@ -144,7 +146,7 @@ describe('WorkerPool — per-task timeouts', () => {
 
   it('reports a timed-out run as timed_out with its partial output and notes', async () => {
     const f = fakeRunner(() => ({ ok: false, latencyMs: 9, output: 'partial text', error: 'timed out after 9ms', timedOut: true, notes: 'a note' }));
-    const pool = new WorkerPool({ deps: { run: f.run, detect: detectAll(['claude']) } });
+    const pool = new WorkerPool({ admit: allowAll, salvage: { enabled: false }, deps: { run: f.run, detect: detectAll(['claude']) } });
     const r = await pool.submit(task('a', { timeoutMs: 9 }));
     expect(r.outcome).toBe('timed_out');
     expect(r.output).toBe('partial text');
@@ -161,7 +163,7 @@ describe('WorkerPool — per-task timeouts', () => {
       writeFileSync(join(dir, 'claude'), '#!/bin/sh\necho partial-from-hung-child\nexec sleep 30\n');
       chmodSync(join(dir, 'claude'), 0o755);
       process.env.PATH = `${dir}:${saved}`;
-      const pool = new WorkerPool({ deps: { detect: detectAll(['claude']) } });
+      const pool = new WorkerPool({ admit: allowAll, salvage: { enabled: false }, deps: { detect: detectAll(['claude']) } });
       const t0 = Date.now();
       const r = await pool.submit(task('hung', { timeoutMs: 500 }));
       expect(Date.now() - t0).toBeLessThan(5000);
@@ -353,7 +355,7 @@ describe('WorkerPool — spawn errors always settle (TW #10 M6)', () => {
 describe('WorkerPool — validation, drain, idle', () => {
   it('treats output that fails validate as failed work, and a throwing validator likewise', async () => {
     const f = fakeRunner(() => ({ ok: true, latencyMs: 1, output: 'not json' }));
-    const pool = new WorkerPool({ deps: { run: f.run, detect: detectAll(['claude']) } });
+    const pool = new WorkerPool({ admit: allowAll, deps: { run: f.run, detect: detectAll(['claude']) } });
     const r1 = await pool.submit(task('a', { validate: (s) => { JSON.parse(s); return true; } }));
     expect(r1.outcome).toBe('failed');
     expect(r1.error).toMatch(/validation/);
@@ -366,7 +368,7 @@ describe('WorkerPool — validation, drain, idle', () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => { release = r; });
     const f = fakeRunner(async () => { await gate; return { ok: true, latencyMs: 1, output: 'x' }; });
-    const pool = new WorkerPool({ concurrency: 1, agents: { claude: { maxRunning: 1 } }, deps: { run: f.run, detect: detectAll(['claude']) } });
+    const pool = new WorkerPool({ admit: allowAll, concurrency: 1, agents: { claude: { maxRunning: 1 } }, deps: { run: f.run, detect: detectAll(['claude']) } });
     const a = pool.submit(task('running'));
     await sleep(30);
     const b = pool.submit(task('queued-1'));
@@ -547,9 +549,9 @@ describe('WorkerPool — salvage and requeue of timed-out work', () => {
     expect(f.calls[1].prompt).toMatch(/output was unusable/);
   });
 
-  it('with no admit gate, salvage and requeue are skipped (fail-closed) but the partial is still reported', async () => {
+  it('with the unsafeNoAdmit opt-out, salvage and requeue are still skipped (fail-closed) but the partial is still reported', async () => {
     const f = fakeRunner(() => timedOut('partial', 'n'));
-    const pool = new WorkerPool({ deps: { run: f.run, detect: detectAll(['claude']) } });
+    const pool = new WorkerPool({ unsafeNoAdmit: true, deps: { run: f.run, detect: detectAll(['claude']) } });
     const r = await pool.submit(task('t', { maxAttempts: 3 }));
     expect(r.outcome).toBe('timed_out');
     expect(r.output).toBe('partial');
