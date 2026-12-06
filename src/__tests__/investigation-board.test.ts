@@ -326,7 +326,10 @@ describe('investigation board: content gate seam', () => {
     const { board } = setup();
     await board.addHint({ by: op, text: 'original' });
     const view = await board.read(workerA);
-    view.nodes[0].label = 'tampered';
+    // Views are deep-frozen now, so tampering throws as well as not reaching the board.
+    expect(() => {
+      view.nodes[0].label = 'tampered';
+    }).toThrow(TypeError);
     expect((await board.read(workerA)).nodes[0].label).toBe('original');
   });
 });

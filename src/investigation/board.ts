@@ -32,7 +32,7 @@ import {
 } from './content-gate.js';
 import { BOARD_EVENT_VERSION, type BoardEvent, type BoardEventBody, type PrincipalRef } from './events.js';
 import { exportBoard, type BoardExportFormat } from './export.js';
-import { ContentGateFailure, DEFAULT_CONTENT_GATE_TIMEOUT_MS, callGate, checkReadVerdictShape, checkWriteVerdict } from './gate-call.js';
+import { ContentGateFailure, DEFAULT_CONTENT_GATE_TIMEOUT_MS, callGate, checkReadVerdictShape, checkReadView, checkWriteVerdict } from './gate-call.js';
 import { ARCHETYPE_FIELD, FINDING_REF_FIELD, FieldError, ID_FIELD, TOOL_FIELD, canonicalIntentTarget, checkField } from './fields.js';
 import { InvestigationGraph, MAX_HINT_LENGTH } from './index.js';
 import { LeaseError, LeaseTable, type Clock, type Lease } from './lease.js';
@@ -459,13 +459,16 @@ export class InvestigationBoard {
       this.reapLocked();
       return this.snapshot();
     });
-    const verdict = await this.gated(async () =>
-      checkReadVerdictShape(await this.content.inspectRead({ sink: 'llm_context', missionId: this.missionId, reader: by.id, principal: ref(by), view })),
-    );
+    // The gate gets its own copy; its verdict is checked against `view`.
+    const offered = structuredClone(view);
+    const verdict = await this.gated(async () => {
+      const shape = checkReadVerdictShape(await this.content.inspectRead({ sink: 'llm_context', missionId: this.missionId, reader: by.id, principal: ref(by), view: offered }));
+      return shape.action === 'allow' ? { action: 'allow' as const, view: checkReadView(view, shape.view) } : shape;
+    });
     if (verdict.action !== 'allow') {
       throw new BoardError('content_rejected', `board read refused: ${verdict.reason}`);
     }
-    return verdict.view as BoardView;
+    return verdict.view;
   }
 
   /** Exports the graph as `by` may see it. Goes through read(), so the content gate applies. */
