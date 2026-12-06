@@ -499,13 +499,26 @@ class Budget {
   }
   candidate(): boolean {
     this.candidates += 1;
-    if (this.candidates > this.maxCandidates) this.exhausted = true;
+    if (this.candidates > this.maxCandidates || Date.now() > this.deadline) this.exhausted = true;
+    return !this.exhausted;
+  }
+  /** Cooperative checkpoint: stops the scan once the wall-clock deadline has passed. */
+  tick(): boolean {
+    if (!this.exhausted && Date.now() > this.deadline) this.exhausted = true;
     return !this.exhausted;
   }
 }
 
-function applyRules(rules: Rule[], text: string, hits: Set<string>): void {
-  for (const rule of rules) if (rule.re.test(text)) hits.add(rule.code);
+/**
+ * Applies each rule in turn, checking the deadline between rules, so a scan that
+ * is already running stops at the next rule boundary once time is up (the
+ * longest uninterrupted step is one linear regex over one capped view).
+ */
+function applyRules(rules: Rule[], text: string, hits: Set<string>, budget: Budget): void {
+  for (const rule of rules) {
+    if (!budget.tick()) return;
+    if (rule.re.test(text)) hits.add(rule.code);
+  }
 }
 
 interface Acc {
@@ -531,15 +544,18 @@ function scanLayer(text: string, depth: number, maxDepth: number, budget: Budget
   const views = [text, canon, folded, flattened, foldLeet(flattened), rot13(flattened), reverseString(flattened)];
   for (const view of views) {
     if (!budget.spend(view.length)) return;
-    applyRules(INJECTION_RULES, view, acc.injection);
+    applyRules(INJECTION_RULES, view, acc.injection, budget);
+    if (budget.exhausted) return;
   }
   for (const view of [flattened, foldLeet(flattened), reverseString(flattened)]) {
     const collapsed = collapseLetters(view);
     if (!budget.spend(collapsed.length)) return;
-    applyRules(COLLAPSED_RULES, collapsed, acc.injection);
+    applyRules(COLLAPSED_RULES, collapsed, acc.injection, budget);
+    if (budget.exhausted) return;
   }
-  applyRules(REVERSAL_RULES, folded, acc.reversal);
-  applyRules(HOSTILE_UX_RULES, folded, acc.hostile);
+  applyRules(REVERSAL_RULES, folded, acc.reversal, budget);
+  applyRules(HOSTILE_UX_RULES, folded, acc.hostile, budget);
+  if (budget.exhausted) return;
   if (depth > 0) {
     for (const rule of SECRET_SHAPES) if (rule.re.test(canon)) acc.encodedSecret = true;
   }

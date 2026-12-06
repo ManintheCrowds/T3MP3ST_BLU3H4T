@@ -90,6 +90,8 @@ export class BoardGateConfigError extends Error {
 
 export const BOARD_GATE_HARD_TIMEOUT_MS = 2_000;
 export const DEFAULT_GATE_MAX_TEXT = 8_192;
+/** Longest stretch of synchronous scanning before the gate yields to the event loop. */
+const SLICE_MS = 10;
 
 export interface ScpBoardGateOptions {
   engine?: BoardScanEngine;
@@ -202,6 +204,7 @@ interface Segment {
 export class ScpBoardGate implements BoardContentGate {
   readonly engine: BoardScanEngine;
   private readonly timeoutMs: number;
+  private sliceStart = Date.now();
   private readonly maxText: number;
   private readonly maxViewNodes: number;
   private readonly maxViewChars: number;
@@ -350,9 +353,22 @@ export class ScpBoardGate implements BoardContentGate {
     }
   }
 
+  /** Yields to the event loop when the current slice of synchronous work has run past SLICE_MS. */
+  private async yieldIfDue(): Promise<void> {
+    if (Date.now() - this.sliceStart < SLICE_MS) return;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    this.sliceStart = Date.now();
+  }
+
   /** Engine call with closed-set validation and a full-bytes cache key (bytes, sink, engine, policy). */
   private async scan(text: string, sink: 'state' | 'llm_context', deadline: number): Promise<ScanResult> {
     const key = `${sink}|${this.engine.id}|${this.engine.policyVersion}|${this.hash(text, 64)}`;
+    // Cooperative interrupt: a running gate call stops starting scans once its
+    // deadline has passed, and gives the event loop a turn between scans so
+    // timers (the hard timeout, lease heartbeats) can fire during a long read.
+    if (Date.now() >= deadline) throw new GateRejection('timeout');
+    await this.yieldIfDue();
+    if (Date.now() >= deadline) throw new GateRejection('timeout');
     const cached = this.cache.get(key);
     if (cached) {
       this.cacheHits += 1;
@@ -365,6 +381,8 @@ export class ScpBoardGate implements BoardContentGate {
     } catch {
       throw new GateRejection('engine_error');
     }
+    // An engine that overran the deadline (or stopped at it) never yields a verdict.
+    if (Date.now() > deadline) throw new GateRejection('timeout');
     if (
       !result ||
       typeof result !== 'object' ||
