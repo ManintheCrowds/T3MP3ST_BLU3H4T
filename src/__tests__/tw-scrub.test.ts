@@ -30,6 +30,15 @@ const SAMPLES: Record<string, { text: string; secret: RegExp }> = {
   slackWebhook: { text: j('https://hooks.slack.com', '/services/T000/B000/XXXXXXXXXXXXXXXX'), secret: /XXXXXXXXXXXXXXXX/ },
   bearer: { text: 'Authorization: Bearer abcdefgh12345678', secret: /abcdefgh12345678/ },
   keyEq: { text: j('api_key', '=', API_KEY_VALUE), secret: esc(API_KEY_VALUE) },
+  googleKey: { text: j('key is AI', 'zaSyA1234567890abcdefghijklmnopqrstuv end'), secret: /zaSyA1234567890/ },
+  gitlabPat: { text: j('tok gl', 'pat-abcdefghij0123456789 end'), secret: /abcdefghij0123456789/ },
+  npmToken: { text: j('tok npm', '_abcdefghijklmnopqrstuvwxyz0123456789 end'), secret: /abcdefghijklmnopqrstuvwxyz0123456789/ },
+  doToken: { text: j('tok do', 'p_v1_', '0123456789abcdef'.repeat(4), ' end'), secret: /0123456789abcdef0123/ },
+  googleOauth: { text: j('tok ya', '29.a0AbCdEfGhIjKlMnOpQrStUvWxYz0123456789 end'), secret: /a0AbCdEfGhIjKl/ },
+  bareAwsSecret: { text: j('secret wJalrXUtnFEMI/K7MDENG/', 'bPxRfiCYEXAMPLEKEY', ' end'), secret: /wJalrXUtnFEMI/ },
+  authToken: { text: 'Authorization: Token abcdef0123456789zz', secret: /abcdef0123456789zz/ },
+  cookie: { text: 'GET / HTTP/1.1\nCookie: session=PLACEHOLDERsession; theme=dark\nHost: a', secret: /PLACEHOLDERsession/ },
+  setCookie: { text: 'Set-Cookie: sid=PLACEHOLDERsid; Path=/; HttpOnly', secret: /PLACEHOLDERsid/ },
   hex40: { text: 'value 0123456789abcdef0123456789abcdef01234567', secret: /0123456789abcdef0123/ },
 };
 
@@ -49,6 +58,8 @@ describe('scrub coverage (TW #10 L2)', () => {
     expect(scrubNotes(plain)).toBe(plain);
     expect(m.scrubText(plain)).toBe(plain);
     expect(scrubNotes(SAMPLES.quotedJson.text)).toContain('"file": "lib/a.js"');
+    // the 40-character shape needs upper, lower and a digit: a plain identifier or a 40-hex git sha is not mistaken for it
+    for (const t of ['someVeryLongIdentifierWithoutDigitsAtAllxx', 'src/agent/local-agents/aaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'Host: example.invalid', 'cookies are mentioned here']) expect(scrubNotes(t), t).toBe(t);
   });
 
   it('the two copies agree on every sample', async () => {
@@ -59,7 +70,7 @@ describe('scrub coverage (TW #10 L2)', () => {
 
 describe('scrub cost is linear (Auditor #10 r2 M-1)', () => {
   // runs of separator-heavy or keyword-heavy text that made the widened label regex quadratic
-  const UNITS = ['a-', 'key', 'key-', 'eyJ-', 'eyJ', 'a.', 'a_', 'a:', 'Bearer ', 'secret ', 'xox-', 'sk-', 'http://a:', ' ', 'key=', '0123456789abcdef', '-----BEGIN -----'];
+  const UNITS = ['a-', 'key', 'key-', 'eyJ-', 'eyJ', 'a.', 'a_', 'a:', 'Bearer ', 'secret ', 'xox-', 'sk-', 'http://a:', ' ', 'key=', '0123456789abcdef', '-----BEGIN -----', 'AIza', 'glpat-', 'npm_', 'ya29.', 'Cookie: ', 'Authorization: Token ', 'aA0', 'aA0+'];
   const run = (u: string, n: number): string => u.repeat(Math.ceil(n / u.length)).slice(0, n);
   const best = (f: () => unknown): number => {
     let b = Infinity;

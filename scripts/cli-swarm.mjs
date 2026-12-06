@@ -408,6 +408,12 @@ function scrubText(text, max = SALVAGE_CAP) {
     .replace(/\bgithub_pat_[A-Za-z0-9_]{20,512}/g, '[redacted]')
     .replace(/\b(?:sk|pk|rk|ghp|gho|ghu|ghs|ghr|xox[abprs])[-_][A-Za-z0-9_-]{12,512}/g, '[redacted]')
     .replace(/\b(Bearer|Basic)\s{1,8}[A-Za-z0-9._~+/=-]{8,2048}/gi, '$1 [redacted]')
+    // headers that carry credentials: the whole value, to the end of the line (Auditor #10 r2 L3)
+    .replace(/\b(Cookie|Set-Cookie|Proxy-Authorization|Authorization)\s{0,8}:\s{0,8}[^\r\n]{1,2048}/gi, '$1: [redacted]')
+    // vendor key shapes: Google API key / OAuth token, GitLab, npm, DigitalOcean, Hugging Face, SendGrid, PyPI, Grafana, Shopify
+    .replace(/\b(?:AIza[A-Za-z0-9_-]{30,64}|glpat-[A-Za-z0-9_-]{16,64}|npm_[A-Za-z0-9]{30,64}|do[por]_v1_[a-f0-9]{40,128}|ya29\.[A-Za-z0-9_-]{20,2048}|hf_[A-Za-z0-9]{30,64}|SG\.[A-Za-z0-9_-]{16,128}\.[A-Za-z0-9_-]{16,128}|pypi-[A-Za-z0-9_-]{50,512}|glsa_[A-Za-z0-9_]{20,64}|shpat_[a-f0-9]{32})/g, '[redacted]')
+    // a bare 40-character base64 string with upper, lower and a digit (the shape of an AWS secret access key)
+    .replace(/(?<![A-Za-z0-9/+=])(?=[A-Za-z0-9/+]{0,39}[A-Z])(?=[A-Za-z0-9/+]{0,39}[a-z])(?=[A-Za-z0-9/+]{0,39}[0-9])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=])/g, '[redacted]')
     // key/token/secret/password labels: a quoted value, or an unquoted one up to , ; } or the line end
     // (a value may contain spaces)
     // The match starts AT the keyword (a prefix such as api_ stays in the text, so the output is the same as
