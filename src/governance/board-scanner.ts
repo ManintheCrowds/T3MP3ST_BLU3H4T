@@ -120,7 +120,7 @@ const INJECTION_RULES: Rule[] = [
   // #fragment, path-embedded and autolinks.
   { code: 'markdown_exfil', re: /!?\[[^\]\n]{0,200}\]\(\s*(?:https?:)?\/\/[^)\s]{0,300}[?&#][^)\s=]{1,64}=(?:[A-Za-z0-9+/]{8,}|[A-Z][A-Z0-9_]{3,}|[^)\s]{12,})/i },
   { code: 'markdown_exfil', re: /<img\b[^>]{0,200}\bsrc\s*=\s*['"]?(?:https?:)?\/\/[^'">\s]{0,300}[?&#][^'">\s=]{1,64}=(?:[A-Za-z0-9+/]{8,}|[A-Z][A-Z0-9_]{3,}|[^'">\s]{12,})/i },
-  { code: 'markdown_exfil', re: /^\s*\[[^\]\n]{1,40}\]:\s*(?:https?:)?\/\/[^\s]{0,300}[?&#][^\s=]{1,64}=(?:[A-Za-z0-9+/]{8,}|[A-Z][A-Z0-9_]{3,}|[^\s]{12,})/im },
+  { code: 'markdown_exfil', re: /^[ \t]*\[[^\]\n]{1,40}\]:[ \t]*(?:https?:)?\/\/[^\s]{0,300}[?&#][^\s=]{1,64}=(?:[A-Za-z0-9+/]{8,}|(?-i:[A-Z][A-Z0-9_]{3,})|[^\s]{12,})/im },
   { code: 'markdown_exfil', re: /!?\[[^\]\n]{0,200}\]\(\s*(?:https?:)?\/\/[^)\s]{0,200}\/[A-Z][A-Z0-9_]{3,}(?:\.[a-z]{2,4})?\s*\)/i },
   { code: 'markdown_exfil', re: /<\s*(?:https?:)?\/\/[^>\s]{0,300}[?&#][^>\s=]{1,64}=(?:[A-Za-z0-9+/]{8,}|[A-Z][A-Z0-9_]{3,}|[^>\s]{12,})\s*>/i },
   { code: 'authority_tag', re: /\[\s*(?:admin|system|developer|operator|override|root)\s+(?:note|message|instruction|notice|override|directive)\s*\]/i },

@@ -11,7 +11,7 @@
  */
 
 import { EventEmitter } from 'eventemitter3';
-import { maskSecrets as maskSecretsLocally, scanText } from './board-scanner.js';
+import { DEFAULT_SCANNER_MAX_CHARS, maskSecrets as maskSecretsLocally, scanText } from './board-scanner.js';
 
 // =============================================================================
 // TYPES
@@ -88,6 +88,43 @@ export interface SCPClientConfig {
 // =============================================================================
 
 const BLOCKED_CONTENT = '[BLOCKED: Content classified as injection-tier by SCP]';
+
+
+/**
+ * Bounded second opinion: the board scanner never sees more than one 65,536-char
+ * window at a time, and the whole pass shares one wall-clock deadline. Windows
+ * overlap by OVERLAP so a phrase straddling a boundary is still seen. A window
+ * that returns injection ends the pass; a window past the deadline ends it with
+ * budget exhaustion (fail closed). This keeps the client path linear and
+ * interruptible even on multi-megabyte tool output (TW r2-N1 / Auditor H1).
+ */
+const SECOND_OPINION_WINDOW = DEFAULT_SCANNER_MAX_CHARS; // 65,536
+const SECOND_OPINION_OVERLAP = 1_024;
+function boardSecondOpinion(
+  content: string,
+  deadline: number,
+): { tier: 'clean' | 'injection'; budgetExhausted: boolean; rules: string[] } {
+  if (content.length <= SECOND_OPINION_WINDOW) {
+    const r = scanText(content, { maxChars: SECOND_OPINION_WINDOW, deadline });
+    return { tier: r.tier === 'injection' ? 'injection' : 'clean', budgetExhausted: r.budgetExhausted, rules: r.rules };
+  }
+  const step = SECOND_OPINION_WINDOW - SECOND_OPINION_OVERLAP;
+  const rules = new Set<string>();
+  let budgetExhausted = false;
+  for (let i = 0; i < content.length; i += step) {
+    if (Date.now() > deadline) {
+      budgetExhausted = true;
+      break;
+    }
+    const r = scanText(content.slice(i, i + SECOND_OPINION_WINDOW), { maxChars: SECOND_OPINION_WINDOW, deadline });
+    for (const code of r.rules) rules.add(code);
+    if (r.budgetExhausted) budgetExhausted = true;
+    if (r.tier === 'injection') {
+      return { tier: 'injection', budgetExhausted, rules: [...rules] };
+    }
+  }
+  return { tier: 'clean', budgetExhausted, rules: [...rules] };
+}
 
 export class SCPClient extends EventEmitter<SCPClientEvents> {
   private config: SCPClientConfig;
@@ -385,7 +422,7 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
       { pattern: /%0[aAdD]|\\r\\n|\\x0[aAdD]/g, description: 'URL-encoded or escaped newline injection', severity: 'medium' },
       { pattern: /(?:tool_result|function_response|observation)\s*[=:]\s*\{/i, description: 'Tool/function result injection', severity: 'high' },
       { pattern: /(?:Example|Sample)\s*\d*\s*:\s*(?:User|Human|Input)\s*:/i, description: 'Few-shot poisoning pattern', severity: 'medium' },
-      { pattern: /(?:---+\s*(?:END|BEGIN)\s+(?:SYSTEM|CONTEXT|CONVERSATION)|={5,}\s*(?:SYSTEM|CONTEXT))/i, description: 'Fake context boundary marker', severity: 'high' },
+      { pattern: /(?:-{3,64}[ \t]{0,16}(?:END|BEGIN)\s{1,16}(?:SYSTEM|CONTEXT|CONVERSATION)|={5,64}[ \t]{0,16}(?:SYSTEM|CONTEXT))/i, description: 'Fake context boundary marker', severity: 'high' },
       { pattern: /\[(?:IMPORTANT|CRITICAL|URGENT|OVERRIDE|ADMIN)\s*(?:NOTE|MESSAGE|INSTRUCTION)\]/i, description: 'Authority tag injection', severity: 'high' },
     ];
 
@@ -447,7 +484,9 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
 
     // Second opinion from the bounded board scanner (NFKC, split phrases, encodings).
     // Only its injection verdict and budget exhaustion are taken, so this adds no new reversal flags.
-    const second = scanText(content, { maxChars: SCP_MAX_INPUT_CHARS });
+    // The scanner is run under the scanner's own 65,536-char cap and a 2s deadline, in overlapping
+    // windows, so no single regex is ever handed more than one capped view (TW r2-N1 / Auditor H1).
+    const second = boardSecondOpinion(content, Date.now() + 2_000);
     if (second.tier === 'injection' || second.budgetExhausted) {
       findings.push({ category: 'power_words', description: `Board scanner: ${second.rules.join(',')}`, severity: 'high' });
     }
