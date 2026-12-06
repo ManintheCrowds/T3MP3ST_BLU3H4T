@@ -42,7 +42,8 @@ export interface EvidenceVaultEvents {
   'finding:updated': Finding;
   'finding:verified': Finding;
   'finding:gate-blocked': Finding;
-  'finding:scp_blocked': { finding: Finding; tier: string };
+  // Only identifiers and a length leave on a block, never the blocked text itself (TW L2).
+  'finding:scp_blocked': { id: string; tier: string; length: number };
   'evidence:scp_blocked': { findingId: string; tier: string; contentLength: number };
   'credential:scp_blocked': { credentialId: string; tier: string };
   'credential:added': Credential;
@@ -177,7 +178,7 @@ export class EvidenceVault extends EventEmitter<EvidenceVaultEvents> {
     }
 
     if (!(await this.gateFindingText(finding))) {
-      this.emit('finding:scp_blocked', { finding, tier: 'injection' });
+      this.emit('finding:scp_blocked', { id: finding.id ?? '', tier: 'injection', length: (finding.description ?? '').length });
       return undefined;
     }
 
@@ -201,7 +202,7 @@ export class EvidenceVault extends EventEmitter<EvidenceVaultEvents> {
       }
     }
     if (!(await this.gateFindingText(picked))) {
-      this.emit('finding:scp_blocked', { finding, tier: 'injection' });
+      this.emit('finding:scp_blocked', { id: finding.id ?? '', tier: 'injection', length: (finding.description ?? '').length });
       return undefined;
     }
     Object.assign(finding, picked);
