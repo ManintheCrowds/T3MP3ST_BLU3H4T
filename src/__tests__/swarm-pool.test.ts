@@ -24,6 +24,7 @@ for a in "$@"; do
   prev="$a"; last="$a"
 done
 reply() { if [ -n "$out" ]; then printf '%s' "$1" > "$out"; else printf '%s' "$1"; fi; }
+if [ -n "$FAKE_ENVDUMP" ]; then env > "$FAKE_ENVDUMP"; fi
 case "$last" in
   *"A specialist run on this repository was stopped"*) reply "$FAKE_CONCLUDE"; exit 0 ;;
   *"SKEPTICAL senior security reviewer"*) reply '{"verdict":"SURVIVES","reason":"fake","guard_found":null}'; exit 0 ;;
@@ -56,11 +57,13 @@ describe.skipIf(!posix)('cli-swarm worker pool with a fake codex', () => {
 
   const finding = (code: string) => JSON.stringify([{ title: 'eval of input', file: 'lib/a.js', line: 2, cwe: 'CWE-95', vuln_class: 'injection', severity: 'high', confidence: 'high', summary: 's', reachability: 'userInput -> eval', exact_code: code, status: 'confirmed' }]);
 
+  const FAKE_VARS = 'FAKE_INJECTION,FAKE_INJECTION_REPLY,FAKE_CONCLUDE,FAKE_RL,FAKE_ENVDUMP';
   function swarm(env: Record<string, string>, extra: string[] = []) {
     const outDir = join(root, `out-${Math.random().toString(36).slice(2)}`);
     const r = spawnSync(process.execPath, [SCRIPT, '--repo', repo, '--rounds', '1', '--lenses', 'injection,crypto-secrets', '--triage', 'false',
       '--task-timeout-min', '0.02', '--salvage-timeout-min', '0.1', '--out-dir', outDir, ...extra],
-    { env: { ...process.env, PATH: `${bin}:${savedPath}`, ...env }, encoding: 'utf8', timeout: 60000 });
+    // the child env is an allow-list (TW #10 M3): the fake's control variables are opted in by name
+    { env: { ...process.env, PATH: `${bin}:${savedPath}`, T3MP3ST_AGENT_ENV_ALLOW: FAKE_VARS, ...env }, encoding: 'utf8', timeout: 60000 });
     const file = readdirSync(outDir)[0];
     const transcript = file ? JSON.parse(readFileSync(join(outDir, file), 'utf8')) : null;
     return { status: r.status, out: r.stdout + r.stderr, transcript };
@@ -124,6 +127,17 @@ describe.skipIf(!posix)('cli-swarm worker pool with a fake codex', () => {
     expect(r.transcript.open_leads).toHaveLength(1);
     expect(r.out).not.toMatch(/ERR_INVALID_ARG_VALUE/);
     expect([0, 5]).toContain(r.status);
+  });
+
+  it('codex runs with an allow-listed env: placeholder GITHUB_TOKEN, AWS and OpenAI keys never reach it (TW #10 M3)', () => {
+    const dump = join(root, 'env-dump.txt');
+    const r = swarm({ FAKE_INJECTION: 'json', FAKE_INJECTION_REPLY: '[]', FAKE_ENVDUMP: dump,
+      GITHUB_TOKEN: 'PLACEHOLDER-gh-token', AWS_SECRET_ACCESS_KEY: 'PLACEHOLDER-aws-secret', OPENAI_API_KEY: 'PLACEHOLDER-openai-key' });
+    expect(r.transcript).not.toBeNull();
+    const env = readFileSync(dump, 'utf8');
+    expect(env).not.toMatch(/GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|PLACEHOLDER-/);
+    expect(env).toMatch(/^PATH=/m);
+    expect(env).toMatch(/^HOME=/m);
   });
 
   it('a normal run is unchanged: no salvage, a real finding, exit 0', () => {

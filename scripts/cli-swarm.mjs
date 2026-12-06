@@ -156,20 +156,50 @@ function codexArgs(outFile, prompt, model) {
   return args;
 }
 
-// ── async codex runner (parallel-safe: unique out-file per call) ──
+// ── the child env: an ALLOW-list, never a copy of ours. GITHUB_TOKEN, cloud keys and provider keys stay
+// behind; codex authenticates with its own login under HOME. Extra names: T3MP3ST_AGENT_ENV_ALLOW
+// (comma-separated), never a provider key. cwd stays the target repo (the specialist has to read it),
+// inside codex's read-only sandbox.
+const AGENT_ENV_ALLOW = new Set([
+  'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LANGUAGE', 'TERM', 'TZ', 'TMPDIR', 'TEMP', 'TMP',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'no_proxy', 'all_proxy',
+  'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS', 'REQUESTS_CA_BUNDLE', 'CODEX_HOME',
+  'USERPROFILE', 'SYSTEMROOT', 'SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'APPDATA', 'LOCALAPPDATA',
+]);
+const PROVIDER_KEYS = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL',
+  'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_API_BASE', 'OPENAI_ORGANIZATION', 'OPENROUTER_API_KEY'];
+function childEnv(src = process.env) {
+  const extra = new Set(String(src.T3MP3ST_AGENT_ENV_ALLOW || '').split(',').map((v) => v.trim())
+    .filter((v) => /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(v) && !PROVIDER_KEYS.includes(v)));
+  const env = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (v === undefined) continue;
+    if (AGENT_ENV_ALLOW.has(k) || k.startsWith('LC_') || extra.has(k)) env[k] = v;
+  }
+  for (const k of PROVIDER_KEYS) delete env[k];
+  return env;
+}
+
+// ── async codex runner (parallel-safe: a private out-dir per call) ──
 let _runSeq = 0;
 function runCodexAsync(repo, prompt, { model, label, timeoutMs = 10 * 60 * 1000 } = {}) {
   return new Promise((resolve) => {
-    const outFile = path.join(os.tmpdir(), `cli-swarm-${process.pid}-${++_runSeq}.txt`);
+    let outDir;
+    try { outDir = fs.mkdtempSync(path.join(os.tmpdir(), `cli-swarm-${process.pid}-${++_runSeq}-`)); } catch (e) {
+      return resolve({ ok: false, text: '', error: `spawn failed (${e?.code || 'error'})`, label });
+    }
+    const rmOut = () => { try { fs.rmSync(outDir, { recursive: true, force: true }); } catch {} };
+    const outFile = path.join(outDir, 'last.txt');
     const args = codexArgs(outFile, prompt, model);
     // stdin:'ignore' is critical — an open stdin pipe makes `codex exec` wait on an
     // EOF that never arrives and hang to the timeout. spawnSync closes stdin for us;
     // async spawn does not, so we must.
     let child;
     try {
-      child = spawn('codex', args, { cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] });
+      child = spawn('codex', args, { cwd: repo, env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (e) {
       // e.g. ERR_INVALID_ARG_VALUE: settle as a lost call, never crash the run
+      rmOut();
       return resolve({ ok: false, text: '', error: `spawn failed (${e?.code || 'error'})`, label });
     }
     let stdout = '', stderr = '';
@@ -177,11 +207,12 @@ function runCodexAsync(repo, prompt, { model, label, timeoutMs = 10 * 60 * 1000 
     const timer = setTimeout(() => { killed = true; try { child.kill('SIGKILL'); } catch {} }, timeoutMs);
     child.stdout.on('data', (d) => { stdout += d.toString(); });
     child.stderr.on('data', (d) => { stderr += d.toString(); });
-    child.on('error', (e) => { clearTimeout(timer); resolve({ ok: false, text: '', error: e.message, label }); });
+    child.on('error', (e) => { clearTimeout(timer); rmOut(); resolve({ ok: false, text: '', error: e.message, label }); });
     child.on('close', () => {
       clearTimeout(timer);
       let last = '';
-      try { if (fs.existsSync(outFile)) { last = fs.readFileSync(outFile, 'utf8'); fs.unlinkSync(outFile); } } catch {}
+      try { if (fs.existsSync(outFile)) last = fs.readFileSync(outFile, 'utf8'); } catch {}
+      rmOut();
       if (killed) return resolve({ ok: false, text: last || stdout, error: 'timeout', stderr: stderr.slice(-400), label });
       const out = last || stdout || '';
       // a rate-limited / quota-exhausted backend returns an error string, not findings.
@@ -460,6 +491,9 @@ async function selfTest() {
     const r = await runWithSalvage({ run: m.run, parse, prompt: 'P', label: 'l', timeoutMs: 1, salvageTimeoutMs: 1 });
     ok('M6: a runner that throws is a lost call (ok:false), not an exception', !r.ok && /spawn failed \(ERR_INVALID_ARG_VALUE\)/.test(r.error)); }
   ok('M6: codexArgs drops NUL and other C0 controls from the prompt', !codexArgs('/tmp/o', 'a\u0000b\u0007c\nd').some((x) => /[\u0000\u0007]/.test(x)) && codexArgs('/tmp/o', 'a\u0000b').at(-1) === 'ab');
+  { const e = childEnv({ PATH: '/bin', HOME: '/h', LC_ALL: 'C', GITHUB_TOKEN: 'PLACEHOLDER-gh', AWS_SECRET_ACCESS_KEY: 'PLACEHOLDER-aws', OPENAI_API_KEY: 'PLACEHOLDER-oa', FAKE_X: '1', T3MP3ST_AGENT_ENV_ALLOW: 'FAKE_X,OPENAI_API_KEY' });
+    ok('M3: child env is an allow-list (no GITHUB_TOKEN / AWS / provider keys; PATH, HOME, LC_* and opted-in names kept)', !('GITHUB_TOKEN' in e) && !('AWS_SECRET_ACCESS_KEY' in e) && !('OPENAI_API_KEY' in e) && e.PATH === '/bin' && e.HOME === '/h' && e.LC_ALL === 'C' && e.FAKE_X === '1'); }
+  ok('M3: codexArgs keeps the read-only sandbox and approval never', (() => { const a = codexArgs('/tmp/o', 'p'); return a[a.indexOf('--sandbox') + 1] === 'read-only' && a.includes('approval_policy="never"') && !a.some((x) => /danger|bypass|full-auto|yolo/.test(x)); })());
   ok('scrub: credential shapes are redacted and only the tail is kept', (() => { const t = scrubText('Authorization: Bearer abcdef1234567890 sk-PLACEHOLDER000000000 api_key=PLACEHOLDER ' + 'z'.repeat(20)); return !/abcdef1234567890|sk-PLACEHOLDER|=PLACEHOLDER/.test(t) && t.includes('[redacted]') && scrubText('a'.repeat(50) + 'END', 10).length === 10; })());
 
   // ── salvaged claims must quote real code ──
@@ -717,4 +751,4 @@ function extractObjects(text) {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) main();
 
-export { LENSES, makeFence, verdictExitCode, codexArgs, pool, runWithSalvage, concludePrompt, continuationPrompt, quoteInRepo, scrubText, lensPriority, vetPriority, specialistPrompt, skepticPrompt, triagePrompt, triagePass, renderBoard, dedupKey, extractObjects, inScope, isRateLimited };
+export { LENSES, childEnv, makeFence, verdictExitCode, codexArgs, pool, runWithSalvage, concludePrompt, continuationPrompt, quoteInRepo, scrubText, lensPriority, vetPriority, specialistPrompt, skepticPrompt, triagePrompt, triagePass, renderBoard, dedupKey, extractObjects, inScope, isRateLimited };
