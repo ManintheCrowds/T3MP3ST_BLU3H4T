@@ -19,8 +19,18 @@ export class ContentGateFailure extends Error {
   }
 }
 
-/** Runs `fn` with a deadline. A throw or a timeout becomes ContentGateFailure. */
+/**
+ * Runs `fn` with a deadline. A throw or a timeout becomes ContentGateFailure.
+ *
+ * The deadline is a timer, and a timer cannot fire while a gate blocks the
+ * event loop, so a gate that computes synchronously would otherwise finish
+ * "in time" however long it took. The elapsed monotonic time is therefore
+ * checked as well: an answer that arrives after the deadline is discarded.
+ * That does not free the event loop (nothing in-process can); gates should
+ * be asynchronous, and heavy scanning belongs in another process.
+ */
 export async function callGate<T>(fn: () => Promise<T>, timeoutMs: number): Promise<T> {
+  const started = performance.now();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new ContentGateFailure('timeout')), timeoutMs);
@@ -34,7 +44,9 @@ export async function callGate<T>(fn: () => Promise<T>, timeoutMs: number): Prom
         throw err instanceof ContentGateFailure ? err : new ContentGateFailure('threw');
       }
     })();
-    return await Promise.race([call, deadline]);
+    const result = await Promise.race([call, deadline]);
+    if (performance.now() - started > timeoutMs) throw new ContentGateFailure('timeout');
+    return result;
   } finally {
     if (timer) clearTimeout(timer);
   }
