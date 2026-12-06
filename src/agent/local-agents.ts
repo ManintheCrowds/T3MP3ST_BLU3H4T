@@ -740,6 +740,8 @@ interface PoolEntry {
   lastSalvage?: SalvageReport;
   /** set once the caller's promise has been resolved; a settled entry never runs again */
   settled?: boolean;
+  /** set by drain() while the entry is running: it may finish, but gets no salvage or requeue spawn */
+  stopped?: string;
 }
 
 const POOL_MAX_ATTEMPTS = 5;
@@ -762,6 +764,7 @@ export class WorkerPool {
   protected readonly sched = new Map<LocalAgentId, { priority: number; maxRunning: number }>();
 
   protected pending: PoolEntry[] = [];
+  protected readonly active = new Set<PoolEntry>();
   protected running = 0;
   protected readonly agentRunning = new Map<LocalAgentId, number>();
   protected readonly failStreak = new Map<LocalAgentId, number>();
@@ -843,8 +846,12 @@ export class WorkerPool {
     return Promise.all(tasks.map((t) => this.submit(t)));
   }
 
-  /** Cancel every task that has not started yet. Running tasks finish (or time out) normally. */
+  /**
+   * Cancel every task that has not started yet. Running tasks finish (or time out) normally, but are
+   * marked stopped: they get no salvage pass and no requeue, so drain() means no new spawns for them.
+   */
   drain(reason = 'drained'): number {
+    for (const e of this.active) e.stopped = reason;
     const cancelled = this.pending;
     this.pending = [];
     for (const e of cancelled) {
@@ -919,12 +926,14 @@ export class WorkerPool {
       if (pick === null) continue; // its agent is busy — let lower-priority runnable work go
       this.pending = this.pending.filter((e) => e !== entry);
       this.running++;
+      this.active.add(entry);
       this.agentRunning.set(pick, (this.agentRunning.get(pick) ?? 0) + 1);
       void this.execute(entry, pick).catch(() => {
         // last line of defence: an unexpected throw settles the task instead of hanging submit()
         this.pending = this.pending.filter((e) => e !== entry);
         this.finish(entry, { outcome: 'failed', agent: pick, output: '', error: 'internal pool error' });
       }).finally(() => {
+        this.active.delete(entry);
         this.running--;
         this.agentRunning.set(pick, (this.agentRunning.get(pick) ?? 1) - 1);
         this.pump();
@@ -1004,6 +1013,10 @@ export class WorkerPool {
       this.finish(entry, { outcome: 'rejected', agent, output: '', reason: decision.reason, salvage: entry.lastSalvage });
       return;
     }
+    if (entry.stopped) { // drained while admit was deciding: no spawn after a drain
+      this.finish(entry, { outcome: 'cancelled', agent, output: '', reason: entry.stopped, salvage: entry.lastSalvage });
+      return;
+    }
     // the spawn must be exactly what admit approved
     if (spawnDigest(agent, task.model, stage, prompt) !== decision.digest) {
       this.finish(entry, { outcome: 'rejected', agent, output: '', reason: 'spawn does not match the approved prompt digest', salvage: entry.lastSalvage });
@@ -1063,7 +1076,7 @@ export class WorkerPool {
 
   /** A requeue is a fresh spawn, so it is only offered when an admit gate exists to re-check it. */
   protected canRequeue(entry: PoolEntry): boolean {
-    return !!this.admit && entry.attempt < this.taskAttempts(entry.task);
+    return !entry.stopped && !!this.admit && entry.attempt < this.taskAttempts(entry.task);
   }
 
   protected continuationPrompt(task: Readonly<PoolTask>, partial: string, notes: string, kind: SalvageContext['kind']): string {
@@ -1086,6 +1099,7 @@ export class WorkerPool {
     const partial = partialRaw.trim();
     const notes = notesRaw.trim();
     const report: SalvageReport = { partial, notes, usable: false };
+    if (entry.stopped) { report.skipped = `pool drained: ${entry.stopped}`; return report; }
     if (!this.admit) { report.skipped = 'no admit gate configured'; return report; }
     // salvage needs a real validator: "any non-empty reply" is not a usable-output test
     const validate = task.validate;
@@ -1101,6 +1115,7 @@ export class WorkerPool {
     try { prompt = String((this.salvageOpts.buildPrompt ?? defaultConcludePrompt)(ctx)); } catch { report.skipped = 'conclude prompt could not be built'; return report; }
     const decision = await this.admitSpawn(task, agent, entry.attempt, 'salvage', prompt);
     if (!decision.allow) { report.skipped = `salvage not admitted: ${decision.reason}`; return report; }
+    if (entry.stopped) { report.skipped = `pool drained: ${entry.stopped}`; return report; }
     if (spawnDigest(agent, task.model, 'salvage', prompt) !== decision.digest) { report.skipped = 'conclude prompt does not match the approved digest'; return report; }
     const t0 = Date.now();
     const r = await this.safeRun(agent, prompt, {

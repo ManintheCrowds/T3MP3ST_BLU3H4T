@@ -231,6 +231,48 @@ describe('WorkerPool — admit gate', () => {
   });
 });
 
+describe('WorkerPool — drain() means no new spawns, even for running tasks (TW #10 S5, Auditor L1)', () => {
+  const to: AgentRunResult = { ok: false, latencyMs: 1, output: 'partial', error: 'timed out', timedOut: true };
+
+  it('a task running when drain() is called gets no salvage and no requeue', async () => {
+    let n = 0;
+    const f = fakeRunner(async () => { n++; await sleep(60); return to; });
+    const pool = new WorkerPool({ admit: allowAll, maxAttempts: 5, deps: { run: f.run, detect: detectAll(['claude']) } });
+    const p = pool.submit(task('t', { validate: (s) => s.startsWith('[') }));
+    await sleep(20);
+    expect(pool.drain('operator stop')).toBe(0);
+    const r = await p;
+    expect(n).toBe(1);
+    expect(r.outcome).toBe('timed_out');
+    expect(r.salvage?.skipped).toMatch(/pool drained: operator stop/);
+  });
+
+  it('drain() during an in-flight salvage pass stops the requeues that would follow', async () => {
+    const f = fakeRunner(async (c) => { if (c.prompt.startsWith('p-')) return to; await sleep(60); return { ok: true, latencyMs: 1, output: 'still not json' }; });
+    const pool = new WorkerPool({ admit: allowAll, maxAttempts: 5, deps: { run: f.run, detect: detectAll(['claude']) } });
+    const p = pool.submit(task('t', { validate: (s) => s.startsWith('[') }));
+    await sleep(25); // the salvage spawn is running now
+    pool.drain('kill switch');
+    const r = await p;
+    expect(f.calls).toHaveLength(2); // run + the salvage already in flight; nothing after the drain
+    expect(r.outcome).toBe('timed_out');
+  });
+
+  it('drain() while admit is still deciding cancels the spawn', async () => {
+    const f = fakeRunner();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const pool = new WorkerPool({ admit: async () => { await gate; return { allow: true }; }, deps: { run: f.run, detect: detectAll(['claude']) } });
+    const p = pool.submit(task('t'));
+    await sleep(20);
+    pool.drain('stop');
+    release();
+    const r = await p;
+    expect(r.outcome).toBe('cancelled');
+    expect(f.calls).toHaveLength(0);
+  });
+});
+
 describe('WorkerPool — salvaged text is kept apart from clean output (TW #10 S9)', () => {
   const timedOut: AgentRunResult = { ok: false, latencyMs: 1, output: 'half an answer', error: 'timed out', timedOut: true };
   it('a salvaged result has an empty output and the recovered text in its own field', async () => {
