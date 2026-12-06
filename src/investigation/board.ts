@@ -214,6 +214,7 @@ export class InvestigationBoard {
   #store?: BoardStore;
   #unflushed: BoardEvent[] = [];
   #storeFailure?: Error;
+  #closed = false;
   readonly #ungated: boolean;
   readonly #gateTimeoutMs: number;
   readonly #gateMaxRounds: number;
@@ -516,6 +517,17 @@ export class InvestigationBoard {
     });
   }
 
+  /**
+   * Waits for pending writes, then releases the store (its writer lock).
+   * The board refuses writes afterwards.
+   */
+  async close(): Promise<void> {
+    await this.#exclusive(async () => {
+      this.#closed = true;
+      await this.#store?.close?.();
+    });
+  }
+
   /** Frees stale claims and a stale reason lock. Returns the intent ids reopened. */
   async reap(): Promise<string[]> {
     return this.#exclusive(() => this.#reapLocked());
@@ -695,6 +707,7 @@ export class InvestigationBoard {
    */
   #exclusive<T>(fn: () => T | Promise<T>): Promise<T> {
     const guarded = async (): Promise<T> => {
+      if (this.#closed) throw new BoardError('store_failed', 'board is closed');
       if (this.#storeFailure) {
         throw new BoardError('store_failed', 'board journal failed earlier', this.#storeFailure);
       }

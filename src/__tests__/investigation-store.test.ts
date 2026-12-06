@@ -6,6 +6,7 @@ import { BoardError, InvestigationBoard, type BoardOptions } from '../investigat
 import type { BoardEvent } from '../investigation/events.js';
 import { BoardStoreError, JsonlBoardStore, MemoryBoardStore, validateBoardEvent, type BoardStore } from '../investigation/store.js';
 import { allowAllGate } from './helpers/board-gates.js';
+import { restartStore } from './helpers/journal.js';
 import { BoardAuthority } from '../investigation/principals.js';
 
 const auth = new BoardAuthority();
@@ -52,7 +53,7 @@ async function populate(board: InvestigationBoard) {
 describe('board journal: JSONL store', () => {
   it('writes one validated JSON event per line with owner-only permissions', async () => {
     const file = journalPath();
-    const board = await InvestigationBoard.open(options(), new JsonlBoardStore(file));
+    const board = await InvestigationBoard.open(options(), (await restartStore(file)));
     await populate(board);
     const lines = readFileSync(file, 'utf8').trimEnd().split('\n');
     expect(lines.length).toBe(board.events().length);
@@ -62,11 +63,11 @@ describe('board journal: JSONL store', () => {
 
   it('rebuilds the same graph after a restart and reopens stale claims', async () => {
     const file = journalPath();
-    const first = await InvestigationBoard.open(options(), new JsonlBoardStore(file));
+    const first = await InvestigationBoard.open(options(), (await restartStore(file)));
     const { intent } = await populate(first);
     const before = await first.read(reader);
 
-    const second = await InvestigationBoard.open(options(), new JsonlBoardStore(file));
+    const second = await InvestigationBoard.open(options(), (await restartStore(file)));
     const after = await second.read(reader);
     expect(after.nodes).toEqual(before.nodes);
     expect(after.edges).toEqual(before.edges);
@@ -75,16 +76,16 @@ describe('board journal: JSONL store', () => {
     expect(second.events().at(-1)).toMatchObject({ type: 'leases_dropped_on_open', intentIds: [intent.id] });
     expect((await second.claimIntent({ intentId: intent.id, by: workerB })).ok).toBe(true);
 
-    const third = await InvestigationBoard.open(options(), new JsonlBoardStore(file));
+    const third = await InvestigationBoard.open(options(), (await restartStore(file)));
     expect(third.events().map((e) => e.seq)).toEqual(third.events().map((_, i) => i + 1));
   });
 
   it('keeps a concluded intent concluded across a restart', async () => {
     const file = journalPath();
-    const first = await InvestigationBoard.open(options(), new JsonlBoardStore(file));
+    const first = await InvestigationBoard.open(options(), (await restartStore(file)));
     const { intent } = await populate(first);
     await first.concludeIntent(intent.id, workerA);
-    const second = await InvestigationBoard.open(options(), new JsonlBoardStore(file));
+    const second = await InvestigationBoard.open(options(), (await restartStore(file)));
     expect((await second.read(reader)).intents[0].status).toBe('concluded');
     expect(second.events().some((e) => e.type === 'leases_dropped_on_open')).toBe(false);
   });
@@ -96,20 +97,20 @@ describe('board journal: JSONL store', () => {
 
   it('skips an unterminated final line left by a crash', async () => {
     const file = journalPath();
-    const board = await InvestigationBoard.open(options(), new JsonlBoardStore(file));
+    const board = await InvestigationBoard.open(options(), (await restartStore(file)));
     await board.addHint({ by: op, text: 'kept' });
     appendFileSync(file, '{"v":1,"seq":2,"at":"2026-12-06T12:00:00.000Z","missionId":"mission-1","type":"hint_ad');
-    const reopened = await InvestigationBoard.open(options(), new JsonlBoardStore(file));
+    const reopened = await InvestigationBoard.open(options(), (await restartStore(file)));
     expect(reopened.events()).toHaveLength(1);
   });
 
   it('fails closed on a corrupt line in the middle', async () => {
     const file = journalPath();
-    const board = await InvestigationBoard.open(options(), new JsonlBoardStore(file));
+    const board = await InvestigationBoard.open(options(), (await restartStore(file)));
     await board.addHint({ by: op, text: 'first' });
     appendFileSync(file, 'not json\n');
     await board.addHint({ by: op, text: 'second' });
-    await expect(new JsonlBoardStore(file).load()).rejects.toThrow(/line 2 is not JSON/);
+    await expect((await restartStore(file)).load()).rejects.toThrow(/line 2 is not JSON/);
   });
 
   it('rejects events with unknown types, bad versions or oversized text', () => {
@@ -127,9 +128,9 @@ describe('board journal: JSONL store', () => {
 
   it('refuses a journal from another mission', async () => {
     const file = journalPath();
-    const board = await InvestigationBoard.open(options(), new JsonlBoardStore(file));
+    const board = await InvestigationBoard.open(options(), (await restartStore(file)));
     await board.addHint({ by: op, text: 'x' });
-    const err = await InvestigationBoard.open({ ...options(), missionId: 'mission-2' }, new JsonlBoardStore(file)).catch((e) => e);
+    const err = await InvestigationBoard.open({ ...options(), missionId: 'mission-2' }, (await restartStore(file))).catch((e) => e);
     expect(err).toBeInstanceOf(BoardError);
     expect(err.code).toBe('replay_failed');
   });
@@ -138,7 +139,7 @@ describe('board journal: JSONL store', () => {
     const file = journalPath();
     const orphan: BoardEvent = { v: 1, seq: 1, at: '2026-12-06T12:00:00.000Z', missionId: 'mission-1', type: 'intent_claimed', intentId: 'missing', by: { kind: 'worker', id: 'w' }, tier: 'low', humanApproved: false };
     writeFileSync(file, `${JSON.stringify(orphan)}\n`);
-    await expect(InvestigationBoard.open(options(), new JsonlBoardStore(file))).rejects.toThrow(/does not apply/);
+    await expect(InvestigationBoard.open(options(), (await restartStore(file)))).rejects.toThrow(/does not apply/);
   });
 
   it('refuses out-of-order sequence numbers', async () => {

@@ -29,6 +29,8 @@ export interface BoardStore {
   append(events: readonly BoardEvent[]): Promise<void>;
   /** Every stored event, in order. */
   load(): Promise<BoardEvent[]>;
+  /** Releases any lock or handle the store holds. Optional. */
+  close?(): Promise<void>;
 }
 
 export class BoardStoreError extends Error {
@@ -160,6 +162,8 @@ export class MemoryBoardStore implements BoardStore {
 
 export class JsonlBoardStore implements BoardStore {
   #tailChecked = false;
+  #locked = false;
+  #closed = false;
 
   /**
    * `path` must come from operator configuration or code, never from
@@ -197,8 +201,78 @@ export class JsonlBoardStore implements BoardStore {
     }
   }
 
+  get lockPath(): string {
+    return `${this.path}.lock`;
+  }
+
+  /**
+   * Takes the single-writer lock: `<path>.lock`, created with O_EXCL and
+   * holding this process id. A lock left by a process that no longer
+   * exists (process.kill(pid, 0) reports ESRCH) is removed and retaken
+   * once. A live holder, including another store in this process, or an
+   * unreadable lock file, is refused.
+   */
+  async #lock(): Promise<void> {
+    if (this.#closed) throw new BoardStoreError('journal store is closed');
+    if (this.#locked) return;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const handle = await fs.open(this.lockPath, fsc.O_WRONLY | fsc.O_CREAT | fsc.O_EXCL | (fsc.O_NOFOLLOW ?? 0), 0o600);
+        try {
+          await handle.writeFile(`${process.pid}\n`, 'utf8');
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+        this.#locked = true;
+        return;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST' || attempt > 0) {
+          if ((err as NodeJS.ErrnoException).code === 'EEXIST') throw new BoardStoreError('journal is locked by another writer');
+          throw err;
+        }
+        if (!(await this.#lockIsStale())) throw new BoardStoreError('journal is locked by another writer');
+        await fs.unlink(this.lockPath);
+      }
+    }
+  }
+
+  async #lockIsStale(): Promise<boolean> {
+    let text: string;
+    try {
+      const handle = await fs.open(this.lockPath, fsc.O_RDONLY | (fsc.O_NOFOLLOW ?? 0));
+      try {
+        text = await handle.readFile('utf8');
+      } finally {
+        await handle.close();
+      }
+    } catch {
+      return false;
+    }
+    const match = /^(\d{1,10})\n?$/.exec(text);
+    if (!match) return false;
+    const pid = Number(match[1]);
+    if (pid === process.pid || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code === 'ESRCH';
+    }
+  }
+
+  /** Releases the writer lock. The store cannot be used afterwards. */
+  async close(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    if (!this.#locked) return;
+    this.#locked = false;
+    await fs.unlink(this.lockPath).catch(() => undefined);
+  }
+
   async append(events: readonly BoardEvent[]): Promise<void> {
     if (events.length === 0) return;
+    await this.#lock();
     const lines = events.map((event) => {
       const line = JSON.stringify(validateBoardEvent(event));
       if (Buffer.byteLength(line) > MAX_JOURNAL_LINE_BYTES) throw new BoardStoreError('event too large for the journal');
@@ -248,6 +322,7 @@ export class JsonlBoardStore implements BoardStore {
   }
 
   async load(): Promise<BoardEvent[]> {
+    await this.#lock();
     let handle: FileHandle;
     try {
       handle = await this.#open(fsc.O_RDONLY);

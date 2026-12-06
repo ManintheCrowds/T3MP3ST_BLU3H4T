@@ -4,8 +4,8 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { InvestigationBoard } from '../investigation/board.js';
 import { BoardAuthority } from '../investigation/principals.js';
-import { JsonlBoardStore } from '../investigation/store.js';
 import { allowAllGate } from './helpers/board-gates.js';
+import { restartStore } from './helpers/journal.js';
 
 const auth = new BoardAuthority();
 const op = auth.human('operator-a');
@@ -26,7 +26,7 @@ const posix = process.platform !== 'win32';
 describe.runIf(posix)('journal file hardening', () => {
   it('creates the journal with mode 0600', async () => {
     const file = path.join(tempDir(), 'j.jsonl');
-    const board = await InvestigationBoard.open(options(), new JsonlBoardStore(file));
+    const board = await InvestigationBoard.open(options(), (await restartStore(file)));
     await board.addHint({ by: op, text: 'x' });
     expect(statSync(file).mode & 0o777).toBe(0o600);
   });
@@ -35,7 +35,7 @@ describe.runIf(posix)('journal file hardening', () => {
     const file = path.join(tempDir(), 'j.jsonl');
     writeFileSync(file, '');
     chmodSync(file, 0o644);
-    await new JsonlBoardStore(file).load();
+    await (await restartStore(file)).load();
     expect(statSync(file).mode & 0o777).toBe(0o600);
   });
 
@@ -46,11 +46,11 @@ describe.runIf(posix)('journal file hardening', () => {
     chmodSync(target, 0o644);
     const link = path.join(dir, 'j.jsonl');
     symlinkSync(target, link);
-    const store = new JsonlBoardStore(link);
+    const store = (await restartStore(link));
     await expect(store.load()).rejects.toThrow(/symlink/);
     await expect(InvestigationBoard.open(options(), store)).rejects.toThrow(/symlink/);
     const event = { v: 1 as const, seq: 1, at: '2026-12-06T12:00:00.000Z', missionId: 'mission-1', type: 'hint_added' as const, nodeId: 'n1', by: { kind: 'human' as const, id: 'operator-a' }, text: 'x' };
-    await expect(new JsonlBoardStore(link).append([event])).rejects.toThrow(/symlink/);
+    await expect((await restartStore(link)).append([event])).rejects.toThrow(/symlink/);
     expect(statSync(target).mode & 0o777).toBe(0o644);
     expect(readFileSync(target, 'utf8')).toBe('do not touch\n');
   });
@@ -59,9 +59,9 @@ describe.runIf(posix)('journal file hardening', () => {
     const dir = tempDir();
     const link = path.join(dir, 'j.jsonl');
     symlinkSync(path.join(dir, 'created-through-link.jsonl'), link);
-    await expect(InvestigationBoard.open(options(), new JsonlBoardStore(link))).rejects.toThrow(/symlink/);
+    await expect(InvestigationBoard.open(options(), (await restartStore(link)))).rejects.toThrow(/symlink/);
     const event = { v: 1 as const, seq: 1, at: '2026-12-06T12:00:00.000Z', missionId: 'mission-1', type: 'hint_added' as const, nodeId: 'n1', by: { kind: 'human' as const, id: 'operator-a' }, text: 'x' };
-    await expect(new JsonlBoardStore(link).append([event])).rejects.toThrow(/symlink/);
+    await expect((await restartStore(link)).append([event])).rejects.toThrow(/symlink/);
     expect(() => statSync(path.join(dir, 'created-through-link.jsonl'))).toThrow();
   });
 
@@ -69,6 +69,6 @@ describe.runIf(posix)('journal file hardening', () => {
     const dir = tempDir();
     const sub = path.join(dir, 'a-directory');
     mkdirSync(sub);
-    await expect(new JsonlBoardStore(sub).load()).rejects.toThrow(/regular file|EISDIR/);
+    await expect((await restartStore(sub)).load()).rejects.toThrow(/regular file|EISDIR/);
   });
 });
