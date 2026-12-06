@@ -49,7 +49,7 @@ describe('stale lock takeover is atomic', () => {
       for (const r of results) if (r.status === 'rejected') expect(String(r.reason)).toMatch(/locked|lost/);
       winnersSeen += winners.length;
       // The journal holds one event and opens, in order.
-      const winner = contenders[winners[0] as number]!.s;
+      const winner = (contenders[winners[0] as number] as (typeof contenders)[number]).s;
       await winner.close();
       const reopened = await InvestigationBoard.open(
         { missionId: 'mission-1', scope: [], authority: new BoardAuthority(), contentGate: allowAllGate() },
