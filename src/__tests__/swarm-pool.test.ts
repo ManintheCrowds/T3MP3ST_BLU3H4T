@@ -1,6 +1,7 @@
 /**
  * cli-swarm end to end with a FAKE `codex` on PATH (no real agent, no quota):
- * a specialist that hangs is cut off by its per-task timeout and never reads as "clean".
+ * a specialist that times out is salvaged, quote-checked and vetted like any finding;
+ * a lost specialist never reads as "clean"; per-task timeouts bound a hung child.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'child_process';
@@ -54,23 +55,59 @@ describe.skipIf(!posix)('cli-swarm worker pool with a fake codex', () => {
   function swarm(env: Record<string, string>, extra: string[] = []) {
     const outDir = join(root, `out-${Math.random().toString(36).slice(2)}`);
     const r = spawnSync(process.execPath, [SCRIPT, '--repo', repo, '--rounds', '1', '--lenses', 'injection,crypto-secrets', '--triage', 'false',
-      '--task-timeout-min', '0.02', '--out-dir', outDir, ...extra],
+      '--task-timeout-min', '0.02', '--salvage-timeout-min', '0.1', '--out-dir', outDir, ...extra],
     { env: { ...process.env, PATH: `${bin}:${savedPath}`, ...env }, encoding: 'utf8', timeout: 60000 });
     const file = readdirSync(outDir)[0];
     const transcript = file ? JSON.parse(readFileSync(join(outDir, file), 'utf8')) : null;
     return { status: r.status, out: r.stdout + r.stderr, transcript };
   }
 
-  it('a specialist that hangs is cut off by its timeout and never counted clean', () => {
+  it('salvages a timed-out specialist; the finding is flagged, quote-checked, skeptic-vetted and the lens is not clean', () => {
+    const r = swarm({ FAKE_INJECTION: 'hang', FAKE_CONCLUDE: finding('return eval(userInput);') });
+    expect(r.out).toMatch(/Injection\s+SALVAGED after timeout/);
+    expect(r.out).toMatch(/SURVIVES/);
+    expect(r.transcript.confirmed).toHaveLength(1);
+    expect(r.transcript.confirmed[0].salvaged).toBe(true);
+    expect(r.transcript.pool.salvaged).toBe(1);
+    expect(r.transcript.pool.partialLenses).toEqual(['Injection']);
+    expect(r.out).toMatch(/SALVAGED COVERAGE/);
+    expect(r.out).not.toMatch(/Injection[^\n]*clean/i);
+    expect(r.status).toBe(0);
+  });
+
+  it('drops a salvaged claim whose quoted code is not in the target', () => {
+    const r = swarm({ FAKE_INJECTION: 'hang', FAKE_CONCLUDE: finding('os.system(request.args["cmd"])') });
+    expect(r.transcript.confirmed).toHaveLength(0);
+    expect(r.transcript.pool.salvageRejected).toBe(1);
+    expect(r.out).toMatch(/did not quote real code/);
+  });
+
+  it('a salvaged empty answer is partial coverage, not a clean bill of health', () => {
+    const r = swarm({ FAKE_INJECTION: 'hang', FAKE_CONCLUDE: '[]' });
+    expect(r.out).toMatch(/SALVAGED after timeout: 0 item/);
+    expect(r.out).not.toMatch(/CLEAN —/);
+    expect(r.out).toMatch(/COVERAGE IS INCOMPLETE/);
+    expect(r.transcript.verdict).toBe('CLEAN_PARTIAL');
+    expect(r.transcript.clean_lenses).toEqual(['Crypto / secrets']); // the salvaged-empty lens is not listed clean
+    expect(r.out).toMatch(/SALVAGED COVERAGE/);
+  });
+
+  it('a specialist that hangs with nothing to salvage is lost and never counted clean', () => {
     const r = swarm({ FAKE_INJECTION: 'hang-silent', FAKE_CONCLUDE: '[]' });
     expect(r.out).toMatch(/Injection\s+timeout/);
+    expect(r.out).toMatch(/NOT counted clean/);
+    expect(r.transcript.pool.lost).toBe(1);
     expect(r.transcript.clean_lenses).toEqual(['Crypto / secrets']); // the lost lens is not listed clean
+    expect(r.out).not.toMatch(/SALVAGED after/);
     expect(r.out).not.toMatch(/CLEAN —/);
   });
 
-  it('a normal run is unchanged: a real finding, exit 0', () => {
+  it('a normal run is unchanged: no salvage, a real finding, exit 0', () => {
     const r = swarm({ FAKE_INJECTION: 'json', FAKE_INJECTION_REPLY: finding('return eval(userInput);') });
     expect(r.transcript.confirmed).toHaveLength(1);
+    expect(r.transcript.confirmed[0].salvaged).toBeUndefined();
+    expect(r.transcript.pool.salvaged).toBe(0);
+    expect(r.out).not.toMatch(/SALVAGED/);
     expect(r.transcript.verdict).toBe('FINDINGS');
     expect(r.status).toBe(0);
   });
