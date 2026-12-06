@@ -1,0 +1,179 @@
+/**
+ * Persistence for the investigation board: an append-only journal of
+ * board events. JSONL on disk (one event per line) or in memory for tests.
+ *
+ * Loading validates every line and fails closed on anything malformed,
+ * except an unterminated final line, which is what a crash mid-append
+ * leaves behind and is skipped.
+ */
+
+import { promises as fs } from 'node:fs';
+import { BOARD_EVENT_TYPES, BOARD_EVENT_VERSION, type BoardEvent } from './events.js';
+import { MAX_HINT_LENGTH } from './index.js';
+
+export interface BoardStore {
+  /** Appends events in order. Resolves once they are durable enough to replay. */
+  append(events: readonly BoardEvent[]): Promise<void>;
+  /** Every stored event, in order. */
+  load(): Promise<BoardEvent[]>;
+}
+
+export class BoardStoreError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'BoardStoreError';
+  }
+}
+
+/** Upper bound on one journal line, well above the largest legal event. */
+export const MAX_JOURNAL_LINE_BYTES = 64 * 1024;
+
+const STRING_FIELDS: Record<BoardEvent['type'], readonly string[]> = {
+  goal_added: ['nodeId', 'author', 'text'],
+  intent_proposed: ['nodeId', 'author', 'text', 'target', 'tool'],
+  intent_claimed: ['intentId', 'worker', 'tier'],
+  intent_released: ['intentId', 'worker'],
+  intent_expired: ['intentId', 'worker'],
+  intent_concluded: ['intentId', 'worker'],
+  fact_recorded: ['nodeId', 'intentId', 'author', 'text'],
+  finding_linked: ['nodeId', 'intentId', 'author', 'findingRef'],
+  hint_added: ['nodeId', 'creator', 'text'],
+  anchor_added: ['nodeId', 'assetId', 'author'],
+  reason_acquired: ['worker'],
+  reason_released: ['worker'],
+  reason_expired: ['worker'],
+  leases_dropped_on_open: [],
+};
+
+const isNonEmptyString = (value: unknown): value is string => typeof value === 'string' && value.length > 0;
+
+/** Throws BoardStoreError unless `value` is a well-formed board event. */
+export function validateBoardEvent(value: unknown): BoardEvent {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new BoardStoreError('event is not an object');
+  }
+  const event = value as Record<string, unknown>;
+  if (event.v !== BOARD_EVENT_VERSION) throw new BoardStoreError(`unsupported event version ${String(event.v)}`);
+  if (!Number.isSafeInteger(event.seq) || (event.seq as number) < 1) throw new BoardStoreError('bad event seq');
+  if (!isNonEmptyString(event.at) || Number.isNaN(Date.parse(event.at))) throw new BoardStoreError('bad event time');
+  if (!isNonEmptyString(event.missionId)) throw new BoardStoreError('bad event missionId');
+  if (!isNonEmptyString(event.type) || !BOARD_EVENT_TYPES.has(event.type as BoardEvent['type'])) {
+    throw new BoardStoreError(`unknown event type ${String(event.type)}`);
+  }
+  const type = event.type as BoardEvent['type'];
+  for (const field of STRING_FIELDS[type]) {
+    if (!isNonEmptyString(event[field])) throw new BoardStoreError(`${type} needs ${field}`);
+  }
+  if (typeof event.text === 'string' && event.text.length > MAX_HINT_LENGTH) {
+    throw new BoardStoreError(`${type} text too long`);
+  }
+  switch (type) {
+    case 'intent_proposed': {
+      const from = event.from;
+      const ok =
+        Array.isArray(from) &&
+        from.length > 0 &&
+        from.every(
+          (item) =>
+            typeof item === 'object' &&
+            item !== null &&
+            isNonEmptyString((item as Record<string, unknown>).nodeId) &&
+            ['spawns', 'derived_from'].includes((item as Record<string, unknown>).edge as string),
+        );
+      if (!ok) throw new BoardStoreError('intent_proposed needs from');
+      break;
+    }
+    case 'intent_claimed':
+      if (!['low', 'med', 'high'].includes(event.tier as string) || typeof event.humanApproved !== 'boolean') {
+        throw new BoardStoreError('intent_claimed needs tier and humanApproved');
+      }
+      break;
+    case 'hint_added':
+      if (event.about !== undefined && !isNonEmptyString(event.about)) throw new BoardStoreError('hint_added about must be an id');
+      break;
+    case 'leases_dropped_on_open':
+      if (!Array.isArray(event.intentIds) || !event.intentIds.every(isNonEmptyString)) {
+        throw new BoardStoreError('leases_dropped_on_open needs intentIds');
+      }
+      break;
+    default:
+      break;
+  }
+  return structuredClone(event) as unknown as BoardEvent;
+}
+
+export class MemoryBoardStore implements BoardStore {
+  private readonly events: BoardEvent[] = [];
+
+  async append(events: readonly BoardEvent[]): Promise<void> {
+    for (const event of events) this.events.push(structuredClone(validateBoardEvent(event)));
+  }
+
+  async load(): Promise<BoardEvent[]> {
+    return this.events.map((event) => structuredClone(event));
+  }
+}
+
+export class JsonlBoardStore implements BoardStore {
+  constructor(readonly path: string) {
+    if (!path) throw new BoardStoreError('journal path is required');
+  }
+
+  async append(events: readonly BoardEvent[]): Promise<void> {
+    if (events.length === 0) return;
+    const lines = events.map((event) => {
+      const line = JSON.stringify(validateBoardEvent(event));
+      if (Buffer.byteLength(line) > MAX_JOURNAL_LINE_BYTES) throw new BoardStoreError('event too large for the journal');
+      return `${line}\n`;
+    });
+    const handle = await fs.open(this.path, 'a', 0o600);
+    try {
+      await handle.appendFile(lines.join(''), 'utf8');
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  }
+
+  async load(): Promise<BoardEvent[]> {
+    let raw: string;
+    try {
+      raw = await fs.readFile(this.path, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw err;
+    }
+    const lines = raw.split('\n');
+    const unterminated = lines.pop() ?? '';
+    const events: BoardEvent[] = [];
+    lines.forEach((line, index) => {
+      if (line.trim() === '') return;
+      events.push(parseLine(line, index + 1));
+    });
+    if (unterminated.trim() !== '') {
+      try {
+        events.push(parseLine(unterminated, lines.length + 1));
+      } catch {
+        // A crash mid-append leaves a partial last line. Skip it; it was never acknowledged.
+      }
+    }
+    return events;
+  }
+}
+
+function parseLine(line: string, lineNumber: number): BoardEvent {
+  if (Buffer.byteLength(line) > MAX_JOURNAL_LINE_BYTES) {
+    throw new BoardStoreError(`journal line ${lineNumber} is too large`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    throw new BoardStoreError(`journal line ${lineNumber} is not JSON`);
+  }
+  try {
+    return validateBoardEvent(parsed);
+  } catch (err) {
+    throw new BoardStoreError(`journal line ${lineNumber}: ${(err as Error).message}`);
+  }
+}

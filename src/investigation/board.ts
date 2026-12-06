@@ -30,6 +30,7 @@ import {
 import { BOARD_EVENT_VERSION, type BoardEvent, type BoardEventBody } from './events.js';
 import { InvestigationGraph, MAX_HINT_LENGTH } from './index.js';
 import { LeaseError, LeaseTable, type Clock, type Lease } from './lease.js';
+import type { BoardStore } from './store.js';
 import type { InvestigationKind, InvestigationNode } from './types.js';
 
 export const DEFAULT_CLAIM_TTL_MS = 5 * 60_000;
@@ -45,7 +46,9 @@ export type BoardErrorCode =
   | 'reason_lock'
   | 'concluded'
   | 'content_rejected'
-  | 'illegal';
+  | 'illegal'
+  | 'store_failed'
+  | 'replay_failed';
 
 export class BoardError extends Error {
   constructor(
@@ -123,6 +126,9 @@ export class InvestigationBoard {
   protected readonly journal: BoardEvent[] = [];
   private seq = 0;
   private tail: Promise<void> = Promise.resolve();
+  private store?: BoardStore;
+  private unflushed: BoardEvent[] = [];
+  private storeFailure?: Error;
 
   constructor(options: BoardOptions) {
     this.missionId = requireText(options.missionId, 'missionId');
@@ -132,6 +138,46 @@ export class InvestigationBoard {
     this.reasonLock = new LeaseTable({ ttlMs: options.reasonTtlMs ?? DEFAULT_REASON_TTL_MS, clock: this.clock });
     this.gate = new ClaimGate({ scope: options.scope, riskTiers: options.riskTiers, hitl: options.hitl });
     this.content = options.contentGate ?? passThroughContentGate;
+  }
+
+  /**
+   * Opens a board backed by `store`, replaying its journal first.
+   *
+   * Claims and the reason lock are not carried across a restart: any intent
+   * still claimed in the journal is reopened (journaled as
+   * leases_dropped_on_open), because no worker can still be heartbeating
+   * a lease from a previous process.
+   */
+  static async open(options: BoardOptions, store: BoardStore): Promise<InvestigationBoard> {
+    const board = new InvestigationBoard(options);
+    await board.replayFrom(store);
+    return board;
+  }
+
+  protected async replayFrom(store: BoardStore): Promise<void> {
+    if (this.store || this.journal.length > 0) throw new BoardError('replay_failed', 'board already has state');
+    const events = await store.load();
+    let last = 0;
+    for (const event of events) {
+      if (event.missionId !== this.missionId) {
+        throw new BoardError('replay_failed', `journal event ${event.seq} belongs to another mission`);
+      }
+      if (event.seq <= last) throw new BoardError('replay_failed', `journal seq ${event.seq} is out of order`);
+      try {
+        this.apply(event);
+      } catch (err) {
+        throw new BoardError('replay_failed', `journal event ${event.seq} does not apply: ${(err as Error).message}`);
+      }
+      this.journal.push(structuredClone(event));
+      last = event.seq;
+    }
+    this.store = store;
+    const stillClaimed = [...this.intents.values()].filter((record) => record.status === 'claimed').map((record) => record.id);
+    if (stillClaimed.length > 0) {
+      await this.exclusive(() => {
+        this.commit({ type: 'leases_dropped_on_open', intentIds: stillClaimed });
+      });
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -370,8 +416,23 @@ export class InvestigationBoard {
     return screened;
   }
 
+  /**
+   * Runs `fn` alone, then persists whatever it journaled, in order. If the
+   * store fails, the board refuses all later writes: memory is ahead of
+   * disk and continuing would make the journal lie.
+   */
   private exclusive<T>(fn: () => T | Promise<T>): Promise<T> {
-    const run = this.tail.then(fn, fn);
+    const guarded = async (): Promise<T> => {
+      if (this.storeFailure) {
+        throw new BoardError('store_failed', `board journal failed earlier: ${this.storeFailure.message}`);
+      }
+      try {
+        return await fn();
+      } finally {
+        await this.flush();
+      }
+    };
+    const run = this.tail.then(guarded, guarded);
     this.tail = run.then(
       () => undefined,
       () => undefined,
@@ -387,7 +448,20 @@ export class InvestigationBoard {
     const event = this.stamp(body);
     this.apply(event);
     this.journal.push(event);
+    if (this.store) this.unflushed.push(event);
     return event;
+  }
+
+  private async flush(): Promise<void> {
+    if (!this.store || this.unflushed.length === 0) return;
+    const batch = this.unflushed;
+    this.unflushed = [];
+    try {
+      await this.store.append(batch);
+    } catch (err) {
+      this.storeFailure = err instanceof Error ? err : new Error(String(err));
+      throw new BoardError('store_failed', `board journal write failed: ${this.storeFailure.message}`);
+    }
   }
 
   private stamp(body: BoardEventBody): BoardEvent {
