@@ -16,6 +16,8 @@ import { execFile, execFileSync, spawn } from 'child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs';
 import { homedir, tmpdir, userInfo } from 'os';
 import { join } from 'path';
+import type { RiskTierGate } from '../governance/risk-tiers.js';
+import type { HITLGateManager } from '../governance/hitl.js';
 
 // t3mp3st injects its OWN provider keys (from .env) into the server process. If we let those leak into
 // a spawned CLI, the CLI uses t3mp3st's key instead of the user's native login → 401. The entire point
@@ -716,4 +718,47 @@ export class WorkerPool {
 
 function safeValidate(fn: (s: string) => boolean, s: string): boolean {
   try { return !!fn(s); } catch { return false; }
+}
+
+// ── governance adapter ────────────────────────────────────────────────────────
+
+export interface GovernedAdmitOptions {
+  /** the mission's risk-tier gate (scope check for med tier, approval-needed for high tier) */
+  gate: Pick<RiskTierGate, 'checkGate' | 'getToolTier'>;
+  /** the human-in-the-loop manager; without it a high-tier task is always denied */
+  hitl?: Pick<HITLGateManager, 'requestApproval'>;
+  /** which governed tool and target a request stands for; default reads task.meta.tool / task.meta.target */
+  describe?: (req: PoolAdmitRequest) => { tool?: string; target?: string };
+  operatorId?: string;
+  operatorArchetype?: string;
+}
+
+/**
+ * Build a PoolAdmit from the existing governance stack. It runs for EVERY spawn, so a requeued or salvaged
+ * task passes the same scope check, risk-tier gate and human approval again - nothing is inherited from the
+ * first attempt. Fail-closed on every edge:
+ *   - no governed tool name              -> deny
+ *   - unknown tool                       -> high tier (RiskTierGate default) -> needs a human
+ *   - med tier with no target            -> deny (RiskTierGate alone would skip the scope check)
+ *   - high tier with no HITL wired / a human says no -> deny
+ */
+export function createGovernedAdmit(opts: GovernedAdmitOptions): PoolAdmit {
+  return async (req) => {
+    const d = opts.describe ? opts.describe(req) : {
+      tool: typeof req.task.meta?.tool === 'string' ? req.task.meta.tool : undefined,
+      target: typeof req.task.meta?.target === 'string' ? req.task.meta.target : undefined,
+    };
+    const tool = (d.tool || '').trim();
+    const target = (d.target || '').trim() || undefined;
+    if (!tool) return { allow: false, reason: 'task names no governed tool; refusing to run ungoverned work' };
+    const tier = opts.gate.getToolTier(tool);
+    if (tier === 'med' && !target) return { allow: false, reason: `${tool} is scope-checked and the task names no target` };
+    const g = await opts.gate.checkGate(tool, target);
+    if (g.allowed) return { allow: true };
+    if (!g.requiresApproval) return { allow: false, reason: g.reason || 'blocked by risk-tier gate' };
+    if (!opts.hitl) return { allow: false, reason: `${tool} needs human approval and no approval channel is wired` };
+    const action = `${req.stage} (attempt ${req.attempt}) of ${tool}${target ? ` against ${target}` : ''} on ${req.agent}`;
+    const approved = await opts.hitl.requestApproval(opts.operatorId || 'worker-pool', opts.operatorArchetype || 'POOL', tool, action, g.tier);
+    return approved ? { allow: true } : { allow: false, reason: 'human approval denied or timed out' };
+  };
 }

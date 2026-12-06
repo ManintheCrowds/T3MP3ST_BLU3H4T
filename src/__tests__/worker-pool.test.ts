@@ -6,7 +6,9 @@ import { describe, it, expect } from 'vitest';
 import { mkdtempSync, writeFileSync, chmodSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { WorkerPool } from '../agent/local-agents.js';
+import { WorkerPool, createGovernedAdmit } from '../agent/local-agents.js';
+import { RiskTierGate } from '../governance/risk-tiers.js';
+import { HITLGateManager } from '../governance/hitl.js';
 import type { AgentDetection, AgentRunResult, LocalAgentId, PoolTask, WorkerPoolDeps } from '../agent/local-agents.js';
 
 const det = (id: LocalAgentId, ready = true): AgentDetection => ({
@@ -258,5 +260,65 @@ describe('WorkerPool — validation, drain, idle', () => {
     await pool.idle();
     expect(pool.stats()).toEqual({ pending: 0, running: 0, benched: [] });
     expect(f.calls.length).toBe(1);
+  });
+});
+
+describe('createGovernedAdmit — scope, risk tier and human approval on every spawn', () => {
+  const mkPool = (gate: RiskTierGate, hitl: HITLGateManager | undefined, f: ReturnType<typeof fakeRunner>) =>
+    new WorkerPool({ admit: createGovernedAdmit({ gate, hitl }), admitTimeoutMs: 5000, deps: { run: f.run, detect: detectAll(['claude']) } });
+
+  it('allows a low-tier tool, scope-checks a med-tier one, and refuses ungoverned tasks', async () => {
+    const gate = new RiskTierGate(['.example.invalid']);
+    const f = fakeRunner();
+    const pool = mkPool(gate, undefined, f);
+    expect((await pool.submit(task('low', { meta: { tool: 'dns_lookup' } }))).outcome).toBe('ok');
+    expect((await pool.submit(task('in', { meta: { tool: 'port_scan', target: 'host.example.invalid' } }))).outcome).toBe('ok');
+    const out = await pool.submit(task('out', { meta: { tool: 'port_scan', target: 'host.other.invalid' } }));
+    expect(out.outcome).toBe('rejected');
+    expect(out.reason).toMatch(/not in authorized scope/);
+    const noTarget = await pool.submit(task('nt', { meta: { tool: 'port_scan' } }));
+    expect(noTarget.outcome).toBe('rejected');
+    expect(noTarget.reason).toMatch(/no target/);
+    const ungoverned = await pool.submit(task('ug'));
+    expect(ungoverned.outcome).toBe('rejected');
+    expect(ungoverned.reason).toMatch(/no governed tool/);
+    expect(f.calls.map((c) => c.prompt)).toEqual(['p-low', 'p-in']);
+  });
+
+  it('treats an unknown tool as high tier: denied without a HITL channel', async () => {
+    const f = fakeRunner();
+    const r = await mkPool(new RiskTierGate(['.example.invalid']), undefined, f).submit(task('x', { meta: { tool: 'some_new_tool', target: 'a.example.invalid' } }));
+    expect(r.outcome).toBe('rejected');
+    expect(r.reason).toMatch(/no approval channel/);
+    expect(f.calls.length).toBe(0);
+  });
+
+  it('a high-tier tool waits for a human: approved runs, denied does not', async () => {
+    const f = fakeRunner();
+    const gate = new RiskTierGate(['.example.invalid']);
+    const hitl = new HITLGateManager({ requestTimeoutMs: 0 });
+    const pool = mkPool(gate, hitl, f);
+    const answer = async (approve: boolean): Promise<void> => {
+      for (let i = 0; i < 100 && hitl.getPendingRequests().length === 0; i++) await sleep(20);
+      const req = hitl.getPendingRequests()[0];
+      if (approve) hitl.approve(req.id, 'tester'); else hitl.deny(req.id, 'no');
+    };
+    const p1 = pool.submit(task('yes', { meta: { tool: 'sqli_scan', target: 'a.example.invalid' } }));
+    await answer(true);
+    expect((await p1).outcome).toBe('ok');
+    const p2 = pool.submit(task('no', { meta: { tool: 'sqli_scan', target: 'a.example.invalid' } }));
+    await answer(false);
+    const r2 = await p2;
+    expect(r2.outcome).toBe('rejected');
+    expect(r2.reason).toMatch(/human approval denied/);
+    expect(f.calls.map((c) => c.prompt)).toEqual(['p-yes']);
+  }, 15000);
+
+  it('records every spawn in the gate audit log', async () => {
+    const gate = new RiskTierGate(['.example.invalid']);
+    const pool = mkPool(gate, undefined, fakeRunner());
+    await pool.submit(task('a', { meta: { tool: 'dns_lookup' } }));
+    await pool.submit(task('b', { meta: { tool: 'port_scan', target: 'h.other.invalid' } }));
+    expect(gate.getAuditLog().map((e) => e.outcome)).toEqual(['allowed', 'blocked']);
   });
 });
