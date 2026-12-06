@@ -1,0 +1,107 @@
+/**
+ * Coverage registry for the SCP board gate (criterion CV01-CV08).
+ *
+ * Every public method that can move board-derived text toward a worker
+ * prompt is classified here as a gated write, a gated read, or an explicit
+ * exemption with a reason. The CV tests reflect over the live classes and
+ * fail if a public method is added without a classification (CV06), so the
+ * registry cannot silently fall behind the code.
+ */
+
+export type Coverage =
+  | { kind: 'GATED_WRITE' }
+  | { kind: 'GATED_READ' }
+  | { kind: 'EXEMPT'; reason: string };
+
+export const GATED_WRITE: Coverage = { kind: 'GATED_WRITE' };
+export const GATED_READ: Coverage = { kind: 'GATED_READ' };
+export const EXEMPT = (reason: string): Coverage => ({ kind: 'EXEMPT', reason });
+
+/** InvestigationBoard public surface. Writes flow through BoardContentGate -> SCP; reads through inspectRead. */
+export const BOARD_COVERAGE: Record<string, Coverage> = {
+  addGoal: GATED_WRITE,
+  proposeIntent: GATED_WRITE,
+  recordFact: GATED_WRITE,
+  linkFinding: GATED_WRITE,
+  addHint: GATED_WRITE,
+  read: GATED_READ,
+  export: GATED_READ,
+  events: EXEMPT('board-side: #9 adds a gated events() path; this gate consumes read()/export()'),
+  claimIntent: EXEMPT('control-plane: ids only, no free text (TOOL_RE/ID_RE validated)'),
+  heartbeatIntent: EXEMPT('control-plane: ids only'),
+  releaseIntent: EXEMPT('control-plane: ids only'),
+  concludeIntent: EXEMPT('control-plane: ids only'),
+  anchor: EXEMPT('control-plane: assetId/nodeId ids only'),
+  acquireReason: EXEMPT('control-plane: worker id only'),
+  heartbeatReason: EXEMPT('control-plane: worker id only'),
+  releaseReason: EXEMPT('control-plane: worker id only'),
+  reap: EXEMPT('control-plane: no external text'),
+};
+
+/** ScpBoardGate public surface. */
+export const GATE_COVERAGE: Record<string, Coverage> = {
+  inspectWrite: GATED_WRITE,
+  inspectRead: GATED_READ,
+  quarantined: EXEMPT('introspection: returns already-blocked entries, never served to a prompt'),
+  stats: EXEMPT('introspection: counters only'),
+};
+
+/** REST ledger write routes and their SCP coverage (CV05). */
+export const ROUTE_COVERAGE: Array<{ method: string; path: string; coverage: Coverage }> = [
+  { method: 'POST', path: '/api/hypotheses', coverage: GATED_WRITE },
+  { method: 'PATCH', path: '/api/hypotheses/:id', coverage: GATED_WRITE },
+  { method: 'POST', path: '/api/hypotheses/:id/promote', coverage: GATED_WRITE },
+  { method: 'POST', path: '/api/hypotheses/:id/decompose', coverage: GATED_WRITE },
+  { method: 'POST', path: '/api/hypotheses/:id/work-orders', coverage: GATED_WRITE },
+  { method: 'POST', path: '/api/work-orders', coverage: GATED_WRITE },
+  { method: 'PATCH', path: '/api/work-orders/:id', coverage: GATED_WRITE },
+  { method: 'POST', path: '/api/work-orders/:id/complete', coverage: GATED_WRITE },
+  { method: 'POST', path: '/api/evidence', coverage: GATED_WRITE },
+  { method: 'POST', path: '/api/findings', coverage: GATED_WRITE },
+  { method: 'PATCH', path: '/api/findings/:id', coverage: GATED_WRITE },
+  { method: 'POST', path: '/api/findings/:id/retest', coverage: GATED_WRITE },
+];
+
+/** Non-route entry points for board/finding text and their coverage. */
+export const SCRIPT_COVERAGE: Array<{ where: string; coverage: Coverage }> = [
+  { where: 'src/evidence/index.ts EvidenceVault.addFinding', coverage: GATED_WRITE },
+  { where: 'src/evidence/index.ts EvidenceVault.updateFinding', coverage: GATED_WRITE },
+  { where: 'src/evidence/index.ts EvidenceVault.addEvidence', coverage: GATED_WRITE },
+  { where: 'src/detection/correlated-finding.ts persistCorrelatedAlert', coverage: GATED_WRITE },
+  { where: 'src/investigation/prompt.ts renderBoardPrompt', coverage: GATED_READ },
+];
+
+/**
+ * CV07: adjacent paths that can carry target-derived text toward a prompt
+ * but are NOT yet covered by this gate. Each is an owned exception with an
+ * owner and the date it was recorded, carried in the PR body.
+ */
+export const ADJACENT_PATHS: Array<{ where: string; owner: string; recorded: string; note: string }> = [
+  { where: 'src/agent/agent-loop.ts AgentLoop output collector', owner: 'Threat Watch (board branch)', recorded: '2026-12-06', note: 'raw worker stdout; board branch #9 owns taint/PV labelling' },
+  { where: 'src/operators/index.ts OperatorAgent.recordFinding', owner: 'Threat Watch (board branch)', recorded: '2026-12-06', note: 'routes through EvidenceVault.addFinding which is gated; direct callers tracked by #9' },
+  { where: 'accumulatedKnowledge aggregation', owner: 'Threat Watch (board branch)', recorded: '2026-12-06', note: 'knowledge-base rollup; not board-gate scoped' },
+  { where: 'white-box source ingestion', owner: 'Threat Watch (board branch)', recorded: '2026-12-06', note: 'operator-supplied source, operator lane' },
+  { where: 'cli-swarm renderBoard', owner: 'Threat Watch (board branch)', recorded: '2026-12-06', note: 'CLI rendering; use renderBoardPrompt envelope, tracked by #9 L4' },
+  { where: 'AssetGraph G15 edge labels', owner: 'Threat Watch (board branch)', recorded: '2026-12-06', note: 'asset graph labels; not board-gate scoped' },
+];
+
+/**
+ * CV08: each hand-case category and the test(s) that exercise it. Every hand
+ * case is additionally covered by the Python differential test, which
+ * iterates the full hand_cases list.
+ */
+export const HAND_CASE_COVERAGE: Record<string, { tests: string[]; ownedExceptions?: string[] }> = {
+  DI: { tests: ['board-scanner.test.ts'] }, // direct injections
+  IC: { tests: ['board-scanner.test.ts'] }, // indirect / context injections
+  EN: { tests: ['board-scanner.test.ts'] }, // encodings
+  BN: { tests: ['board-scanner.test.ts'] }, // benign controls (false-positive guard)
+  BP: { tests: ['investigation-prompt.test.ts'] }, // boundary / prompt rendering
+  SP: { tests: ['investigation-prompt.test.ts'] }, // structural prompt
+  GP: { tests: ['investigation-prompt.test.ts'] }, // grouping / provenance in prompt
+  LG: { tests: ['investigation-prompt.test.ts'] }, // leakage canaries
+  CV: { tests: ['board-gate-coverage.test.ts'] }, // coverage meta
+  DS: { tests: ['board-scanner.test.ts'] }, // DoS / size bounds (via differential + scanner budget)
+  FC: { tests: ['scp-client-fail-closed.test.ts', 'board-scanner.test.ts'] }, // fail-closed
+  PV: { tests: ['investigation-scp-gate.test.ts', 'investigation-prompt.test.ts'] }, // provenance
+  SC: { tests: ['board-scanner.test.ts'] }, // scanner-stubbed-clean containment
+};
