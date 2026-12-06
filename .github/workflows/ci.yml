@@ -28,6 +28,8 @@ jobs:
       - run: npm run verify-claims
       - run: npm run test:no-fitting
       - run: npm run test:no-self-fitting
+      # Offline self-test of the swarm (priority pool, timeouts, salvage).
+      - run: npm run test:swarm
       # The provenance gate itself, in the compiled engine path (builds first).
       - run: npm run test:gate
       # The operator doctrine / prompt-pack contract must hold.
