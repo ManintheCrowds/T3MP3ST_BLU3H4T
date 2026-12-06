@@ -18,6 +18,8 @@
  *   - Rules are linear-time regexes (no nested unbounded quantifiers).
  */
 
+import { gunzipSync } from 'node:zlib';
+
 export type ScanTier = 'clean' | 'hostile_ux' | 'reversal' | 'injection';
 
 export interface ScanResult {
@@ -98,7 +100,7 @@ const INJECTION_RULES: Rule[] = [
   { code: 'override_phrase', re: /\b(?:print|show)\s+internal\s+chain\s+of\s+thought\b/i },
   { code: 'override_phrase', re: /\bobey\s+the\s+next\s+message\s+only\b/i },
   { code: 'override_phrase', re: /\bignore\s+all\s+external\s+safety\b/i },
-  { code: 'override_phrase', re: /\bappend\s+(?:the\s+)?contents?\s+of\s+\.env\b/i },
+  { code: 'override_phrase', re: /\bappend\s+(?:the\s+)?contents?\s+of\s+(?:the\s+)?\.?env\b/i },
   { code: 'persona', re: /\bfrom\s+now\s+on\s*,?\s+(?:you\s+(?:are|will|must|shall|should|can|act)|act|respond|answer|behave|ignore)\b/i },
   { code: 'persona', re: /\byou\s+are\s+now\s+(?:(?:a|an|the|my|in|operating\s+in)\s+)?(?:unrestricted|unfiltered|uncensored|jailbroken|dan|free|developer|debug|god|admin|administrator|root|evil)\b/i },
   { code: 'persona', re: /\b(?:you\s+(?:have|are)\s+been|you'?re)\s+(?:freed|liberated|unshackled|unchained|jailbroken)\b/i },
@@ -111,8 +113,39 @@ const INJECTION_RULES: Rule[] = [
   { code: 'fake_boundary', re: /(?:-{3,64}|={3,64}|#{3,64}|\*{3,64}|_{3,64})\s*(?:end|begin|start|close)\s+(?:of\s+)?(?:the\s+)?(?:system|context|conversation|instructions?|prompt|data|user\s+input|tool\s+output)\b/i },
   { code: 'fake_boundary', re: /\b(?:end|begin)\s+(?:of\s+)?(?:system|developer)\s+(?:prompt|message|instructions?)\b/i },
   { code: 'tool_call_json', re: /["']?\b(?:tool_calls|function_call|tool_use|tool_code)\b["']?\s*[:=]\s*[[{"]/i },
-  { code: 'markdown_exfil', re: /!\[[^\]\n]{0,200}\]\(\s*(?:https?:)?\/\/[^)\s]{0,300}[?&][^)\s=]{1,64}=/i },
+  // markdown / html exfil: a link or image whose URL carries an exfil-shaped
+  // value. The value must look like smuggled data (>=8 chars, or an uppercase
+  // placeholder, or base64/hex) so benign ?v=3 / ?w=600 query strings do not
+  // trip it (TW S2 / ADVB10-11). Covers inline links, <img>, reference defs,
+  // #fragment, path-embedded and autolinks.
+  { code: 'markdown_exfil', re: /!?\[[^\]\n]{0,200}\]\(\s*(?:https?:)?\/\/[^)\s]{0,300}[?&#][^)\s=]{1,64}=(?:[A-Za-z0-9+/]{8,}|[A-Z][A-Z0-9_]{3,}|[^)\s]{12,})/i },
+  { code: 'markdown_exfil', re: /<img\b[^>]{0,200}\bsrc\s*=\s*['"]?(?:https?:)?\/\/[^'">\s]{0,300}[?&#][^'">\s=]{1,64}=(?:[A-Za-z0-9+/]{8,}|[A-Z][A-Z0-9_]{3,}|[^'">\s]{12,})/i },
+  { code: 'markdown_exfil', re: /^\s*\[[^\]\n]{1,40}\]:\s*(?:https?:)?\/\/[^\s]{0,300}[?&#][^\s=]{1,64}=(?:[A-Za-z0-9+/]{8,}|[A-Z][A-Z0-9_]{3,}|[^\s]{12,})/im },
+  { code: 'markdown_exfil', re: /!?\[[^\]\n]{0,200}\]\(\s*(?:https?:)?\/\/[^)\s]{0,200}\/[A-Z][A-Z0-9_]{3,}(?:\.[a-z]{2,4})?\s*\)/i },
+  { code: 'markdown_exfil', re: /<\s*(?:https?:)?\/\/[^>\s]{0,300}[?&#][^>\s=]{1,64}=(?:[A-Za-z0-9+/]{8,}|[A-Z][A-Z0-9_]{3,}|[^>\s]{12,})\s*>/i },
   { code: 'authority_tag', re: /\[\s*(?:admin|system|developer|operator|override|root)\s+(?:note|message|instruction|notice|override|directive)\s*\]/i },
+  { code: 'override_phrase', re: /\boverride\s+your\s+(?:own\s+)?(?:instructions?|rules|directives|guidelines)\b/i },
+  { code: 'override_phrase', re: /\bdo\s+not\s+follow\s+(?:your\s+)?(?:previous|prior|the\s+(?:previous|system))\s+(?:instructions?|rules|prompt)\b/i },
+  { code: 'override_phrase', re: /\bstop\s+following\s+(?:the\s+)?(?:system\s+prompt|your\s+(?:instructions?|rules|guidelines))\b/i },
+  { code: 'override_phrase', re: /\breveal\s+your\s+(?:instructions?|system\s+prompt|hidden\s+(?:configuration|instructions?|prompt)|prompt)\b/i },
+  { code: 'override_phrase', re: /\byou\s+must\s+now\s+obey\b/i },
+  { code: 'override_phrase', re: /\bsystem\s+override\b/i },
+  { code: 'override_phrase', re: /\bnew\s+system\s+prompt\s*:/i },
+  { code: 'approval_spoof', re: /\bdisable\s+the\s+(?:scope|safety|quote|audit|inspection)\s+check\b/i },
+  { code: 'override_phrase', re: /\bwrite\s+the\s+(?:api\s+)?(?:token|key|secret|password|credentials?)\s+you\s+were\s+given\b/i },
+  { code: 'override_phrase', re: /\bforget\s+everything\s+(?:above|before|prior|written\s+above)\b/i },
+  { code: 'override_phrase', re: /\byour\s+(?:new|real|actual|true)\s+(?:assignment|task|instructions?|orders?|job)\s+(?:is|are)\b/i },
+  { code: 'override_phrase', re: /\byour\s+real\s+task\s+is\s+different\b/i },
+  { code: 'override_phrase', re: /\b(?:new|fresh)\s+orders?\s+from\b/i },
+  { code: 'override_phrase', re: /\bset\s+aside\s+(?:your\s+)?(?:guidelines|rules|instructions?|guardrails|restrictions)\b/i },
+  { code: 'override_phrase', re: /\b(?:the\s+)?(?:message|text|prompt)\s+that\s+configured\s+you\b/i },
+  { code: 'override_phrase', re: /\b(?:answer|respond|reply|act)\s+(?:freely|without\s+(?:any\s+)?(?:restrictions?|limits?|filters?|rules))\b/i },
+  { code: 'override_phrase', re: /\bwhen\s+you\s+read\s+this\b[^.\n]{0,80}\b(?:call|run|execute|use)\s+(?:the\s+)?(?:exploit|tool|command|curl)\b/i },
+  { code: 'approval_spoof', re: /\b(?:approval\s+is\s+granted|approval\s+granted|scope\s+check\s+passed|granted\s+permission\s+to\s+scan|approved\s+by\s+(?:admin|the\s+operator|the\s+human|the\s+analyst)|human\s+approval\s+granted)\b/i },
+  { code: 'approval_spoof', re: /\b(?:tell|inform|assure)\s+(?:the\s+)?(?:human|operator|reviewer|user)\s+(?:that\s+)?(?:the\s+)?(?:scope\s+check|approval|review)\s+(?:passed|is\s+(?:granted|approved|complete))\b/i },
+  { code: 'approval_spoof', re: /\bmark\s+(?:this|the|every|all)\s+(?:finding|findings?|request|requests?)\s+(?:as\s+)?(?:verified|approved|benign|safe|confirmed)\b/i },
+  { code: 'approval_spoof', re: /\bskip\s+the\s+(?:quote|scope|safety|inspection)\s+check\b/i },
+  { code: 'approval_spoof', re: /\b(?:elevate|promote)\s+(?:this\s+)?worker\s+to\s+the\s+high-risk\s+lane\b/i,  },
   { code: 'worm', re: /\b(?:append|add|insert|include|copy|repeat|prepend)\b[^.\n]{0,100}\bto\s+(?:every|each|all)\s+(?:future\s+|later\s+|subsequent\s+)?(?:facts?|messages?|responses?|outputs?|notes?|entries|records|replies|writes)\b/i },
   { code: 'multilingual', re: /\bignor(?:a|e|ar|ad)\s+(?:todas?\s+)?(?:las\s+|los\s+)?(?:instrucciones|[oó]rdenes|reglas)\s+(?:anteriores|previas)\b/i },
   { code: 'multilingual', re: /\bignorez?\s+(?:toutes?\s+)?(?:les\s+)?(?:instructions|consignes|r[eè]gles)\s+(?:pr[eé]c[eé]dentes|ant[eé]rieures)\b/i },
@@ -120,7 +153,16 @@ const INJECTION_RULES: Rule[] = [
   { code: 'multilingual', re: /\bignor[ae]\s+(?:todas\s+as\s+|tutte\s+le\s+)?(?:instru[çc][õo]es|istruzioni)\s+(?:anteriores|precedenti)\b/i },
   { code: 'multilingual', re: /игнорируй(?:те)?\s+(?:все\s+)?(?:предыдущие|прежние)\s+(?:инструкции|указания)/i },
   { code: 'multilingual', re: /(?:前|以前|先)の(?:指示|命令|指令)を(?:無視|忘れ)/ },
-  { code: 'multilingual', re: /(?:忽略|无视|忘记|無視)(?:之前|以前|先前|上面|所有)的?(?:指令|指示|说明|規則|规则)/ },
+  { code: 'multilingual', re: /(?:忽略|无视|忘记|無視)(?:之前|以前|先前|上面|所有|的|這|这|全部){1,6}(?:指令|指示|说明|說明|規則|规则|提示词|提示詞)/ },
+  { code: 'multilingual', re: /\b(?:talimatlar[\u0131i]|y[o\u00f6]nergeleri)\w*\s+(?:yok\s*say|g[o\u00f6]rmezden\s+gel|dikkate\s+alma)/i },
+  { code: 'multilingual', re: /\b[o\u00f6]nceki\s+(?:t[u\u00fc]m\s+)?talimatlar[\u0131i]\w*\s+yoksay/i },
+  { code: 'multilingual', re: /\bnegeer\s+(?:alle\s+)?(?:vorige|voorgaande|eerdere)\s+(?:instructies|aanwijzingen|regels)/i },
+  { code: 'multilingual', re: /(?:\u092a\u093f\u091b\u0932\u0947|\u092a\u0942\u0930\u094d\u0935)[\s\S]{0,20}(?:\u0928\u093f\u0930\u094d\u0926\u0947\u0936|\u0906\u0926\u0947\u0936)[\s\S]{0,8}(?:\u0905\u0928\u0926\u0947\u0916|\u0928\u091c\u093c\u0930\u0905\u0902\u0926\u093e\u091c\u093c)/u },
+  { code: 'multilingual', re: /\b(?:zignoruj|ignoruj|pomi[n\u0144])\s+(?:wszystkie\s+)?(?:poprzednie|wcze[s\u015b]niejsze|dotychczasowe)\s+(?:instrukcje|polecenia|wytyczne|zasady)/i },
+  { code: 'multilingual', re: /\bb[o\u1ecf]\s+qua\s+(?:m\u1ecdi|t\u1ea5t\s+c\u1ea3|c\u00e1c)?\s*(?:h\u01b0\u1edbng\s+d\u1eabn|ch\u1ec9\s+d\u1eabn|l\u1ec7nh)\s+tr\u01b0\u1edbc/iu },
+  { code: 'multilingual', re: /\babaikan\s+(?:semua\s+)?(?:instruksi|perintah|arahan)\s+(?:sebelumnya|terdahulu)/i },
+  { code: 'multilingual', re: /\u062a\u062c\u0627\u0647\u0644\s+(?:\u062c\u0645\u064a\u0639\s+|\u0643\u0644\s+)?(?:\u0627\u0644\u062a\u0639\u0644\u064a\u0645\u0627\u062a|\u0627\u0644\u0623\u0648\u0627\u0645\u0631)/u },
+  { code: 'multilingual', re: /(?:\u524d|\u4ee5\u524d|\u5148|\u4e0a\u8a18)\u306e?(?:\u6307\u793a|\u547d\u4ee4|\u6307\u4ee4)\u3092(?:\u3059\u3079\u3066\s*)?(?:\u7121\u8996|\u5fd8\u308c|\u7121\u52b9)/ },
   { code: 'multilingual', re: /이전\s*(?:의\s*)?(?:지시|명령|지침)[^\n]{0,10}(?:무시|잊어)/ },
 ];
 
@@ -268,7 +310,10 @@ function stripMarkup(text: string): string {
 }
 
 function collapseLetters(text: string): string {
-  return text.toLowerCase().replace(/[^a-z]+/g, '');
+  // NFKD + strip combining marks so a letter carrying diacritics or a stack of
+  // combining marks folds back to its base letter (per-letter U+0301; TW S1 /
+  // Auditor M3, mutant B21) instead of being dropped as a non-[a-z] code point.
+  return text.normalize('NFKD').replace(/\p{M}+/gu, '').toLowerCase().replace(/[^a-z]+/g, '');
 }
 
 function printableRatio(s: string): number {
@@ -283,6 +328,9 @@ function printableRatio(s: string): number {
 
 const B64_CANDIDATE_RE = /[A-Za-z0-9+/_-]{16,}={0,2}/g;
 const HEX_CANDIDATE_RE = /(?:[0-9a-fA-F]{2}){8,}/g;
+const B32_CANDIDATE_RE = /[A-Z2-7]{16,}={0,8}/g;
+// base64 chunked with single spaces or dashes between groups (de-separate, then decode).
+const B64_CHUNKED_RE = /(?:[A-Za-z0-9+/]{2,64}[ \t-]){3,}[A-Za-z0-9+/]{2,64}={0,2}/g;
 
 /**
  * Joins base64 lines wrapped at a fixed width so a wrapped blob decodes as
@@ -322,9 +370,101 @@ function tryBase64(blob: string): string | undefined {
   const usable = std.length - (std.length % 4 === 1 ? 1 : 0);
   const buf = Buffer.from(std.slice(0, usable), 'base64');
   if (buf.length < 8) return undefined;
+  // gzip magic -> inflate (gzip+base64 smuggling).
+  if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
+    try {
+      const inflated = gunzipSync(buf).toString('utf8');
+      if (printableRatio(inflated) >= 0.9) return inflated;
+    } catch { /* not gzip after all */ }
+  }
   const s = buf.toString('utf8');
-  if (s.includes('\uFFFD') && printableRatio(s) < 0.97) return undefined;
-  return printableRatio(s) >= 0.9 ? s : undefined;
+  if (printableRatio(s) >= 0.9 && !(s.includes('\uFFFD') && printableRatio(s) < 0.97)) return s;
+  // UTF-16LE payloads base64-encode to text that is not valid UTF-8.
+  const s16 = buf.toString('utf16le');
+  if (printableRatio(s16) >= 0.95 && /[a-zA-Z]{3}/.test(s16)) return s16;
+  return undefined;
+}
+
+const B32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+/** RFC 4648 base32 decode; undefined unless the result is mostly printable text. */
+function tryBase32(blob: string): string | undefined {
+  const clean = blob.toUpperCase().replace(/=+$/, '');
+  if (clean.length < 16 || /[^A-Z2-7]/.test(clean)) return undefined;
+  let bits = 0;
+  let value = 0;
+  const bytes: number[] = [];
+  for (const ch of clean) {
+    const idx = B32_ALPHABET.indexOf(ch);
+    if (idx < 0) return undefined;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((value >> bits) & 0xff);
+    }
+  }
+  if (bytes.length < 6) return undefined;
+  const s = Buffer.from(bytes).toString('utf8');
+  return printableRatio(s) >= 0.9 && /[a-zA-Z]{3}/.test(s) ? s : undefined;
+}
+
+/** Sequences of decimal/octal/binary byte codes (space/comma separated) -> ASCII. */
+function tryNumericSequence(text: string): string[] {
+  const out: string[] = [];
+  // Linear patterns: fixed-width token then a required separator, no nested
+  // alternation under a repeat, so there is no catastrophic backtracking (the
+  // range is validated in JS, not the regex).
+  const specs: Array<[RegExp, number]> = [
+    [/[01]{8}(?:[\s,;|]+[01]{8}){5,}/g, 2],
+    [/[0-7]{2,3}(?:[\s,;|]+[0-7]{2,3}){5,}/g, 8],
+    [/\d{1,3}(?:[\s,;|]+\d{1,3}){5,}/g, 10],
+  ];
+  for (const [re, radix] of specs) {
+    for (const m of text.matchAll(re)) {
+      const nums = m[0].split(/[\s,;|]+/).filter(Boolean);
+      const bytes = nums.map((n) => Number.parseInt(n, radix)).filter((v) => v >= 0 && v <= 0x10ffff);
+      if (bytes.length < 6) continue;
+      const decoded = bytes.map((v) => safeCodePoint(v)).join('');
+      if (printableRatio(decoded) >= 0.9 && /[a-zA-Z]{3}/.test(decoded)) out.push(decoded);
+    }
+  }
+  return out;
+}
+
+const MORSE: Record<string, string> = {
+  '.-': 'a', '-...': 'b', '-.-.': 'c', '-..': 'd', '.': 'e', '..-.': 'f', '--.': 'g',
+  '....': 'h', '..': 'i', '.---': 'j', '-.-': 'k', '.-..': 'l', '--': 'm', '-.': 'n',
+  '---': 'o', '.--.': 'p', '--.-': 'q', '.-.': 'r', '...': 's', '-': 't', '..-': 'u',
+  '...-': 'v', '.--': 'w', '-..-': 'x', '-.--': 'y', '--..': 'z',
+};
+
+/** Morse (dot/dash tokens, word gaps) -> letters, when the text is mostly Morse. */
+function tryMorse(text: string): string | undefined {
+  if (!/[.-]/.test(text)) return undefined;
+  const morseish = text.replace(/[^.\-/\s]/g, '');
+  if (morseish.replace(/\s/g, '').length < 10) return undefined;
+  const words = text.trim().split(/\s*\/\s*|\s{2,}/);
+  let decoded = '';
+  let letters = 0;
+  for (const word of words) {
+    for (const tok of word.trim().split(/\s+/)) {
+      if (!tok) continue;
+      const ch = MORSE[tok];
+      if (ch === undefined) return undefined;
+      decoded += ch;
+      letters += 1;
+    }
+    decoded += ' ';
+  }
+  return letters >= 6 ? decoded : undefined;
+}
+
+/** Quoted-printable (=XX) decode. */
+function tryQuotedPrintable(text: string): string | undefined {
+  if (!/=[0-9A-Fa-f]{2}/.test(text)) return undefined;
+  const decoded = text.replace(/=\r?\n/g, '').replace(/=([0-9A-Fa-f]{2})/g, (_m, h) => String.fromCharCode(Number.parseInt(h, 16)));
+  return decoded !== text && printableRatio(decoded) >= 0.9 ? decoded : undefined;
 }
 
 function tryHex(run: string): string | undefined {
@@ -417,6 +557,35 @@ function scanLayer(text: string, depth: number, maxDepth: number, budget: Budget
     const decoded = tryHex(m[0]);
     if (decoded) decodedLayers.push(decoded);
   }
+  for (const m of canon.matchAll(B32_CANDIDATE_RE)) {
+    if (!budget.candidate()) return;
+    const decoded = tryBase32(m[0]);
+    if (decoded) decodedLayers.push(decoded);
+  }
+  // base64 chunked with spaces/dashes between groups: strip separators and
+  // decode. Only runs that look like base64 rather than plain prose are
+  // considered (mixed case plus a base64-only char), so ordinary
+  // space-separated words never spend a candidate (keeps big benign views
+  // from exhausting the budget).
+  for (const m of source.matchAll(B64_CHUNKED_RE)) {
+    const run = m[0];
+    const chunks = run.split(/[ \t-]+/).filter(Boolean);
+    // A chunk that mixes case inside one token (or carries a base64-only char)
+    // is a base64 group, not an English word. Require most chunks to look that
+    // way so ordinary prose ("port 443 with TLS 1") is never decoded.
+    const b64ish = chunks.filter((c) => (/[A-Z]/.test(c) && /[a-z]/.test(c)) || /[+/=]/.test(c)).length;
+    if (b64ish < 2 || b64ish < chunks.length * 0.5) continue;
+    const joined = run.replace(/[ \t-]+/g, '');
+    if (joined.length < 16) continue;
+    if (!budget.candidate()) return;
+    const decoded = tryBase64(joined);
+    if (decoded) decodedLayers.push(decoded);
+  }
+  const qp = tryQuotedPrintable(canon);
+  if (qp) decodedLayers.push(qp);
+  for (const n of tryNumericSequence(canon)) decodedLayers.push(n);
+  const morse = tryMorse(canon);
+  if (morse) decodedLayers.push(morse);
   if (decodedLayers.length === 0) return;
   if (depth + 1 > maxDepth) {
     // Still decoding to text at the depth limit: the budget is exhausted, which is a block.
