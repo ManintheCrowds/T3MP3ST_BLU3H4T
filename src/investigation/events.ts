@@ -38,7 +38,8 @@ export type BoardEventBody =
   | { type: 'reason_acquired'; worker: string }
   | { type: 'reason_released'; worker: string }
   | { type: 'reason_expired'; worker: string }
-  | { type: 'leases_dropped_on_open'; intentIds: string[] };
+  | { type: 'leases_dropped_on_open'; intentIds: string[] }
+  | { type: 'board_opened_ungated' };
 
 export type BoardEvent = Base & BoardEventBody;
 
@@ -59,4 +60,5 @@ export const BOARD_EVENT_TYPES: ReadonlySet<BoardEventType> = new Set<BoardEvent
   'reason_released',
   'reason_expired',
   'leases_dropped_on_open',
+  'board_opened_ungated',
 ]);

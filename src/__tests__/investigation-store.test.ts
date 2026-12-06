@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { BoardError, InvestigationBoard, type BoardOptions } from '../investigation/board.js';
 import type { BoardEvent } from '../investigation/events.js';
 import { BoardStoreError, JsonlBoardStore, MemoryBoardStore, validateBoardEvent, type BoardStore } from '../investigation/store.js';
+import { allowAllGate } from './helpers/board-gates.js';
 
 const dirs: string[] = [];
 function journalPath(): string {
@@ -24,6 +25,7 @@ const options = (): BoardOptions => ({
   claimTtlMs: 1000,
   reasonTtlMs: 1000,
   clock: () => now,
+  contentGate: allowAllGate(),
 });
 
 async function populate(board: InvestigationBoard) {

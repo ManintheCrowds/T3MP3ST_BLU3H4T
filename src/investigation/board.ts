@@ -21,7 +21,7 @@ import type { HITLGateManager } from '../governance/hitl.js';
 import type { RiskTierGate } from '../governance/risk-tiers.js';
 import { ClaimGate, type ClaimDecision } from './claim-gate.js';
 import {
-  passThroughContentGate,
+  isUnsafeNoContentGate,
   type BoardContentGate,
   type BoardView,
   type IntentState,
@@ -72,8 +72,11 @@ export interface BoardOptions {
   claimTtlMs?: number;
   reasonTtlMs?: number;
   clock?: Clock;
-  /** The one seam for board reads and writes. Defaults to pass-through until SCP is wired. */
-  contentGate?: BoardContentGate;
+  /**
+   * The one seam for board reads and writes. Required: pass an SCP-backed gate,
+   * or UNSAFE_NO_CONTENT_GATE to opt out explicitly (tests only).
+   */
+  contentGate: BoardContentGate;
 }
 
 export interface ProposeIntentInput {
@@ -130,6 +133,8 @@ export class InvestigationBoard {
   private store?: BoardStore;
   private unflushed: BoardEvent[] = [];
   private storeFailure?: Error;
+  private readonly ungated: boolean;
+  private ungatedJournaled = false;
 
   constructor(options: BoardOptions) {
     this.missionId = requireText(options.missionId, 'missionId');
@@ -138,7 +143,12 @@ export class InvestigationBoard {
     this.claims = new LeaseTable({ ttlMs: options.claimTtlMs ?? DEFAULT_CLAIM_TTL_MS, clock: this.clock });
     this.reasonLock = new LeaseTable({ ttlMs: options.reasonTtlMs ?? DEFAULT_REASON_TTL_MS, clock: this.clock });
     this.gate = new ClaimGate({ scope: options.scope, riskTiers: options.riskTiers, hitl: options.hitl });
-    this.content = options.contentGate ?? passThroughContentGate;
+    const gate = options.contentGate;
+    if (!gate || typeof gate.inspectWrite !== 'function' || typeof gate.inspectRead !== 'function') {
+      throw new BoardError('bad_input', 'a contentGate is required (use UNSAFE_NO_CONTENT_GATE to opt out explicitly)');
+    }
+    this.content = gate;
+    this.ungated = isUnsafeNoContentGate(gate);
   }
 
   /**
@@ -402,6 +412,7 @@ export class InvestigationBoard {
     return {
       missionId: this.missionId,
       generatedAt: new Date(this.clock()).toISOString(),
+      contentGate: this.ungated ? 'none' : 'configured',
       nodes: this.graph.listNodes(),
       edges: this.graph.listEdges(),
       anchors: this.graph.listAnchors(),
@@ -433,6 +444,7 @@ export class InvestigationBoard {
         throw new BoardError('store_failed', `board journal failed earlier: ${this.storeFailure.message}`);
       }
       try {
+        this.noteUngated();
         return await fn();
       } finally {
         await this.flush();
@@ -456,6 +468,14 @@ export class InvestigationBoard {
     this.journal.push(event);
     if (this.store) this.unflushed.push(event);
     return event;
+  }
+
+  /** Journals, once per board instance, that this board runs without a content gate. */
+  private noteUngated(): void {
+    if (this.ungated && !this.ungatedJournaled) {
+      this.ungatedJournaled = true;
+      this.commit({ type: 'board_opened_ungated' });
+    }
   }
 
   private async flush(): Promise<void> {
@@ -540,6 +560,7 @@ export class InvestigationBoard {
       case 'reason_acquired':
       case 'reason_released':
       case 'reason_expired':
+      case 'board_opened_ungated':
         return;
       default: {
         const unknown: never = event;

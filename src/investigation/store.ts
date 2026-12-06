@@ -43,6 +43,7 @@ const STRING_FIELDS: Record<BoardEvent['type'], readonly string[]> = {
   reason_released: ['worker'],
   reason_expired: ['worker'],
   leases_dropped_on_open: [],
+  board_opened_ungated: [],
 };
 
 const isNonEmptyString = (value: unknown): value is string => typeof value === 'string' && value.length > 0;

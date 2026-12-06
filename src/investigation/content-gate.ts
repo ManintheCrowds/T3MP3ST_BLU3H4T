@@ -55,6 +55,8 @@ export interface ReasonLockState {
 export interface BoardView {
   missionId: string;
   generatedAt: string;
+  /** 'none' when the board was built with UNSAFE_NO_CONTENT_GATE. */
+  contentGate: 'configured' | 'none';
   nodes: InvestigationNode[];
   edges: InvestigationEdge[];
   anchors: InvestigationAnchor[];
@@ -81,12 +83,23 @@ export interface BoardContentGate {
   inspectRead(read: BoardRead): Promise<BoardReadVerdict>;
 }
 
-/** Default gate: stores and returns content unchanged. Replace with an SCP-backed gate. */
-export const passThroughContentGate: BoardContentGate = {
-  async inspectWrite(write) {
+/**
+ * Explicit opt-out: a board built with this stores and returns content
+ * unchanged. It is for tests and local experiments only. A board using it
+ * stamps `contentGate: 'none'` on every view and export and journals a
+ * `board_opened_ungated` event, so the missing gate is never silent.
+ * There is no default: a board without a contentGate refuses to start.
+ */
+export const UNSAFE_NO_CONTENT_GATE: BoardContentGate & { readonly unsafe: true } = Object.freeze({
+  unsafe: true as const,
+  async inspectWrite(write: BoardWrite): Promise<BoardWriteVerdict> {
     return { action: 'allow', text: write.text };
   },
-  async inspectRead(read) {
+  async inspectRead(read: BoardRead): Promise<BoardReadVerdict> {
     return { action: 'allow', view: read.view };
   },
-};
+});
+
+export function isUnsafeNoContentGate(gate: unknown): boolean {
+  return gate === UNSAFE_NO_CONTENT_GATE;
+}

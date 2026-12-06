@@ -1,10 +1,11 @@
+import { allowAllGate } from './helpers/board-gates.js';
 import { describe, expect, it } from 'vitest';
 import { InvestigationBoard } from '../investigation/board.js';
 import type { BoardContentGate } from '../investigation/content-gate.js';
 import { BOARD_EXPORT_FORMAT, exportBoard, exportBoardMermaid } from '../investigation/export.js';
 
 async function populated(contentGate?: BoardContentGate) {
-  const board = new InvestigationBoard({ missionId: 'mission-1', scope: ['app.example.invalid'], clock: () => Date.parse('2026-12-06T12:00:00.000Z'), contentGate });
+  const board = new InvestigationBoard({ missionId: 'mission-1', scope: ['app.example.invalid'], clock: () => Date.parse('2026-12-06T12:00:00.000Z'), contentGate: contentGate ?? allowAllGate() });
   const goal = await board.addGoal({ author: 'operator-a', text: 'is the spike hostile' });
   await board.acquireReason('reasoner');
   const intent = await board.proposeIntent({ author: 'reasoner', text: 'resolve the host', target: 'app.example.invalid', tool: 'dns_lookup', from: [goal.id] });

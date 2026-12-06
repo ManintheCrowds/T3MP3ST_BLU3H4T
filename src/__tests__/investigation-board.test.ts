@@ -1,7 +1,8 @@
+import { allowAllGate } from './helpers/board-gates.js';
 import { describe, expect, it, vi } from 'vitest';
 import { HITLGateManager } from '../governance/hitl.js';
 import { BoardError, InvestigationBoard, type BoardOptions } from '../investigation/board.js';
-import type { BoardContentGate } from '../investigation/content-gate.js';
+import { UNSAFE_NO_CONTENT_GATE, type BoardContentGate } from '../investigation/content-gate.js';
 
 const SCOPE = ['app.example.invalid', '192.0.2.10'];
 
@@ -14,6 +15,7 @@ function setup(overrides: Partial<BoardOptions> = {}) {
     claimTtlMs: 1000,
     reasonTtlMs: 1000,
     clock: () => now,
+    contentGate: allowAllGate(),
     ...overrides,
   });
   return { board, advance: (ms: number) => { now += ms; } };
@@ -328,5 +330,28 @@ describe('investigation board: findings and anchors', () => {
     const view = await board.read('reader');
     expect(view.edges).toContainEqual({ from: intent.id, to: finding.id, kind: 'proves' });
     expect(view.anchors).toEqual([{ nodeId: finding.id, assetId: 'asset-1' }]);
+  });
+});
+
+describe('investigation board: explicit content gate', () => {
+  it('refuses to start without a content gate', () => {
+    expect(() => new InvestigationBoard({ missionId: 'mission-1', scope: SCOPE } as unknown as BoardOptions)).toThrow(/contentGate is required/);
+    expect(() => new InvestigationBoard({ missionId: 'mission-1', scope: SCOPE, contentGate: {} } as unknown as BoardOptions)).toThrow(BoardError);
+  });
+
+  it('marks views from a configured gate as configured', async () => {
+    const { board } = setup();
+    expect((await board.read('reader')).contentGate).toBe('configured');
+    expect(board.events().some((e) => e.type === 'board_opened_ungated')).toBe(false);
+  });
+
+  it('stamps an explicitly ungated board and journals it once', async () => {
+    const { board } = setup({ contentGate: UNSAFE_NO_CONTENT_GATE });
+    await board.addHint({ creator: 'operator-a', text: 'one' });
+    await board.addHint({ creator: 'operator-a', text: 'two' });
+    expect((await board.read('reader')).contentGate).toBe('none');
+    expect(JSON.parse(await board.export('reader', 'json')).contentGate).toBe('none');
+    expect(board.events().filter((e) => e.type === 'board_opened_ungated')).toHaveLength(1);
+    expect(board.events()[0].type).toBe('board_opened_ungated');
   });
 });
