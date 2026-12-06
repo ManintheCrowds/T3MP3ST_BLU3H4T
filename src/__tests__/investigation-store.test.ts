@@ -4,9 +4,9 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { BoardError, InvestigationBoard, type BoardOptions } from '../investigation/board.js';
 import type { BoardEvent } from '../investigation/events.js';
-import { BoardStoreError, JsonlBoardStore, MemoryBoardStore, validateBoardEvent, type BoardStore } from '../investigation/store.js';
+import { BoardStoreError, MemoryBoardStore, sealJournalLine, validateBoardEvent, type BoardStore } from '../investigation/store.js';
 import { allowAllGate } from './helpers/board-gates.js';
-import { restartStore } from './helpers/journal.js';
+import { TEST_JOURNAL_KEY, restartStore } from './helpers/journal.js';
 import { BoardAuthority } from '../investigation/principals.js';
 
 const auth = new BoardAuthority();
@@ -57,7 +57,12 @@ describe('board journal: JSONL store', () => {
     await populate(board);
     const lines = readFileSync(file, 'utf8').trimEnd().split('\n');
     expect(lines.length).toBe(board.events().length);
-    lines.forEach((line) => expect(() => validateBoardEvent(JSON.parse(line))).not.toThrow());
+    lines.forEach((line) => {
+      const sealed = JSON.parse(line);
+      expect(Object.keys(sealed)).toEqual(['e', 'mac']);
+      expect(sealed.mac).toMatch(/^[0-9a-f]{64}$/);
+      expect(() => validateBoardEvent(sealed.e)).not.toThrow();
+    });
     if (process.platform !== 'win32') expect(statSync(file).mode & 0o777).toBe(0o600);
   });
 
@@ -91,7 +96,7 @@ describe('board journal: JSONL store', () => {
   });
 
   it('starts empty when the journal does not exist yet', async () => {
-    const board = await InvestigationBoard.open(options(), new JsonlBoardStore(journalPath()));
+    const board = await InvestigationBoard.open(options(), (await restartStore(journalPath())));
     expect(board.events()).toEqual([]);
   });
 
@@ -138,7 +143,8 @@ describe('board journal: JSONL store', () => {
   it('refuses a journal whose events do not apply', async () => {
     const file = journalPath();
     const orphan: BoardEvent = { v: 1, seq: 1, at: '2026-12-06T12:00:00.000Z', missionId: 'mission-1', type: 'intent_claimed', intentId: 'missing', by: { kind: 'worker', id: 'w' }, tier: 'low', humanApproved: false };
-    writeFileSync(file, `${JSON.stringify(orphan)}\n`);
+    // Sealed with the store's key, so it verifies and must fail on apply, not be quarantined.
+    writeFileSync(file, `${sealJournalLine(TEST_JOURNAL_KEY, '', orphan).line}\n`);
     await expect(InvestigationBoard.open(options(), (await restartStore(file)))).rejects.toThrow(/does not apply/);
   });
 
@@ -178,7 +184,7 @@ describe('board journal: store failures', () => {
     const { intent } = await populate(board);
     now += 2000;
     expect(await board.reap()).toEqual([intent.id]);
-    const types = (await store.load()).map((e) => e.type);
+    const types = (await store.load()).map((r) => r.event.type);
     expect(types).toContain('intent_expired');
     const reopened = await InvestigationBoard.open(options(), store);
     expect(reopened.events().some((e) => e.type === 'leases_dropped_on_open')).toBe(false);

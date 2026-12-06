@@ -7,6 +7,7 @@ import { InvestigationBoard } from '../investigation/board.js';
 import { BoardAuthority } from '../investigation/principals.js';
 import { JsonlBoardStore } from '../investigation/store.js';
 import { allowAllGate } from './helpers/board-gates.js';
+import { TEST_JOURNAL_KEY } from './helpers/journal.js';
 
 const auth = new BoardAuthority();
 const op = auth.human('operator-a');
@@ -20,7 +21,7 @@ function journalPath(): string {
   return path.join(dir, 'j.jsonl');
 }
 function store(file: string): JsonlBoardStore {
-  const s = new JsonlBoardStore(file);
+  const s = new JsonlBoardStore(file, { key: TEST_JOURNAL_KEY });
   stores.push(s);
   return s;
 }

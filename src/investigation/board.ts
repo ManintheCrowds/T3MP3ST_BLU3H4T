@@ -181,6 +181,32 @@ function snapshotInput<T extends object>(input: T): Readonly<T> {
   return Object.freeze(copy) as Readonly<T>;
 }
 
+export type QuarantineReason =
+  | 'unverified'
+  | 'not_authorized'
+  | 'out_of_scope'
+  | 'reason_lock'
+  | 'not_claimable'
+  | 'not_held'
+  | 'content_rejected'
+  | 'content_changed'
+  | 'content_gate_failed'
+  | 'depends_on_quarantined';
+
+/** A journal record skipped on replay. */
+export interface QuarantinedRecord {
+  readonly seq: number;
+  readonly type: BoardEvent['type'];
+  readonly reason: QuarantineReason;
+}
+
+const REPLAY_TEXT_KIND: Partial<Record<BoardEvent['type'], InvestigationKind>> = {
+  goal_added: 'goal',
+  intent_proposed: 'intent',
+  fact_recorded: 'fact',
+  hint_added: 'hint',
+};
+
 /** What events() exposes about one journaled event. No free text. */
 export type BoardEventSummary = Readonly<Omit<BoardEvent, 'text'> & { textLength?: number }>;
 
@@ -214,6 +240,7 @@ export class InvestigationBoard {
   #store?: BoardStore;
   #unflushed: BoardEvent[] = [];
   #storeFailure?: Error;
+  readonly #quarantine: QuarantinedRecord[] = [];
   #closed = false;
   readonly #ungated: boolean;
   readonly #gateTimeoutMs: number;
@@ -283,22 +310,49 @@ export class InvestigationBoard {
     return board;
   }
 
+  /**
+   * Rebuilds state from the journal. Nothing in it is trusted as-is:
+   *   - records the store cannot verify (bad or missing MAC) are quarantined;
+   *   - every text is re-run through inspectWrite (source 'replay') and must
+   *     come back allowed and unchanged;
+   *   - authority is re-checked against the replayed state: goals and hints
+   *     need a human, proposals an in-scope target and the reason lock at
+   *     that point, claims an in-scope target and an open intent, and facts,
+   *     releases and conclusions the claim holder;
+   *   - tier and humanApproved are recomputed / cleared, never read back;
+   *   - records that depend on a quarantined record are quarantined too.
+   * Quarantined records are skipped (listed by quarantined(), without text).
+   * A wrong mission, out-of-order sequence or a verified record that does
+   * not apply still fails the whole replay.
+   */
   async #replayFrom(store: BoardStore): Promise<void> {
     if (this.#store || this.#journal.length > 0) throw new BoardError('replay_failed', 'board already has state');
-    const events = await store.load();
+    const records = await store.load();
     let last = 0;
-    for (const event of events) {
-      if (event.missionId !== this.missionId) {
-        throw new BoardError('replay_failed', `journal event ${event.seq} belongs to another mission`);
+    const lost = new Set<string>();
+    let reasonHolder: PrincipalRef | undefined;
+    for (const { event: stored, verified } of records) {
+      if (stored.missionId !== this.missionId) {
+        throw new BoardError('replay_failed', `journal event ${stored.seq} belongs to another mission`);
       }
-      if (event.seq <= last) throw new BoardError('replay_failed', `journal seq ${event.seq} is out of order`);
+      if (stored.seq <= last) throw new BoardError('replay_failed', `journal seq ${stored.seq} is out of order`);
+      last = stored.seq;
+      this.#seq = Math.max(this.#seq, stored.seq);
+      const checked = verified ? await this.#replayCheck(stored, lost, reasonHolder) : { reason: 'unverified' as const };
+      if ('reason' in checked) {
+        this.#quarantine.push(Object.freeze({ seq: stored.seq, type: stored.type, reason: checked.reason }));
+        if ('nodeId' in stored && NODE_EVENTS.has(stored.type)) lost.add(stored.nodeId);
+        continue;
+      }
+      const event = checked.event;
       try {
         this.#apply(event);
       } catch (err) {
         throw new BoardError('replay_failed', `journal event ${event.seq} does not apply`, err);
       }
       this.#journal.push(structuredClone(event));
-      last = event.seq;
+      if (event.type === 'reason_acquired') reasonHolder = { ...event.by };
+      if (event.type === 'reason_released' || event.type === 'reason_expired') reasonHolder = undefined;
     }
     this.#store = store;
     const stillClaimed = [...this.#intents.values()].filter((record) => record.status === 'claimed').map((record) => record.id);
@@ -307,6 +361,78 @@ export class InvestigationBoard {
         this.#commit({ type: 'leases_dropped_on_open', intentIds: stillClaimed });
       });
     }
+  }
+
+  /** Re-validates one verified journal record. Returns the event to apply, or why it is quarantined. */
+  async #replayCheck(event: BoardEvent, lost: ReadonlySet<string>, reasonHolder: PrincipalRef | undefined): Promise<{ event: BoardEvent } | { reason: QuarantineReason }> {
+    const refs: string[] = [];
+    if ('intentId' in event) refs.push(event.intentId);
+    if (event.type === 'anchor_added') refs.push(event.nodeId);
+    if (event.type === 'hint_added' && event.about !== undefined) refs.push(event.about);
+    if (event.type === 'intent_proposed') refs.push(...event.from.map((source) => source.nodeId));
+    if (refs.some((id) => lost.has(id))) return { reason: 'depends_on_quarantined' };
+
+    switch (event.type) {
+      case 'goal_added':
+      case 'hint_added':
+        if (event.by.kind !== 'human') return { reason: 'not_authorized' };
+        break;
+      case 'intent_proposed': {
+        let canonical: string;
+        try {
+          canonical = canonicalIntentTarget(event.target);
+        } catch {
+          return { reason: 'out_of_scope' };
+        }
+        if (canonical !== event.target || !this.#gate.inScope(canonical)) return { reason: 'out_of_scope' };
+        if (!sameRef(reasonHolder, event.by)) return { reason: 'reason_lock' };
+        break;
+      }
+      case 'intent_claimed': {
+        const record = this.#intents.get(event.intentId);
+        if (!record) break; // fails apply below: a verified record that does not apply
+        if (!this.#gate.inScope(record.target)) return { reason: 'out_of_scope' };
+        if (record.status !== 'open') return { reason: 'not_claimable' };
+        // Tier and approval are never taken from the journal.
+        return { event: { ...event, tier: this.#gate.tierFor(record.tool), humanApproved: false } };
+      }
+      case 'fact_recorded':
+      case 'intent_released':
+      case 'intent_concluded': {
+        const record = this.#intents.get(event.intentId);
+        if (!record) break;
+        if (record.status !== 'claimed' || !sameRef(record.holder, event.by)) return { reason: 'not_held' };
+        break;
+      }
+      case 'leases_dropped_on_open': {
+        const intentIds = event.intentIds.filter((id) => !lost.has(id));
+        return { event: { ...event, intentIds } };
+      }
+      default:
+        break;
+    }
+
+    if ('text' in event) {
+      const kind = REPLAY_TEXT_KIND[event.type];
+      if (kind) {
+        const origin: NodeOrigin = event.type === 'fact_recorded' ? 'tool' : this.#originOf(event.by);
+        const fields = event.type === 'intent_proposed' ? { target: event.target, tool: event.tool } : undefined;
+        try {
+          const screened = await this.#screenWrite(kind, event.by, origin, event.text, fields, 'replay');
+          if (screened !== event.text) return { reason: 'content_changed' };
+        } catch (err) {
+          if (err instanceof BoardError && err.code === 'content_rejected') return { reason: 'content_rejected' };
+          if (err instanceof BoardError) return { reason: 'content_gate_failed' };
+          throw err;
+        }
+      }
+    }
+    return { event };
+  }
+
+  /** Journal records skipped on open, with the reason. No text. */
+  quarantined(): readonly QuarantinedRecord[] {
+    return [...this.#quarantine];
   }
 
   // ---------------------------------------------------------------------------
@@ -655,10 +781,11 @@ export class InvestigationBoard {
    */
   async #screenWrite(
     kind: InvestigationKind,
-    by: Principal,
+    by: PrincipalRef,
     origin: NodeOrigin,
     raw: unknown,
     fields?: Record<string, string>,
+    source: 'live' | 'replay' = 'live',
   ): Promise<string> {
     let text = requireText(raw, `${kind} text`);
     if (text.length > MAX_BOARD_TEXT_LENGTH) throw new BoardError('bad_input', `${kind} text too long`);
@@ -672,10 +799,11 @@ export class InvestigationBoard {
             missionId: this.missionId,
             kind,
             author: by.id,
-            principal: ref(by),
+            principal: { kind: by.kind, id: by.id },
             origin,
             text: current,
             fields: frozenFields,
+            source,
           }),
         ),
       );

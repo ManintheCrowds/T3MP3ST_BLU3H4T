@@ -6,6 +6,7 @@ import { InvestigationBoard } from '../investigation/board.js';
 import { BoardAuthority } from '../investigation/principals.js';
 import { JsonlBoardStore, type JsonlBoardStoreOptions } from '../investigation/store.js';
 import { allowAllGate } from './helpers/board-gates.js';
+import { TEST_JOURNAL_KEY } from './helpers/journal.js';
 
 const auth = new BoardAuthority();
 const op = auth.human('operator-a');
@@ -20,7 +21,7 @@ function journalPath(): string {
 }
 async function store(file: string, opts?: JsonlBoardStoreOptions): Promise<JsonlBoardStore> {
   for (const s of stores.splice(0)) await s.close();
-  const s = new JsonlBoardStore(file, opts);
+  const s = new JsonlBoardStore(file, { key: TEST_JOURNAL_KEY, ...opts });
   stores.push(s);
   return s;
 }
@@ -61,7 +62,7 @@ describe('journal size and event caps', () => {
   });
 
   it('rejects malformed limits', () => {
-    expect(() => new JsonlBoardStore('j.jsonl', { maxBytes: 0 })).toThrow();
-    expect(() => new JsonlBoardStore('j.jsonl', { maxEvents: 1.5 })).toThrow();
+    expect(() => new JsonlBoardStore('j.jsonl', { key: TEST_JOURNAL_KEY, maxBytes: 0 })).toThrow();
+    expect(() => new JsonlBoardStore('j.jsonl', { key: TEST_JOURNAL_KEY, maxEvents: 1.5 })).toThrow();
   });
 });

@@ -7,6 +7,7 @@
  * leaves behind: it is ignored on load and cut before the next append.
  */
 
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { constants as fsc, promises as fs } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { BOARD_EVENT_TYPES, BOARD_EVENT_VERSION, type BoardEvent } from './events.js';
@@ -24,11 +25,22 @@ const FIELD_GRAMMAR: Record<string, RegExp> = {
   findingRef: FINDING_REF_FIELD,
 };
 
+/** One stored event and whether the store could prove it wrote it. */
+export interface JournalRecord {
+  event: BoardEvent;
+  /**
+   * True only when the store vouches for the record (a valid MAC chain link
+   * for JsonlBoardStore; always for MemoryBoardStore). The board
+   * quarantines unverified records on replay.
+   */
+  verified: boolean;
+}
+
 export interface BoardStore {
   /** Appends events in order. Resolves once they are durable enough to replay. */
   append(events: readonly BoardEvent[]): Promise<void>;
-  /** Every stored event, in order. */
-  load(): Promise<BoardEvent[]>;
+  /** Every stored record, in order. */
+  load(): Promise<JournalRecord[]>;
   /** Releases any lock or handle the store holds. Optional. */
   close?(): Promise<void>;
 }
@@ -155,12 +167,50 @@ export class MemoryBoardStore implements BoardStore {
     for (const event of events) this.events.push(structuredClone(validateBoardEvent(event)));
   }
 
-  async load(): Promise<BoardEvent[]> {
-    return this.events.map((event) => structuredClone(event));
+  /** In-process memory: every record is one this store wrote, so all are verified. */
+  async load(): Promise<JournalRecord[]> {
+    return this.events.map((event) => ({ event: structuredClone(event), verified: true }));
   }
 }
 
+/** Env var holding the journal MAC key when none is passed in options. */
+export const JOURNAL_KEY_ENV = 'T3MP3ST_BOARD_JOURNAL_KEY';
+const MIN_KEY_BYTES = 32;
+/** Room for the {"e":…,"mac":"…"} wrapper around one event. */
+const SEAL_OVERHEAD_BYTES = 128;
+
+/**
+ * The MAC for one journal line: HMAC-SHA256 over the previous line's stored
+ * MAC and this line's event JSON. Chaining on the stored MAC means an edited
+ * or inserted line fails, and so does the line after a deleted one.
+ */
+export function journalMac(key: Buffer, prevMac: string, eventJson: string): string {
+  return createHmac('sha256', key).update(prevMac).update('\n').update(eventJson).digest('hex');
+}
+
+/** One sealed journal line (no newline). */
+export function sealJournalLine(key: Buffer, prevMac: string, event: BoardEvent): { line: string; mac: string } {
+  const eventJson = JSON.stringify(event);
+  const mac = journalMac(key, prevMac, eventJson);
+  return { line: `{"e":${eventJson},"mac":"${mac}"}`, mac };
+}
+
+function resolveKey(key: string | Buffer | undefined): Buffer {
+  const raw = key ?? process.env[JOURNAL_KEY_ENV];
+  const bytes = typeof raw === 'string' ? Buffer.from(raw, 'utf8') : raw;
+  if (!bytes || bytes.length < MIN_KEY_BYTES) {
+    throw new BoardStoreError(`a journal MAC key of at least ${MIN_KEY_BYTES} bytes is required (options.key or ${JOURNAL_KEY_ENV})`);
+  }
+  return Buffer.from(bytes);
+}
+
 export interface JsonlBoardStoreOptions {
+  /**
+   * HMAC key for the journal chain, at least 32 bytes. Defaults to the
+   * T3MP3ST_BOARD_JOURNAL_KEY env var. Keep it out of the repo and out of
+   * the journal's directory. Without a key the store refuses to start.
+   */
+  key?: string | Buffer;
   /** Largest journal file accepted, in bytes. Default 64 MiB. */
   maxBytes?: number;
   /** Most events the journal may hold. Default 100 000. */
@@ -173,6 +223,8 @@ export const DEFAULT_JOURNAL_MAX_EVENTS = 100_000;
 export class JsonlBoardStore implements BoardStore {
   readonly maxBytes: number;
   readonly maxEvents: number;
+  readonly #key: Buffer;
+  #lastMac?: string;
   #eventCount?: number;
   #tailChecked = false;
   #locked = false;
@@ -190,6 +242,7 @@ export class JsonlBoardStore implements BoardStore {
     if (!path) throw new BoardStoreError('journal path is required');
     this.maxBytes = options.maxBytes ?? DEFAULT_JOURNAL_MAX_BYTES;
     this.maxEvents = options.maxEvents ?? DEFAULT_JOURNAL_MAX_EVENTS;
+    this.#key = resolveKey(options.key);
     if (!Number.isSafeInteger(this.maxBytes) || this.maxBytes <= 0 || !Number.isSafeInteger(this.maxEvents) || this.maxEvents <= 0) {
       throw new BoardStoreError('journal limits must be positive integers');
     }
@@ -294,17 +347,22 @@ export class JsonlBoardStore implements BoardStore {
   async append(events: readonly BoardEvent[]): Promise<void> {
     if (events.length === 0) return;
     await this.#lock();
-    const lines = events.map((event) => {
-      const line = JSON.stringify(validateBoardEvent(event));
-      if (Buffer.byteLength(line) > MAX_JOURNAL_LINE_BYTES) throw new BoardStoreError('event too large for the journal');
-      return `${line}\n`;
-    });
+    for (const event of events) {
+      if (Buffer.byteLength(JSON.stringify(validateBoardEvent(event))) > MAX_JOURNAL_LINE_BYTES) throw new BoardStoreError('event too large for the journal');
+    }
     if (!this.#tailChecked) {
       await this.#repairTail();
       this.#tailChecked = true;
     }
-    if (this.#eventCount === undefined) this.#eventCount = (await this.load()).length;
-    if (this.#eventCount + lines.length > this.maxEvents) throw new BoardStoreError('journal event limit reached');
+    if (this.#eventCount === undefined || this.#lastMac === undefined) await this.load();
+    const count = this.#eventCount ?? 0;
+    if (count + events.length > this.maxEvents) throw new BoardStoreError('journal event limit reached');
+    let prev = this.#lastMac ?? '';
+    const lines = events.map((event) => {
+      const sealed = sealJournalLine(this.#key, prev, event);
+      prev = sealed.mac;
+      return `${sealed.line}\n`;
+    });
     const payload = lines.join('');
     const handle = await this.#open(fsc.O_WRONLY | fsc.O_APPEND | fsc.O_CREAT);
     try {
@@ -312,7 +370,8 @@ export class JsonlBoardStore implements BoardStore {
       if (size + Buffer.byteLength(payload) > this.maxBytes) throw new BoardStoreError('journal size limit reached');
       await handle.appendFile(payload, 'utf8');
       await handle.sync();
-      this.#eventCount += lines.length;
+      this.#eventCount = count + events.length;
+      this.#lastMac = prev;
     } finally {
       await handle.close();
     }
@@ -348,13 +407,17 @@ export class JsonlBoardStore implements BoardStore {
     }
   }
 
-  async load(): Promise<BoardEvent[]> {
+  async load(): Promise<JournalRecord[]> {
     await this.#lock();
     let handle: FileHandle;
     try {
       handle = await this.#open(fsc.O_RDONLY);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        this.#eventCount = 0;
+        this.#lastMac = '';
+        return [];
+      }
       throw err;
     }
     let raw: string;
@@ -369,19 +432,31 @@ export class JsonlBoardStore implements BoardStore {
     // Whatever follows the last newline was never acknowledged (a crash
     // mid-append). It is ignored here and cut before the next append.
     lines.pop();
-    const events: BoardEvent[] = [];
+    const records: JournalRecord[] = [];
+    let prev = '';
     lines.forEach((line, index) => {
       if (line.trim() === '') return;
-      if (events.length >= this.maxEvents) throw new BoardStoreError('journal holds more events than its limit');
-      events.push(parseLine(line, index + 1));
+      if (records.length >= this.maxEvents) throw new BoardStoreError('journal holds more events than its limit');
+      const { event, eventJson, mac } = parseLine(line, index + 1);
+      const expected = journalMac(this.#key, prev, eventJson);
+      const verified = mac !== undefined && mac.length === expected.length && timingSafeEqual(Buffer.from(mac), Buffer.from(expected));
+      records.push({ event, verified });
+      // Chain on what is stored, so one bad line does not condemn every later one.
+      prev = mac ?? '';
     });
-    this.#eventCount = events.length;
-    return events;
+    this.#eventCount = records.length;
+    this.#lastMac = prev;
+    return records;
   }
 }
 
-function parseLine(line: string, lineNumber: number): BoardEvent {
-  if (Buffer.byteLength(line) > MAX_JOURNAL_LINE_BYTES) {
+/**
+ * Parses one journal line. A sealed line is {"e": event, "mac": hex}; any
+ * other JSON object is read as a bare event with no MAC (unverified).
+ * Unparseable or invalid events fail closed.
+ */
+function parseLine(line: string, lineNumber: number): { event: BoardEvent; eventJson: string; mac?: string } {
+  if (Buffer.byteLength(line) > MAX_JOURNAL_LINE_BYTES + SEAL_OVERHEAD_BYTES) {
     throw new BoardStoreError(`journal line ${lineNumber} is too large`);
   }
   let parsed: unknown;
@@ -390,9 +465,18 @@ function parseLine(line: string, lineNumber: number): BoardEvent {
   } catch {
     throw new BoardStoreError(`journal line ${lineNumber} is not JSON`);
   }
+  let body: unknown = parsed;
+  let mac: string | undefined;
+  if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) && Object.keys(parsed).length === 2 && 'e' in parsed && 'mac' in parsed) {
+    const sealed = parsed as { e: unknown; mac: unknown };
+    body = sealed.e;
+    if (typeof sealed.mac === 'string' && /^[0-9a-f]{64}$/.test(sealed.mac)) mac = sealed.mac;
+  }
+  let event: BoardEvent;
   try {
-    return validateBoardEvent(parsed);
+    event = validateBoardEvent(body);
   } catch (err) {
     throw new BoardStoreError(`journal line ${lineNumber}: ${(err as Error).message}`);
   }
+  return { event, eventJson: JSON.stringify(body), mac };
 }

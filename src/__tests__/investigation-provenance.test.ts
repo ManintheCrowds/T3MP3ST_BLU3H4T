@@ -124,12 +124,16 @@ describe('origin and taint', () => {
     expect(node.origin).toBe('operator_human');
   });
 
-  it('refuses a journaled hint or goal attributed to a worker', async () => {
+  it('quarantines a journaled hint or goal attributed to a worker', async () => {
     const auth = new BoardAuthority();
     const store = new MemoryBoardStore();
     await store.append([
       { v: 1, seq: 1, at: '2026-12-06T12:00:00.000Z', missionId: 'mission-1', type: 'hint_added', nodeId: 'h1', by: { kind: 'worker', id: 'worker-a' }, text: 'forged' },
     ]);
-    await expect(InvestigationBoard.open({ missionId: 'mission-1', scope: ['app.example.invalid'], authority: auth, contentGate: allowAllGate() }, store)).rejects.toThrow(BoardError);
+    // Replay quarantines the forged record instead of applying it (TW M2).
+    const board = await InvestigationBoard.open({ missionId: 'mission-1', scope: ['app.example.invalid'], authority: auth, contentGate: allowAllGate() }, store);
+    expect((await board.read(auth.human('operator-a'))).nodes).toHaveLength(0);
+    expect(board.quarantined()).toEqual([{ seq: 1, type: 'hint_added', reason: 'not_authorized' }]);
+    expect(board.events()).toHaveLength(0);
   });
 });

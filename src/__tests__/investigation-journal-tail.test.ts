@@ -57,7 +57,7 @@ describe('a crash-partial last line is repaired before the next append', () => {
     await board.addHint({ by: op, text: 'first' });
     const lines = readFileSync(file, 'utf8').split('\n').filter(Boolean);
     expect(lines).toHaveLength(1);
-    expect(JSON.parse(lines[0]).seq).toBe(1);
+    expect(JSON.parse(lines[0]).e.seq).toBe(1);
   });
 
   it('leaves a clean journal alone', async () => {

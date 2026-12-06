@@ -29,6 +29,12 @@ export interface BoardWrite {
   text: string;
   /** Structured, non-free-text fields for context (intent target and tool). Read-only for the gate. */
   fields?: Readonly<Record<string, string>>;
+  /**
+   * 'live' for a new write; 'replay' when the board re-checks a journaled
+   * record on open. The board stores nothing new on replay: the text must
+   * come back allowed and unchanged or the record is quarantined.
+   */
+  source?: 'live' | 'replay';
 }
 
 export type BoardWriteVerdict =

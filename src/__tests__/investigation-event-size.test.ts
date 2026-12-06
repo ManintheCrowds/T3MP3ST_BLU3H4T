@@ -23,6 +23,6 @@ describe('an oversized event fails only its own call', () => {
     expect((await board.read(op)).nodes).toHaveLength(0);
     await board.addHint({ by: op, text: 'small' });
     expect((await board.read(op)).nodes.map((n) => n.label)).toEqual(['small']);
-    expect((await store.load()).map((e) => e.seq)).toEqual([1]);
+    expect((await store.load()).map((r) => r.event.seq)).toEqual([1]);
   });
 });
