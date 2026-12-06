@@ -56,7 +56,14 @@ Out of scope: copying `hunt-*` skills, payload or bypass tables, CVE exploit cha
 - Unifying core `Finding` with the server `FindingRecord`.
 - Extracting the evidence routes out of `src/server.ts`.
 - Task and intent token budgets, a noise governor, and multi-provider worker rotation.
-- Investigation hint nodes.
+- Investigation hint nodes. *(Delivered 2026-12-06 with the investigation board; see "Follow-up status" below.)*
+
+### Follow-up status (2026-12-06)
+
+The investigation board ([docs/governance/investigation-board.md](../governance/investigation-board.md)) picks up part of this list:
+
+- **Delivered:** investigation hint nodes; intent claims with leases, heartbeats and timeout reaping; one reason lock per mission; a MAC-chained JSONL journal that is re-gated and re-checked on load (lifting the in-memory-only assumption for the investigation graph) and JSON/Mermaid export. Scope, risk-tier and HITL checks run before a claim; a required, fail-closed content gate screens every read and write.
+- **Still deferred:** token budgets and a noise governor; multi-provider worker rotation (planned with the worker-pool follow-up); the War Room UI items above.
 
 ### Acceptance Examples
 
