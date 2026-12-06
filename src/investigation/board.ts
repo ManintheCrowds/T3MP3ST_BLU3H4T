@@ -317,10 +317,20 @@ export class InvestigationBoard {
    * still claimed in the journal is reopened (journaled as
    * leases_dropped_on_open), because no worker can still be heartbeating
    * a lease from a previous process.
+   *
+   * If the replay fails, the store is closed (its writer lock released)
+   * before the error is thrown, so the caller can fix the cause and open
+   * a new store on the same journal.
    */
   static async open(options: BoardOptions, store: BoardStore): Promise<InvestigationBoard> {
     const board = new InvestigationBoard(options);
-    await board.#replayFrom(store);
+    try {
+      await board.#replayFrom(store);
+    } catch (err) {
+      // No board will exist to close the store, so release its writer lock here.
+      await store.close?.().catch(() => undefined);
+      throw err;
+    }
     return board;
   }
 
