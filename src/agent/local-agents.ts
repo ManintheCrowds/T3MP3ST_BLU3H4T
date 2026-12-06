@@ -604,15 +604,21 @@ export function snapshotTask(task: PoolTask): Readonly<PoolTask> {
   const { id, prompt, priority, timeoutMs, agent, model, maxChars, validate, meta, maxAttempts, salvage, work } = task;
   if (typeof prompt !== 'string') throw new Error('task prompt is not a string');
   const snap: PoolTask = { id: String(id), prompt };
-  const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
-  if (num(priority) !== undefined) snap.priority = priority;
-  if (num(timeoutMs) !== undefined) snap.timeoutMs = timeoutMs;
+  // a number that is given must be a finite number (NaN would make the priority sort inconsistent and a
+  // NaN timeout an instant kill); positive where a duration or size is meant
+  const num = (name: string, v: unknown, positive: boolean): number | undefined => {
+    if (v === undefined) return undefined;
+    if (typeof v !== 'number' || !Number.isFinite(v) || (positive && v <= 0)) throw new Error(`task ${name} must be a finite${positive ? ' positive' : ''} number`);
+    return v;
+  };
+  const pr = num('priority', priority, false); if (pr !== undefined) snap.priority = pr;
+  const tm = num('timeoutMs', timeoutMs, true); if (tm !== undefined) snap.timeoutMs = tm;
   if (typeof agent === 'string') snap.agent = agent;
   if (typeof model === 'string') snap.model = model;
-  if (num(maxChars) !== undefined) snap.maxChars = maxChars;
+  const mc = num('maxChars', maxChars, true); if (mc !== undefined) snap.maxChars = mc;
   if (typeof validate === 'function') snap.validate = validate;
   if (meta !== undefined) snap.meta = structuredClone(meta);
-  if (num(maxAttempts) !== undefined) snap.maxAttempts = maxAttempts;
+  const ma = num('maxAttempts', maxAttempts, true); if (ma !== undefined) snap.maxAttempts = ma;
   if (typeof salvage === 'boolean') snap.salvage = salvage;
   if (work !== undefined) {
     if (!work || typeof work !== 'object') throw new Error('task work is not an object');
@@ -748,7 +754,9 @@ const POOL_MAX_ATTEMPTS = 5;
 const SALVAGE_PROMPT_CAP = 4000;
 
 const POOL_MAX_TIMEOUT_MS = 3_600_000;
-const clampTimeout = (ms: number): number => Math.min(POOL_MAX_TIMEOUT_MS, Math.max(1, Math.floor(ms)));
+/** a pool option that is not a finite number (NaN, Infinity, a string) falls back to its default */
+const finiteOr = (v: unknown, def: number): number => (typeof v === 'number' && Number.isFinite(v) ? v : def);
+const clampTimeout = (ms: number): number => (Number.isFinite(ms) ? Math.min(POOL_MAX_TIMEOUT_MS, Math.max(1, Math.floor(ms))) : POOL_MAX_TIMEOUT_MS);
 
 export class WorkerPool {
   protected readonly concurrency: number;
@@ -776,14 +784,14 @@ export class WorkerPool {
   protected idleWaiters: Array<() => void> = [];
 
   constructor(opts: WorkerPoolOptions = {}) {
-    this.concurrency = Math.max(1, Math.floor(opts.concurrency ?? 4));
-    this.defaultTimeoutMs = clampTimeout(opts.defaultTimeoutMs ?? 120000);
+    this.concurrency = Math.max(1, Math.floor(finiteOr(opts.concurrency, 4)));
+    this.defaultTimeoutMs = clampTimeout(finiteOr(opts.defaultTimeoutMs, 120000));
     this.admit = opts.admit;
     this.unsafeNoAdmit = opts.unsafeNoAdmit === true;
-    this.admitTimeoutMs = Math.max(1, Math.floor(opts.admitTimeoutMs ?? 300000));
-    this.maxConsecutiveFailures = Math.max(1, Math.floor(opts.maxConsecutiveFailures ?? 3));
-    this.maxAttempts = Math.min(POOL_MAX_ATTEMPTS, Math.max(1, Math.floor(opts.maxAttempts ?? 1)));
-    this.requeueTimeoutFactor = Math.min(4, Math.max(1, opts.requeueTimeoutFactor ?? 1));
+    this.admitTimeoutMs = Math.max(1, Math.floor(finiteOr(opts.admitTimeoutMs, 300000)));
+    this.maxConsecutiveFailures = Math.max(1, Math.floor(finiteOr(opts.maxConsecutiveFailures, 3)));
+    this.maxAttempts = Math.min(POOL_MAX_ATTEMPTS, Math.max(1, Math.floor(finiteOr(opts.maxAttempts, 1))));
+    this.requeueTimeoutFactor = Math.min(4, Math.max(1, finiteOr(opts.requeueTimeoutFactor, 1)));
     this.salvageOpts = opts.salvage ?? {};
     this.deps = {
       run: opts.deps?.run ?? ((id, prompt, o) => runLocalAgent(id, prompt, o)),
@@ -831,7 +839,7 @@ export class WorkerPool {
     let snap: Readonly<PoolTask>;
     try { snap = snapshotTask(task); } catch {
       const id = (() => { try { return String(task?.id); } catch { return 'unknown'; } })();
-      return Promise.resolve({ id, outcome: 'rejected', attempts: 0, output: '', reason: 'task could not be snapshotted (prompt must be a string, meta must be cloneable)', durationMs: 0, history: [] });
+      return Promise.resolve({ id, outcome: 'rejected', attempts: 0, output: '', reason: 'INVALID_TASK: prompt must be a string, numbers finite (timeouts and sizes positive), meta cloneable', durationMs: 0, history: [] });
     }
     return new Promise<PoolTaskResult>((resolve) => {
       void this.healthCheck().then(() => {
@@ -1120,7 +1128,7 @@ export class WorkerPool {
     const t0 = Date.now();
     const r = await this.safeRun(agent, prompt, {
       model: task.model,
-      timeoutMs: clampTimeout(this.salvageOpts.concludeTimeoutMs ?? 30000),
+      timeoutMs: clampTimeout(finiteOr(this.salvageOpts.concludeTimeoutMs, 30000)),
       maxChars: task.maxChars,
       profile: 'conclude',
       allowYolo: false,

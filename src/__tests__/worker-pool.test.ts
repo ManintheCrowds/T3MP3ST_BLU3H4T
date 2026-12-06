@@ -136,7 +136,7 @@ describe('WorkerPool — per-task timeouts', () => {
   it('passes each task its own timeout, the pool default otherwise, and clamps extremes', async () => {
     const f = fakeRunner();
     const pool = new WorkerPool({ admit: allowAll, defaultTimeoutMs: 7000, deps: { run: f.run, detect: detectAll(['claude']) } });
-    await pool.runAll([task('own', { timeoutMs: 1234 }), task('default'), task('huge', { timeoutMs: 1e12 }), task('tiny', { timeoutMs: -5 })]);
+    await pool.runAll([task('own', { timeoutMs: 1234 }), task('default'), task('huge', { timeoutMs: 1e12 }), task('tiny', { timeoutMs: 0.5 })]); // a negative timeout is now rejected outright (Auditor L2)
     const by = (p: string) => f.calls.find((c) => c.prompt === p)?.timeoutMs;
     expect(by('p-own')).toBe(1234);
     expect(by('p-default')).toBe(7000);
@@ -270,6 +270,30 @@ describe('WorkerPool — drain() means no new spawns, even for running tasks (TW
     const r = await p;
     expect(r.outcome).toBe('cancelled');
     expect(f.calls).toHaveLength(0);
+  });
+});
+
+describe('WorkerPool — numbers must be finite (Auditor #10 L2)', () => {
+  it('a task with a NaN, infinite, zero or negative timeout, or a NaN priority, is rejected before admit', async () => {
+    const f = fakeRunner();
+    let admits = 0;
+    const pool = new WorkerPool({ admit: () => { admits++; return { allow: true }; }, deps: { run: f.run, detect: detectAll(['claude']) } });
+    const bad: Partial<PoolTask>[] = [{ timeoutMs: NaN }, { timeoutMs: Infinity }, { timeoutMs: 0 }, { timeoutMs: -5 }, { priority: NaN }, { priority: Infinity }, { maxAttempts: NaN }, { maxChars: NaN }, { timeoutMs: '100' as unknown as number }];
+    for (const extra of bad) {
+      const r = await pool.submit(task('x', extra));
+      expect(r.outcome, JSON.stringify(extra)).toBe('rejected');
+      expect(r.reason).toMatch(/INVALID_TASK/);
+    }
+    expect(admits).toBe(0);
+    expect(f.calls).toHaveLength(0);
+    expect((await pool.submit(task('ok', { priority: -3, timeoutMs: 50 }))).outcome).toBe('ok');
+  });
+
+  it('non-finite pool options fall back to their defaults', async () => {
+    const f = fakeRunner((c) => (c.timeoutMs === 120000 ? { ok: true, latencyMs: 1, output: 'default timeout' } : { ok: false, latencyMs: 1, output: '', error: `got ${c.timeoutMs}` }));
+    const pool = new WorkerPool({ admit: allowAll, concurrency: NaN, defaultTimeoutMs: NaN, requeueTimeoutFactor: NaN, maxAttempts: NaN, admitTimeoutMs: NaN, deps: { run: f.run, detect: detectAll(['claude']) } });
+    const r = await pool.submit(task('a'));
+    expect(r.output).toBe('default timeout');
   });
 });
 
