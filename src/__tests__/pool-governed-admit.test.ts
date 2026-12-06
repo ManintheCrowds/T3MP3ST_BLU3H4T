@@ -260,8 +260,10 @@ describe('scope bypass shapes at admit (TW #10 S1, shared with #9)', () => {
   });
 
   // The matcher itself (scope-match.ts, reached through poolScopeCheck -> RiskTierGate.isInScope) is fixed on
-  // #9 as M8; this branch must not duplicate it. Un-skip when #9 M8 lands.
-  it.skip('pending #9 M8: poolScopeCheck itself rejects whitespace, separators, substitutions and userinfo', () => {
+  // #9 as M8; this branch must not duplicate it. `it.fails` passes while the matcher is still the weak one on
+  // this branch and TRIPS (the test run fails) the moment #9's strict parser arrives, so the marker cannot
+  // outlive the fix: when it trips, change `it.fails` to `it`. (A bare skip would stay green forever.)
+  it.fails('pending #9 M8: poolScopeCheck itself rejects whitespace, separators, substitutions and userinfo', () => {
     for (const [scope, target] of SHAPES) expect(poolScopeCheck(new RiskTierGate([scope]), target)).toBe(false);
   });
 });
