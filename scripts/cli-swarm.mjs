@@ -229,9 +229,52 @@ function childEnv(src = process.env) {
 // Kill a spawned codex and everything it started (negative pid = its process group), and drop the pipes.
 function killTree(child) {
   if (!child) return;
+  if (child.pid) liveChildren.delete(child.pid);
+  releaseLiveHandlers();
   if (process.platform !== 'win32' && child.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }
   try { child.kill('SIGKILL'); } catch {}
   for (const st of [child.stdout, child.stderr, child.stdin]) { try { st?.destroy(); } catch {} }
+}
+
+// Detached agents leave the terminal's process group, so Ctrl-C or a SIGTERM to this process no longer reaches
+// them. Every live child is registered; while any is live, exit/SIGINT/SIGTERM/SIGHUP handlers kill each group
+// and remove its private out dir (Auditor #10 r2 M-2, TW N-1). Handlers exist only while a child is live. After
+// killing, a signal nothing else listens for is re-raised so the process still ends as it would by default.
+const liveChildren = new Map();
+const LIVE_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+const signalHandlers = new Map();
+let exitHandlerOn = false;
+
+function killLiveGroups() {
+  const all = [...liveChildren.values()];
+  liveChildren.clear();
+  for (const { child, cleanup } of all) {
+    try { killTree(child); } catch {}
+    try { cleanup?.(); } catch {}
+  }
+  return all.length;
+}
+function onExit() { killLiveGroups(); }
+function releaseLiveHandlers() {
+  if (liveChildren.size > 0) return;
+  for (const [sig, h] of signalHandlers) process.removeListener(sig, h);
+  signalHandlers.clear();
+  if (exitHandlerOn) { process.removeListener('exit', onExit); exitHandlerOn = false; }
+}
+function trackLiveChild(child, cleanup) {
+  if (!child?.pid) return;
+  liveChildren.set(child.pid, { child, cleanup });
+  if (!exitHandlerOn) { process.on('exit', onExit); exitHandlerOn = true; }
+  for (const sig of LIVE_SIGNALS) {
+    if (signalHandlers.has(sig)) continue;
+    const h = () => {
+      const others = process.listenerCount(sig) - 1; // counted before the kill releases our own listener
+      killLiveGroups();
+      if (others <= 0) { process.removeListener(sig, h); signalHandlers.delete(sig); process.kill(process.pid, sig); }
+    };
+    signalHandlers.set(sig, h);
+    process.on(sig, h);
+  }
 }
 
 // ── async codex runner (parallel-safe: a private out-dir per call) ──
@@ -253,6 +296,7 @@ function runCodexAsync(repo, prompt, { model, label, timeoutMs = 10 * 60 * 1000 
       if (!bin) throw Object.assign(new Error('codex not found or unsafe'), { code: 'ENOBIN' });
       // detached on POSIX: codex leads its own process group, so a timeout reaches its grandchildren too
       child = spawn(bin, args, { cwd: repo, env: childEnv(), detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
+      trackLiveChild(child, rmOut);
       child.stdin.on('error', () => {});
       child.stdin.end(codexStdin(prompt));
     } catch (e) {
@@ -942,4 +986,4 @@ function extractObjects(text) {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) main();
 
-export { LENSES, appendCapped, childEnv, resolveBin, codexStdin, makeFence, verdictExitCode, codexArgs, pool, runWithSalvage, concludePrompt, continuationPrompt, quoteInRepo, scrubText, lensPriority, vetPriority, specialistPrompt, skepticPrompt, triagePrompt, triagePass, renderBoard, dedupKey, extractObjects, inScope, isRateLimited };
+export { LENSES, killLiveGroups, appendCapped, childEnv, resolveBin, codexStdin, makeFence, verdictExitCode, codexArgs, pool, runWithSalvage, concludePrompt, continuationPrompt, quoteInRepo, scrubText, lensPriority, vetPriority, specialistPrompt, skepticPrompt, triagePrompt, triagePass, renderBoard, dedupKey, extractObjects, inScope, isRateLimited };

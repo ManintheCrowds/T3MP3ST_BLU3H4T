@@ -169,15 +169,65 @@ export function resolveAgentBin(bin: string, pathEnv: string = process.env.PATH 
 
 const POSIX = process.platform !== 'win32';
 
+type KillableChild = { pid?: number; kill: (s?: NodeJS.Signals) => boolean; stdout?: NodeJS.ReadableStream | null; stderr?: NodeJS.ReadableStream | null; stdin?: NodeJS.WritableStream | null };
+
 /**
  * Kill a spawned agent and everything it started. Agents are spawned detached (their own process group) on
  * POSIX, so a negative pid reaches backgrounded grandchildren too; the pipes are destroyed so nothing a
  * grandchild still holds keeps us waiting. Safe to call more than once and after the child exited.
  */
-export function killProcessTree(child: { pid?: number; kill: (s?: NodeJS.Signals) => boolean; stdout?: NodeJS.ReadableStream | null; stderr?: NodeJS.ReadableStream | null; stdin?: NodeJS.WritableStream | null }): void {
+export function killProcessTree(child: KillableChild): void {
+  if (child.pid) liveChildren.delete(child.pid);
+  releaseLiveHandlers();
   if (POSIX && child.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* group already gone */ } }
   try { child.kill('SIGKILL'); } catch { /* already exited */ }
   for (const s of [child.stdout, child.stderr, child.stdin] as Array<{ destroy?: () => void } | null | undefined>) { try { s?.destroy?.(); } catch { /* noop */ } }
+}
+
+// Detached agents leave the terminal's process group, so a Ctrl-C or SIGTERM to this process no longer reaches
+// them. Every live child is registered here; while any is live, exit/SIGINT/SIGTERM/SIGHUP handlers kill each
+// group (Auditor #10 r2 M-2, TW N-1). Handlers exist only while a child is live. After killing, a signal that
+// nothing else listens for is re-raised, so the process still ends as it would have by default.
+const liveChildren = new Map<number, { child: KillableChild; cleanup?: () => void }>();
+const LIVE_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+const signalHandlers = new Map<string, () => void>();
+let exitHandlerOn = false;
+
+/** Kill every live agent process group now (what the signal and exit handlers run). Returns how many. */
+export function killLiveAgentGroups(): number {
+  const all = [...liveChildren.values()];
+  liveChildren.clear();
+  for (const { child, cleanup } of all) {
+    try { killProcessTree(child); } catch { /* noop */ }
+    try { cleanup?.(); } catch { /* noop */ }
+  }
+  return all.length;
+}
+
+function onExit(): void { killLiveAgentGroups(); }
+
+function releaseLiveHandlers(): void {
+  if (liveChildren.size > 0) return;
+  for (const [sig, h] of signalHandlers) process.removeListener(sig, h);
+  signalHandlers.clear();
+  if (exitHandlerOn) { process.removeListener('exit', onExit); exitHandlerOn = false; }
+}
+
+/** Register a just-spawned agent so a signal to this process, or its exit, kills the agent's process group. */
+export function trackLiveChild(child: KillableChild, cleanup?: () => void): void {
+  if (!child.pid) return;
+  liveChildren.set(child.pid, { child, cleanup });
+  if (!exitHandlerOn) { process.on('exit', onExit); exitHandlerOn = true; }
+  for (const sig of LIVE_SIGNALS) {
+    if (signalHandlers.has(sig)) continue;
+    const h = (): void => {
+      const others = process.listenerCount(sig) - 1; // counted before the kill releases our own listener
+      killLiveAgentGroups();
+      if (others <= 0) { process.removeListener(sig, h); signalHandlers.delete(sig); process.kill(process.pid, sig); }
+    };
+    signalHandlers.set(sig, h);
+    process.on(sig, h);
+  }
 }
 
 /** A private, empty working directory for one spawn, so the agent never starts inside the server's checkout. */
@@ -457,6 +507,7 @@ export function runLocalAgent(
       resolve({ ok: false, latencyMs: Date.now() - t0, output: '', error: `spawn failed (${(e as NodeJS.ErrnoException).code || 'error'})` });
       return;
     }
+    trackLiveChild(child, cleanup);
     let out = '';
     let errOut = '';
     let done = false;
@@ -534,6 +585,7 @@ export function localAgentChat(id: string, prompt: string, opts: { model?: strin
       reject(new Error(`spawn failed (${(e as NodeJS.ErrnoException).code || 'error'})`));
       return;
     }
+    trackLiveChild(child, cleanup);
     let out = '';
     let errOut = '';
     let done = false;
