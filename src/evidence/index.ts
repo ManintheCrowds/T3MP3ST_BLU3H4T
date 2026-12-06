@@ -147,6 +147,10 @@ export class EvidenceVault extends EventEmitter<EvidenceVaultEvents> {
 
   setSCPClient(scp: SCPClient): void {
     if (!scp) throw new Error('EvidenceVault needs an SCP client');
+    // No gate off switch: refuse a disabled client (TW M6 / Auditor M1, FC16).
+    if (typeof scp.isEnabled === 'function' && !scp.isEnabled()) {
+      throw new Error('EvidenceVault refuses a disabled SCP client');
+    }
     this.scp = scp;
   }
 

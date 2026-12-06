@@ -107,7 +107,10 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
    */
   async inspectContent(content: string, context?: string): Promise<SCPInspectResult> {
     if (!this.config.enabled) {
-      return { tier: 'clean', findings: [], content_length: content.length };
+      // A disabled client must never certify content clean: there is no gate
+      // off switch (TW M6 / Auditor M1, FC16). Fail closed.
+      this.emit('scp:blocked', { tier: 'injection', reason: 'SCP client is disabled' });
+      return { tier: 'injection', findings: [{ category: 'config', description: 'SCP client disabled', severity: 'high' }], content_length: content.length };
     }
 
     const result = await this.callSCPTool('inspect', { content, context });
@@ -132,7 +135,10 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
    */
   async runPipeline(content: string, sink: SCPSink): Promise<SCPPipelineResult> {
     if (!this.config.enabled) {
-      return { tier: 'clean', action: 'passed', content, findings: [] };
+      // No runtime off switch: a disabled client blocks every sink rather
+      // than passing content through (TW M6 / Auditor M1, FC16).
+      this.emit('scp:blocked', { tier: 'injection', reason: `SCP client is disabled (sink=${sink})` });
+      return { tier: 'injection', action: 'blocked', content: BLOCKED_CONTENT, findings: [{ category: 'config', description: 'SCP client disabled', severity: 'high' }] };
     }
 
     const result = await this.callSCPTool('run_pipeline', {
