@@ -4,7 +4,7 @@
  * scope-checked for every tier, and scope is refused before a human is ever asked.
  * Placeholder hosts only (.invalid, RFC 5737 documentation addresses).
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { WorkerPool, createGovernedAdmit, extractPromptTargets, assessWork, approvalText, spawnDigest } from '../agent/local-agents.js';
 import { RiskTierGate } from '../governance/risk-tiers.js';
 import { HITLGateManager } from '../governance/hitl.js';
@@ -14,6 +14,8 @@ const detect = async (): Promise<AgentDetection[]> => (['claude', 'codex', 'herm
   id, label: id, vendor: 'x', bin: id, blurb: '', invokeHint: '', installed: id === 'claude', authed: id === 'claude', ready: id === 'claude',
 }));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+// a test that switched to fake timers never leaks them into the next one, even when it fails
+afterEach(() => { vi.useRealTimers(); });
 
 function setup(scope = ['.example.invalid'], withHitl = false) {
   const calls: string[] = [];
@@ -179,9 +181,17 @@ describe('a HITL request lives only as long as the admit that asked (TW #10 S3)'
     const gate = new RiskTierGate(['.example.invalid']);
     const hitl = new HITLGateManager({ requestTimeoutMs: 0 }); // the manager itself would wait forever
     const pool = new WorkerPool({ admit: createGovernedAdmit({ gate, hitl }), admitTimeoutMs: 300, deps: { run: async (_a, p) => { calls.push(p); return { ok: true, latencyMs: 1, output: '' }; }, detect } });
-    const r = await pool.submit({ id: 't', prompt: 'test the form', work: { tool: 'sqli_scan', target: 'a.example.invalid' } });
+    vi.useFakeTimers(); // the admit timeout fires at a fixed virtual time (Auditor #10 NIT-3)
+    let r;
+    try {
+      const pr = pool.submit({ id: 't', prompt: 'test the form', work: { tool: 'sqli_scan', target: 'a.example.invalid' } });
+      await vi.advanceTimersByTimeAsync(299);
+      expect(hitl.getPendingRequests()).toHaveLength(1); // still waiting on the human just before the deadline
+      await vi.advanceTimersByTimeAsync(2);
+      r = await pr;
+    } finally { vi.useRealTimers(); }
     expect(r.outcome).toBe('rejected');
-    expect(r.reason).toMatch(/timed out/);
+    expect(r.reason).toMatch(/^ADMIT_TIMEOUT: /);
     expect(hitl.getPendingRequests()).toHaveLength(0);
     const [req] = hitl.getResolvedRequests();
     expect(req.status).toBe('timeout');
@@ -194,14 +204,20 @@ describe('a HITL request lives only as long as the admit that asked (TW #10 S3)'
   it('requestApproval honours an abort signal and a per-request timeout', async () => {
     const hitl = new HITLGateManager({ requestTimeoutMs: 0 });
     const ac = new AbortController();
-    const p = hitl.requestApproval('op', 'A', 'sqli_scan', 'x', 'high', { signal: ac.signal });
-    await sleep(20);
-    ac.abort();
-    expect(await p).toBe(false);
-    expect(hitl.getResolvedRequests()[0].status).toBe('timeout');
-    const t0 = Date.now();
-    expect(await hitl.requestApproval('op', 'A', 'sqli_scan', 'y', 'high', { timeoutMs: 150 })).toBe(false);
-    expect(Date.now() - t0).toBeLessThan(2000);
+    vi.useFakeTimers();
+    try {
+      const p = hitl.requestApproval('op', 'A', 'sqli_scan', 'x', 'high', { signal: ac.signal });
+      await vi.advanceTimersByTimeAsync(20);
+      ac.abort();
+      expect(await p).toBe(false);
+      expect(hitl.getResolvedRequests()[0].status).toBe('timeout');
+      let settled: boolean | undefined;
+      void hitl.requestApproval('op', 'A', 'sqli_scan', 'y', 'high', { timeoutMs: 150 }).then((v) => { settled = v; });
+      await vi.advanceTimersByTimeAsync(149);
+      expect(settled).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(600); // the next poll tick after the deadline
+      expect(settled).toBe(false);
+    } finally { vi.useRealTimers(); }
     expect(hitl.getPendingRequests()).toHaveLength(0);
     const done = new AbortController(); done.abort();
     expect(await hitl.requestApproval('op', 'A', 'sqli_scan', 'z', 'high', { signal: done.signal })).toBe(false);

@@ -2,7 +2,7 @@
  * WorkerPool — priority ordering, per-task timeouts, caps, health, benching and the pre-spawn admit gate.
  * Spawning is replaced by a fake runner; one end-to-end test uses a fake `claude` script on PATH.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, writeFileSync, chmodSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -36,6 +36,8 @@ function fakeRunner(behave: (c: Call) => Promise<AgentRunResult> | AgentRunResul
 // scheduling tests are not about governance: an explicit allow-all admit (a pool with no admit now denies)
 const allowAll = () => ({ allow: true as const });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+// a test that switched to fake timers never leaks them into the next one, even when it fails
+afterEach(() => { vi.useRealTimers(); });
 const task = (id: string, extra: Partial<PoolTask> = {}): PoolTask => ({ id, prompt: `p-${id}`, ...extra });
 
 describe('WorkerPool — priority ordering', () => {
@@ -233,14 +235,18 @@ describe('WorkerPool — admit gate', () => {
 
 describe('WorkerPool — drain() means no new spawns, even for running tasks (TW #10 S5, Auditor L1)', () => {
   const to: AgentRunResult = { ok: false, latencyMs: 1, output: 'partial', error: 'timed out', timedOut: true };
+  // fake timers (Auditor #10 NIT-3): the drain lands at an exact virtual time, never racing a real clock
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
 
   it('a task running when drain() is called gets no salvage and no requeue', async () => {
     let n = 0;
     const f = fakeRunner(async () => { n++; await sleep(60); return to; });
     const pool = new WorkerPool({ admit: allowAll, maxAttempts: 5, deps: { run: f.run, detect: detectAll(['claude']) } });
     const p = pool.submit(task('t', { validate: (s) => s.startsWith('[') }));
-    await sleep(20);
+    await vi.advanceTimersByTimeAsync(20);
     expect(pool.drain('operator stop')).toBe(0);
+    await vi.advanceTimersByTimeAsync(1000);
     const r = await p;
     expect(n).toBe(1);
     expect(r.outcome).toBe('timed_out');
@@ -251,8 +257,10 @@ describe('WorkerPool — drain() means no new spawns, even for running tasks (TW
     const f = fakeRunner(async (c) => { if (c.prompt.startsWith('p-')) return to; await sleep(60); return { ok: true, latencyMs: 1, output: 'still not json' }; });
     const pool = new WorkerPool({ admit: allowAll, maxAttempts: 5, deps: { run: f.run, detect: detectAll(['claude']) } });
     const p = pool.submit(task('t', { validate: (s) => s.startsWith('[') }));
-    await sleep(25); // the salvage spawn is running now
+    await vi.advanceTimersByTimeAsync(25); // the salvage spawn is running now
+    expect(f.calls).toHaveLength(2);
     pool.drain('kill switch');
+    await vi.advanceTimersByTimeAsync(1000);
     const r = await p;
     expect(f.calls).toHaveLength(2); // run + the salvage already in flight; nothing after the drain
     expect(r.outcome).toBe('timed_out');
@@ -264,7 +272,7 @@ describe('WorkerPool — drain() means no new spawns, even for running tasks (TW
     const gate = new Promise<void>((r) => { release = r; });
     const pool = new WorkerPool({ admit: async () => { await gate; return { allow: true }; }, deps: { run: f.run, detect: detectAll(['claude']) } });
     const p = pool.submit(task('t'));
-    await sleep(20);
+    await vi.advanceTimersByTimeAsync(20);
     pool.drain('stop');
     release();
     const r = await p;
@@ -306,8 +314,13 @@ describe('WorkerPool — reasons are codes, never raw exception text (TW #10 L5)
   });
 
   it('a hung admit gives ADMIT_TIMEOUT', async () => {
-    const { r } = await run(() => new Promise(() => { /* never */ }), { admitTimeoutMs: 20 });
-    expect(r.reason).toBe('ADMIT_TIMEOUT: admit check timed out after 20ms');
+    vi.useFakeTimers();
+    try {
+      const pr = run(() => new Promise(() => { /* never */ }), { admitTimeoutMs: 20 });
+      await vi.advanceTimersByTimeAsync(25);
+      const { r } = await pr;
+      expect(r.reason).toBe('ADMIT_TIMEOUT: admit check timed out after 20ms');
+    } finally { vi.useRealTimers(); }
   });
 
   it('a custom deny reason is one capped line with a code; an existing code is kept', async () => {
@@ -414,11 +427,15 @@ describe('WorkerPool — admit approves a frozen snapshot bound by digest (TW #1
     const reqs: PoolAdmitRequest[] = [];
     const t: PoolTask = { id: 't', prompt: 'benign prompt', model: 'm1', agent: 'claude', meta: { tool: 'dns_lookup', nested: { target: 'a.example.invalid' } } };
     const pool = new WorkerPool({ admit: async (req) => { reqs.push(req); await sleep(40); return { allow: true }; }, deps: { run, detect: detectAll() } });
+    vi.useFakeTimers(); // the mutation lands mid-admit at a fixed virtual time (Auditor #10 NIT-3)
     const p = pool.submit(t);
-    await sleep(15);
+    await vi.advanceTimersByTimeAsync(15);
+    expect(reqs).toHaveLength(1);
     t.prompt = 'MUTATED_AFTER_ADMIT_START'; t.model = 'm-mutated'; t.agent = 'hermes';
     (t.meta as Record<string, unknown>).tool = 'port_scan';
     ((t.meta as Record<string, Record<string, unknown>>).nested).target = 'other.example.invalid';
+    await vi.advanceTimersByTimeAsync(100);
+    vi.useRealTimers();
     const r = await p;
     expect(r.outcome).toBe('ok');
     expect(seen).toEqual([{ agent: 'claude', prompt: 'benign prompt', model: 'm1' }]);
