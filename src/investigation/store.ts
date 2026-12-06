@@ -7,7 +7,8 @@
  * leaves behind: it is ignored on load and cut before the next append.
  */
 
-import { promises as fs } from 'node:fs';
+import { constants as fsc, promises as fs } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
 import { BOARD_EVENT_TYPES, BOARD_EVENT_VERSION, type BoardEvent } from './events.js';
 import { MAX_HINT_LENGTH } from './index.js';
 import { PRINCIPAL_ID } from './principals.js';
@@ -160,8 +161,40 @@ export class MemoryBoardStore implements BoardStore {
 export class JsonlBoardStore implements BoardStore {
   #tailChecked = false;
 
+  /**
+   * `path` must come from operator configuration or code, never from
+   * mission input, agent output or a request: the store trusts it as the
+   * place to write. Symlinks are refused and the file is kept private.
+   */
   constructor(readonly path: string) {
     if (!path) throw new BoardStoreError('journal path is required');
+  }
+
+  /**
+   * Opens the journal without following a symlink, then checks it is a
+   * regular file owned by this user. A group- or world-accessible file is
+   * tightened to 0600; one owned by someone else is refused.
+   */
+  async #open(flags: number): Promise<FileHandle> {
+    let handle: FileHandle;
+    try {
+      handle = await fs.open(this.path, flags | (fsc.O_NOFOLLOW ?? 0), 0o600);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ELOOP' || code === 'EMLINK') throw new BoardStoreError('journal path is a symlink');
+      throw err;
+    }
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile()) throw new BoardStoreError('journal path is not a regular file');
+      const uid = process.getuid?.();
+      if (uid !== undefined && stat.uid !== uid) throw new BoardStoreError('journal file is owned by another user');
+      if ((stat.mode & 0o077) !== 0) await handle.chmod(0o600);
+      return handle;
+    } catch (err) {
+      await handle.close();
+      throw err;
+    }
   }
 
   async append(events: readonly BoardEvent[]): Promise<void> {
@@ -175,7 +208,7 @@ export class JsonlBoardStore implements BoardStore {
       await this.#repairTail();
       this.#tailChecked = true;
     }
-    const handle = await fs.open(this.path, 'a', 0o600);
+    const handle = await this.#open(fsc.O_WRONLY | fsc.O_APPEND | fsc.O_CREAT);
     try {
       await handle.appendFile(lines.join(''), 'utf8');
       await handle.sync();
@@ -193,7 +226,7 @@ export class JsonlBoardStore implements BoardStore {
   async #repairTail(): Promise<void> {
     let handle;
     try {
-      handle = await fs.open(this.path, 'r+');
+      handle = await this.#open(fsc.O_RDWR);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
       throw err;
@@ -215,12 +248,18 @@ export class JsonlBoardStore implements BoardStore {
   }
 
   async load(): Promise<BoardEvent[]> {
-    let raw: string;
+    let handle: FileHandle;
     try {
-      raw = await fs.readFile(this.path, 'utf8');
+      handle = await this.#open(fsc.O_RDONLY);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
       throw err;
+    }
+    let raw: string;
+    try {
+      raw = await handle.readFile('utf8');
+    } finally {
+      await handle.close();
     }
     const lines = raw.split('\n');
     // Whatever follows the last newline was never acknowledged (a crash
