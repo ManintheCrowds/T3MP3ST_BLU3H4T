@@ -489,6 +489,8 @@ export class InvestigationBoard {
     // Read-only look before the gate; the real check repeats under the lock.
     const before = this.#claimable(intentId, by);
     if (typeof before === 'string') return { ok: false, reason: before };
+    // A claim that goes on to the gate counts against the principal's rate, like any journaled write.
+    this.#takeWrite(by);
 
     const decision = await this.#gate.check({
       missionId: this.missionId,
@@ -529,6 +531,7 @@ export class InvestigationBoard {
 
   async releaseIntent(intentId: string, byInput: Principal): Promise<IntentState> {
     const by = this.#requirePrincipal(byInput);
+    this.#takeWrite(by);
     return this.#exclusive(() => {
       const record = this.#requireIntent(intentId);
       this.#reapLocked();
@@ -540,6 +543,7 @@ export class InvestigationBoard {
 
   async concludeIntent(intentId: string, byInput: Principal): Promise<IntentState> {
     const by = this.#requirePrincipal(byInput);
+    this.#takeWrite(by);
     return this.#exclusive(() => {
       const record = this.#requireIntent(intentId);
       this.#requireLiveClaim(record, by);
@@ -613,6 +617,7 @@ export class InvestigationBoard {
 
   async acquireReason(byInput: Principal): Promise<ReasonLockState> {
     const by = this.#requirePrincipal(byInput);
+    this.#takeWrite(by);
     return this.#exclusive(() => {
       this.#reapLocked();
       const current = this.#reasonLock.get(this.missionId);
@@ -635,6 +640,7 @@ export class InvestigationBoard {
 
   async releaseReason(byInput: Principal): Promise<void> {
     const by = this.#requirePrincipal(byInput);
+    this.#takeWrite(by);
     await this.#exclusive(() => {
       this.#reapLocked();
       this.#leaseOp(() => this.#reasonLock.release(this.missionId, principalKey(by)));
