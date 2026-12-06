@@ -210,6 +210,15 @@ export function sealJournalLine(key: Buffer, prevMac: string, event: BoardEvent)
   return { line: `{"e":${eventJson},"mac":"${mac}"}`, mac };
 }
 
+/**
+ * The seal on the journal head: HMAC-SHA256 over the record count and the
+ * last record's chain MAC. The chain MAC already commits to every record
+ * before it, so one small sealed value pins the journal's length and content.
+ */
+export function headSeal(key: Buffer, count: number, lastMac: string): string {
+  return createHmac('sha256', key).update('head\n').update(String(count)).update('\n').update(lastMac).digest('hex');
+}
+
 function resolveKey(key: string | Buffer | undefined): Buffer {
   const raw = key ?? process.env[JOURNAL_KEY_ENV];
   const bytes = typeof raw === 'string' ? Buffer.from(raw, 'utf8') : raw;
@@ -430,6 +439,84 @@ export class JsonlBoardStore implements BoardStore {
     }
   }
 
+  get headPath(): string {
+    return `${this.path}.head`;
+  }
+
+  /**
+   * Records the journal's length and last chain MAC, sealed with the key, in
+   * `<path>.head` (private temp file, fsync, rename). Written after every
+   * successful append, so the head is never ahead of the journal except when
+   * someone cut the journal.
+   */
+  async #writeHead(count: number, lastMac: string): Promise<void> {
+    const body = `${JSON.stringify({ count, mac: lastMac, seal: headSeal(this.#key, count, lastMac) })}\n`;
+    const tmp = `${this.headPath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+    const handle = await fs.open(tmp, fsc.O_WRONLY | fsc.O_CREAT | fsc.O_EXCL | (fsc.O_NOFOLLOW ?? 0), 0o600);
+    try {
+      await handle.writeFile(body, 'utf8');
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    try {
+      await fs.rename(tmp, this.headPath);
+    } catch (err) {
+      await fs.unlink(tmp).catch(() => undefined);
+      throw err;
+    }
+  }
+
+  /**
+   * Compares the loaded journal with its sealed head. A journal that holds
+   * fewer records than the head recorded, or whose record at that position
+   * has a different MAC, was cut or swapped: refuse it. A head that does not
+   * verify (a wrong key, or an edited head) is refused too. A journal longer
+   * than its head is fine (a crash between the append and the head write).
+   * No head file at all is accepted, and written, only when every record
+   * verified.
+   */
+  async #checkHead(macs: readonly string[], allVerified: boolean): Promise<void> {
+    let text: string | undefined;
+    try {
+      const handle = await fs.open(this.headPath, fsc.O_RDONLY | (fsc.O_NOFOLLOW ?? 0));
+      try {
+        text = await handle.readFile('utf8');
+      } finally {
+        await handle.close();
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ELOOP' || code === 'EMLINK') throw new BoardStoreError('journal head is a symlink');
+      if (code !== 'ENOENT') throw err;
+    }
+    if (text === undefined) {
+      if (macs.length > 0 && allVerified) await this.#writeHead(macs.length, macs[macs.length - 1] as string);
+      return;
+    }
+    let head: { count: number; mac: string; seal: string } | undefined;
+    try {
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      if (
+        Number.isSafeInteger(parsed.count) &&
+        (parsed.count as number) > 0 &&
+        typeof parsed.mac === 'string' &&
+        typeof parsed.seal === 'string' &&
+        Object.keys(parsed).length === 3
+      ) {
+        head = parsed as { count: number; mac: string; seal: string };
+      }
+    } catch {
+      head = undefined;
+    }
+    const expected = head ? headSeal(this.#key, head.count, head.mac) : '';
+    if (!head || head.seal.length !== expected.length || !timingSafeEqual(Buffer.from(head.seal), Buffer.from(expected))) {
+      throw new BoardStoreError('journal head does not verify (wrong key, or the head was edited)');
+    }
+    if (macs.length < head.count) throw new BoardStoreError('journal is shorter than its sealed head: records were cut off the end');
+    if (macs[head.count - 1] !== head.mac) throw new BoardStoreError('journal does not match its sealed head');
+  }
+
   /** Releases the writer lock, only if it is still ours. The store cannot be used afterwards. */
   async close(): Promise<void> {
     if (this.#closed) return;
@@ -472,6 +559,7 @@ export class JsonlBoardStore implements BoardStore {
     } finally {
       await handle.close();
     }
+    await this.#writeHead(count + events.length, prev);
   }
 
   /**
@@ -530,6 +618,7 @@ export class JsonlBoardStore implements BoardStore {
     // mid-append). It is ignored here and cut before the next append.
     lines.pop();
     const records: JournalRecord[] = [];
+    const macs: string[] = [];
     let prev = '';
     lines.forEach((line, index) => {
       if (line.trim() === '') return;
@@ -538,9 +627,11 @@ export class JsonlBoardStore implements BoardStore {
       const expected = journalMac(this.#key, prev, eventJson);
       const verified = mac !== undefined && mac.length === expected.length && timingSafeEqual(Buffer.from(mac), Buffer.from(expected));
       records.push({ event, verified });
+      macs.push(mac ?? '');
       // Chain on what is stored, so one bad line does not condemn every later one.
       prev = mac ?? '';
     });
+    await this.#checkHead(macs, records.every((record) => record.verified));
     this.#eventCount = records.length;
     this.#lastMac = prev;
     return records;

@@ -56,7 +56,7 @@ describe('stale lock takeover is atomic', () => {
         store(file),
       );
       expect(reopened.events().map((e) => e.seq)).toEqual([1]);
-      expect(readdirSync(path.dirname(file)).filter((name) => name !== 'j.jsonl' && !name.startsWith('j.jsonl.lock'))).toEqual([]);
+      expect(readdirSync(path.dirname(file)).filter((name) => name !== 'j.jsonl' && name !== 'j.jsonl.head' && !name.startsWith('j.jsonl.lock'))).toEqual([]);
       for (const { s } of contenders) await s.close();
       stores.length = 0;
     }
@@ -68,9 +68,9 @@ describe('stale lock takeover is atomic', () => {
     writeFileSync(`${file}.lock`, `${deadPid()}\n`);
     const s = store(file);
     await s.append([reasonEvent(1, 'solo')]);
-    expect(readdirSync(path.dirname(file)).sort()).toEqual(['j.jsonl', 'j.jsonl.lock']);
+    expect(readdirSync(path.dirname(file)).sort()).toEqual(['j.jsonl', 'j.jsonl.head', 'j.jsonl.lock']);
     await s.close();
-    expect(readdirSync(path.dirname(file))).toEqual(['j.jsonl']);
+    expect(readdirSync(path.dirname(file)).sort()).toEqual(['j.jsonl', 'j.jsonl.head']);
   });
 
   it('clears a takeover guard left by a process that died, then proceeds', async () => {

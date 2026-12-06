@@ -85,6 +85,9 @@ describe('journal MAC chain', () => {
     // Delete the reason release (line 4) and append a bare, unsealed event.
     const edited = [...all.slice(0, 3), ...all.slice(4), JSON.stringify(forged)];
     writeFileSync(file, `${edited.join('\n')}\n`);
+    // The sealed head (see investigation-journal-head.test.ts) refuses this file outright; remove
+    // it here so the per-line chain check, the layer under test, is what decides.
+    rmSync(`${file}.head`);
     const board = await InvestigationBoard.open(base(), await restartStore(file));
     const q = board.quarantined();
     expect(q).toContainEqual({ seq: 5, type: 'intent_claimed', reason: 'unverified' });
@@ -96,6 +99,7 @@ describe('journal MAC chain', () => {
     const file = journalPath();
     await written(file);
     await restartStore(file); // release the writer lock
+    rmSync(`${file}.head`); // the sealed head would refuse a wrong key outright; test the chain layer
     const store = new JsonlBoardStore(file, { key: Buffer.alloc(32, 9) });
     try {
       const board = await InvestigationBoard.open(base(), store);
