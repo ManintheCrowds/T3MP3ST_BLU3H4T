@@ -937,11 +937,14 @@ export class WorkerPool {
    */
   healthCheck(): Promise<AgentDetection[]> {
     if (!this.healthPromise) {
-      const detected = this.deps.detect();
+      // a detect() that throws synchronously must settle like one that rejects (TW #10 r2 N-7)
+      let detected: Promise<AgentDetection[]>;
+      try { detected = Promise.resolve(this.deps.detect()); } catch (err) { detected = Promise.reject(err); }
       this.healthPromise = detected
         .catch(() => [] as AgentDetection[])
-        .then((list) => {
-          this.ready = new Set(list.filter((a) => a.ready).map((a) => a.id));
+        .then((raw) => {
+          const list = Array.isArray(raw) ? raw : [];
+          this.ready = new Set(list.filter((a) => a && a.ready).map((a) => a.id));
           return list;
         });
     }

@@ -960,3 +960,24 @@ describe('WorkerPool — drain reaches tasks still in the health check and ends 
     expect(f.calls).toHaveLength(1);
   });
 });
+
+describe('WorkerPool — a detect() that throws or lies settles submit (TW #10 r2 N-7)', () => {
+  it('a synchronous throw from deps.detect resolves the task, frees the queue slot and leaves no agent ready', async () => {
+    const f = fakeRunner();
+    const pool = new WorkerPool({ admit: allowAll, maxQueue: 1, deps: { run: f.run, detect: () => { throw new Error('boom'); } } });
+    const r = await pool.submit(task('a'));
+    expect(r.outcome).toBe('failed');
+    expect(r.error).toMatch(/no ready agent/);
+    // the slot was released: the next submit is not QUEUE_FULL
+    const r2 = await pool.submit(task('b'));
+    expect(r2.reason ?? '').not.toMatch(/QUEUE_FULL/);
+    expect(f.calls).toHaveLength(0);
+  });
+
+  it('a detect() resolving to a non-array is treated as nothing ready', async () => {
+    const f = fakeRunner();
+    const pool = new WorkerPool({ admit: allowAll, deps: { run: f.run, detect: (async () => 'nope') as unknown as () => Promise<AgentDetection[]> } });
+    expect((await pool.submit(task('a'))).outcome).toBe('failed');
+    expect(f.calls).toHaveLength(0);
+  });
+});
