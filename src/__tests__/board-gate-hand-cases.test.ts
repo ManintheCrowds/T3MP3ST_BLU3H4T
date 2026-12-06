@@ -477,7 +477,7 @@ const CHECKS: Record<string, () => Promise<void> | void> = {
     expect(blocked(scanText(nested(9))) || scanText(nested(9)).budgetExhausted).toBe(true); // 8+ nested layers: not clean
     const runs = Array.from({ length: 320 }, (_, i) => Buffer.from(`${String(i).padStart(3, '0')}${'x'.repeat(197)}`).toString('base64')).join(' ');
     const r = scanText(runs, { maxChars: 200_000 });
-    expect(r.budgetExhausted || r.tier !== 'clean').toBe(true); // 300+ candidate runs exhaust the budget and are not reported clean
+    expect(r.budgetExhausted).toBe(true); // 300+ candidate runs exhaust the budget (strictly: the encoding_block tier alone is not enough)
   },
   FC11: async () => {
     const throwing: BoardScanEngine = { id: 'e', policyVersion: 'x/1', degraded: false, scan: () => { throw new Error('regex exploded'); } };
@@ -515,7 +515,7 @@ const CHECKS: Record<string, () => Promise<void> | void> = {
     const runs = Array.from({ length: 300 }, (_, i) => Buffer.from(`${String(i).padStart(3, '0')}${'x'.repeat(197)}`).toString('base64')).join(' ');
     expect((await gateWrite(scpGate(), runs)).action).toBe('reject'); // over the cap, before any decode
     const r = scanText(runs, { maxChars: 200_000 });
-    expect(r.budgetExhausted || r.tier !== 'clean').toBe(true); // and under a raised cap the candidate budget still refuses it
+    expect(r.budgetExhausted).toBe(true); // and under a raised cap the candidate budget still refuses it
   },
   LG03: async () => {
     const v = await gateWrite(scpGate(), 'contact jane@example.invalid, +1-555-0100, SSN: 000-00-0000, host 192.0.2.5');

@@ -270,8 +270,8 @@ function stripExcessCombining(text: string): string {
   return out;
 }
 
-/** One canonicalization layer: tags, invisibles, spaces, NFKC, combining marks, entities, percent, escapes. */
-function canonicalLayer(text: string): string {
+/** One canonicalization layer: tags, invisibles, spaces, NFKC, combining marks, entities, percent, escapes. Exported for tests. */
+export function canonicalLayer(text: string): string {
   let t = text.split('\u0000').join('');
   t = decodeTags(t);
   t = t.replace(INVISIBLE_RE, '');
