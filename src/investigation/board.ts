@@ -136,6 +136,20 @@ function field<T>(fn: () => T): T {
   }
 }
 
+/**
+ * Reads every property of a caller's input object exactly once, so a getter
+ * or a concurrent mutation cannot show the checks one value and the write
+ * another. Arrays are copied too.
+ */
+function snapshotInput<T extends object>(input: T): Readonly<T> {
+  if (input === null || typeof input !== 'object') throw new BoardError('bad_input', 'input must be an object');
+  const copy = { ...input } as Record<string, unknown>;
+  for (const key of Object.keys(copy)) {
+    if (Array.isArray(copy[key])) copy[key] = Object.freeze([...(copy[key] as unknown[])]);
+  }
+  return Object.freeze(copy) as Readonly<T>;
+}
+
 const ref = (principal: Principal): PrincipalRef => ({ kind: principal.kind, id: principal.id });
 const refKey = (principal: PrincipalRef): string => `${principal.kind}:${principal.id}`;
 const sameRef = (a: PrincipalRef | undefined, b: PrincipalRef): boolean => !!a && a.kind === b.kind && a.id === b.id;
@@ -224,14 +238,16 @@ export class InvestigationBoard {
   // ---------------------------------------------------------------------------
 
   /** Goals come from human operators only. */
-  async addGoal(input: { by: Principal; text: string }): Promise<InvestigationNode> {
+  async addGoal(rawInput: { by: Principal; text: string }): Promise<InvestigationNode> {
+    const input = snapshotInput(rawInput);
     const by = this.requirePrincipal(input.by, 'human');
     const text = await this.screenWrite('goal', by, 'operator_human', input.text);
     const event = await this.exclusive(() => this.commit({ type: 'goal_added', nodeId: randomUUID(), by: ref(by), text }));
     return this.nodeFor(event);
   }
 
-  async proposeIntent(input: ProposeIntentInput): Promise<InvestigationNode> {
+  async proposeIntent(rawInput: ProposeIntentInput): Promise<InvestigationNode> {
+    const input = snapshotInput(rawInput);
     const by = this.requirePrincipal(input.by);
     const target = field(() => canonicalIntentTarget(input.target));
     const tool = field(() => checkField(input.tool, TOOL_FIELD, 'tool'));
@@ -261,7 +277,8 @@ export class InvestigationBoard {
    * approval are checked first; the claim is then re-validated under the
    * board lock so a racing worker cannot double-claim.
    */
-  async claimIntent(input: ClaimInput): Promise<ClaimResult> {
+  async claimIntent(rawInput: ClaimInput): Promise<ClaimResult> {
+    const input = snapshotInput(rawInput);
     const by = this.requirePrincipal(input.by);
     const intentId = field(() => checkField(input.intentId, ID_FIELD, 'intentId'));
     const archetype = input.workerArchetype === undefined ? undefined : field(() => checkField(input.workerArchetype, ARCHETYPE_FIELD, 'workerArchetype'));
@@ -330,7 +347,8 @@ export class InvestigationBoard {
   }
 
   /** Deposits a fact yielded by an intent. Only the principal holding a live claim may do this. */
-  async recordFact(input: { intentId: string; by: Principal; text: string }): Promise<InvestigationNode> {
+  async recordFact(rawInput: { intentId: string; by: Principal; text: string }): Promise<InvestigationNode> {
+    const input = snapshotInput(rawInput);
     const by = this.requirePrincipal(input.by);
     const intentId = field(() => checkField(input.intentId, ID_FIELD, 'intentId'));
     this.precheckLiveClaim(this.requireIntent(intentId), by);
@@ -344,18 +362,21 @@ export class InvestigationBoard {
   }
 
   /** Links an evidence-vault finding id to the intent that proved it. Verification stays with the quote gate. */
-  async linkFinding(input: { intentId: string; by: Principal; findingRef: string }): Promise<InvestigationNode> {
+  async linkFinding(rawInput: { intentId: string; by: Principal; findingRef: string }): Promise<InvestigationNode> {
+    const input = snapshotInput(rawInput);
     const by = this.requirePrincipal(input.by);
+    const intentId = field(() => checkField(input.intentId, ID_FIELD, 'intentId'));
     const findingRef = field(() => checkField(input.findingRef, FINDING_REF_FIELD, 'findingRef'));
     const event = await this.exclusive(() => {
-      const record = this.requireIntent(input.intentId);
+      const record = this.requireIntent(intentId);
       return this.commit({ type: 'finding_linked', nodeId: randomUUID(), intentId: record.id, by: ref(by), findingRef });
     });
     return this.nodeFor(event);
   }
 
   /** Human judgment, any time. Human principals only. Never waits on a claim, a lease or the reason lock. */
-  async addHint(input: { by: Principal; text: string; about?: string }): Promise<InvestigationNode> {
+  async addHint(rawInput: { by: Principal; text: string; about?: string }): Promise<InvestigationNode> {
+    const input = snapshotInput(rawInput);
     const by = this.requirePrincipal(input.by, 'human');
     if (input.about !== undefined) {
       field(() => checkField(input.about, ID_FIELD, 'about'));
@@ -369,7 +390,8 @@ export class InvestigationBoard {
     return this.nodeFor(event);
   }
 
-  async anchor(input: { nodeId: string; assetId: string; by: Principal }): Promise<void> {
+  async anchor(rawInput: { nodeId: string; assetId: string; by: Principal }): Promise<void> {
+    const input = snapshotInput(rawInput);
     const by = this.requirePrincipal(input.by);
     const nodeId = field(() => checkField(input.nodeId, ID_FIELD, 'nodeId'));
     const assetId = field(() => checkField(input.assetId, ID_FIELD, 'assetId'));
