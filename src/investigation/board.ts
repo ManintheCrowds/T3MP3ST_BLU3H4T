@@ -28,6 +28,7 @@ import {
   type ReasonLockState,
 } from './content-gate.js';
 import { BOARD_EVENT_VERSION, type BoardEvent, type BoardEventBody } from './events.js';
+import { exportBoard, type BoardExportFormat } from './export.js';
 import { InvestigationGraph, MAX_HINT_LENGTH } from './index.js';
 import { LeaseError, LeaseTable, type Clock, type Lease } from './lease.js';
 import type { BoardStore } from './store.js';
@@ -380,6 +381,11 @@ export class InvestigationBoard {
       throw new BoardError('content_rejected', `board read refused: ${verdict.reason}`);
     }
     return verdict.view;
+  }
+
+  /** Exports the graph as `reader` may see it. Goes through read(), so the content gate applies. */
+  async export(reader: string, format: BoardExportFormat = 'json'): Promise<string> {
+    return exportBoard(await this.read(reader), format);
   }
 
   /** Copies of every journaled event, in order. */
