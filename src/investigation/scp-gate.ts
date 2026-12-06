@@ -34,6 +34,7 @@ import {
 } from '../governance/board-scanner.js';
 import { canonicalizeTarget } from '../governance/scope-match.js';
 import type { SCPClient } from '../governance/scp-client.js';
+import { EDGE_KINDS, INTENT_STATUS, NODE_KINDS, NODE_ORIGINS, NODE_TAINTS, PRINCIPAL_KINDS } from './content-gate.js';
 import type { BoardContentGate, BoardRead, BoardReadVerdict, BoardView, BoardWrite, BoardWriteVerdict, IntentState } from './content-gate.js';
 
 // ---------------------------------------------------------------------------
@@ -164,12 +165,6 @@ const TOOL_RE = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
 // permissive %/*/[]/ characters (Auditor N3 / TW N1). Other fields keep a grammar.
 const WRITE_FIELDS: Record<string, RegExp> = { tool: TOOL_RE };
 const ASSET_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-const NODE_KINDS = new Set(['goal', 'intent', 'fact', 'finding', 'hint']);
-const EDGE_KINDS = new Set(['spawns', 'yields', 'derived_from', 'proves', 'informs']);
-const INTENT_STATUS = new Set(['open', 'claimed', 'concluded']);
-const PRINCIPAL_KINDS = new Set(['human', 'worker']);
-const NODE_ORIGINS = new Set(['operator_human', 'llm_worker', 'tool', 'system']);
-const NODE_TAINTS = new Set(['trusted', 'tainted']);
 const SAFE_TIERS: ReadonlySet<ScanTier> = new Set(['clean', 'hostile_ux']);
 const KNOWN_TIERS: ReadonlySet<string> = new Set(['clean', 'hostile_ux', 'reversal', 'injection']);
 const MAX_ROUNDS = 4;
