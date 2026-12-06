@@ -981,3 +981,14 @@ describe('WorkerPool — a detect() that throws or lies settles submit (TW #10 r
     expect(f.calls).toHaveLength(0);
   });
 });
+
+describe('WorkerPool — a failed attempt is recorded in the history (Auditor #10 r2 L5, N55)', () => {
+  it('a non-timeout failure leaves one history record with outcome failed, the agent and the stage', async () => {
+    const f = fakeRunner(() => ({ ok: false, latencyMs: 1, output: '', error: 'agent crashed' }));
+    const pool = new WorkerPool({ admit: allowAll, deps: { run: f.run, detect: detectAll(['claude']) } });
+    const r = await pool.submit(task('a'));
+    expect(r.outcome).toBe('failed');
+    expect(r.history).toHaveLength(1);
+    expect(r.history[0]).toMatchObject({ attempt: 1, stage: 'run', agent: 'claude', outcome: 'failed' });
+  });
+});
