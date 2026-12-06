@@ -1,7 +1,7 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, constants as fsc, mkdirSync, promises as fsp, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { InvestigationBoard } from '../investigation/board.js';
 import { BoardAuthority } from '../investigation/principals.js';
 import { allowAllGate } from './helpers/board-gates.js';
@@ -18,12 +18,28 @@ function tempDir(): string {
   return dir;
 }
 afterEach(() => {
+  vi.restoreAllMocks();
   while (dirs.length) rmSync(dirs.pop() as string, { recursive: true, force: true });
 });
 
 const posix = process.platform !== 'win32';
 
 describe.runIf(posix)('journal file hardening', () => {
+  it('every file it creates is created 0600, not created wide and narrowed after (Auditor r2 NIT-9)', async () => {
+    const real = fsp.open.bind(fsp);
+    const creates: Array<{ file: string; mode: unknown }> = [];
+    vi.spyOn(fsp, 'open').mockImplementation(((file: Parameters<typeof fsp.open>[0], flags?: Parameters<typeof fsp.open>[1], mode?: Parameters<typeof fsp.open>[2]) => {
+      if (typeof flags === 'number' && (flags & fsc.O_CREAT) !== 0) creates.push({ file: String(file), mode });
+      return real(file, flags, mode);
+    }) as typeof fsp.open);
+    const file = path.join(tempDir(), 'j.jsonl');
+    const board = await InvestigationBoard.open(options(), await restartStore(file));
+    await board.addHint({ by: op, text: 'x' });
+    await board.addHint({ by: op, text: 'y' });
+    expect(creates.length).toBeGreaterThanOrEqual(3); // journal, lock, head (temp)
+    for (const c of creates) expect(c.mode, c.file).toBe(0o600);
+  });
+
   it('creates the journal with mode 0600', async () => {
     const file = path.join(tempDir(), 'j.jsonl');
     const board = await InvestigationBoard.open(options(), (await restartStore(file)));
