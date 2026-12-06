@@ -77,6 +77,44 @@ export function scpClientEngine(client: SCPClient): BoardScanEngine {
   });
 }
 
+/**
+ * Copies an engine result before anything is checked: each property is read
+ * exactly once, into a local, and every later decision uses the copy. A getter
+ * (or Proxy) that answers differently on a second read therefore cannot pass
+ * validation with one value and be used with another (Auditor L2). Anything
+ * malformed, or a result whose property access throws, is a fixed rejection.
+ */
+function snapshotScanResult(result: unknown): ScanResult {
+  let tier: unknown;
+  let rules: unknown;
+  let budgetExhausted: unknown;
+  let encodedSecret: unknown;
+  try {
+    if (!result || typeof result !== 'object') throw new GateRejection('engine_malformed');
+    const r = result as Record<string, unknown>;
+    tier = r.tier;
+    rules = r.rules;
+    budgetExhausted = r.budgetExhausted;
+    encodedSecret = r.encodedSecret;
+  } catch {
+    throw new GateRejection('engine_malformed');
+  }
+  if (typeof tier !== 'string' || !KNOWN_TIERS.has(tier) || !Array.isArray(rules) || typeof budgetExhausted !== 'boolean') {
+    throw new GateRejection('engine_malformed');
+  }
+  const codes: string[] = [];
+  try {
+    const length = Math.min(rules.length, MAX_RULE_CODES);
+    for (let i = 0; i < length; i += 1) {
+      const code: unknown = rules[i];
+      if (typeof code === 'string' && /^[a-z0-9_]{1,40}$/.test(code)) codes.push(code);
+    }
+  } catch {
+    throw new GateRejection('engine_malformed');
+  }
+  return { tier: tier as ScanTier, rules: codes, budgetExhausted, encodedSecret: encodedSecret === true };
+}
+
 export class BoardGateConfigError extends Error {
   constructor(readonly code: 'engine_missing' | 'engine_disabled' | 'bad_option') {
     super(`board gate misconfigured: ${code}`);
@@ -92,6 +130,8 @@ export const BOARD_GATE_HARD_TIMEOUT_MS = 2_000;
 export const DEFAULT_GATE_MAX_TEXT = 8_192;
 /** Longest stretch of synchronous scanning before the gate yields to the event loop. */
 const SLICE_MS = 10;
+/** An engine may report at most this many rule codes; the rest are ignored. */
+const MAX_RULE_CODES = 64;
 
 export interface ScpBoardGateOptions {
   engine?: BoardScanEngine;
@@ -383,17 +423,7 @@ export class ScpBoardGate implements BoardContentGate {
     }
     // An engine that overran the deadline (or stopped at it) never yields a verdict.
     if (Date.now() > deadline) throw new GateRejection('timeout');
-    if (
-      !result ||
-      typeof result !== 'object' ||
-      typeof result.tier !== 'string' ||
-      !KNOWN_TIERS.has(result.tier) ||
-      !Array.isArray(result.rules) ||
-      typeof result.budgetExhausted !== 'boolean'
-    ) {
-      throw new GateRejection('engine_malformed');
-    }
-    const clean: ScanResult = { tier: result.tier, rules: result.rules.filter((r) => typeof r === 'string' && /^[a-z0-9_]{1,40}$/.test(r)), budgetExhausted: result.budgetExhausted, encodedSecret: result.encodedSecret === true };
+    const clean = snapshotScanResult(result);
     if (this.cache.size >= 8_192) this.cache.delete(this.cache.keys().next().value as string);
     this.cache.set(key, clean);
     return clean;

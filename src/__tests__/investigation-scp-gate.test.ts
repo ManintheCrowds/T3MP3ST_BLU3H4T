@@ -515,3 +515,75 @@ describe('SCP board gate: through the board', () => {
     expect((await board.read(workerP('r'))).nodes.filter((n) => n.label === 'port 8080 open')).toHaveLength(2);
   });
 });
+
+describe('SCP board gate: engine results are copied before they are validated (Auditor L2)', () => {
+  /** An engine whose result answers differently each time a property is read. */
+  function flipping(answers: unknown[]): { engine: BoardScanEngine; reads: () => number } {
+    let reads = 0;
+    const result = {
+      get tier() {
+        const answer = answers[Math.min(reads, answers.length - 1)];
+        reads += 1;
+        return answer;
+      },
+      rules: [] as string[],
+      budgetExhausted: false,
+      encodedSecret: false,
+    };
+    return { engine: stubEngine(() => result as unknown as ScanResult), reads: () => reads };
+  }
+
+  it('a getter that says injection on the first reads and clean on the third is blocked (eng_getter_flip2)', async () => {
+    const { engine, reads } = flipping(['injection', 'injection', 'clean']);
+    const { gate } = gateWith({ engine });
+    const v = await gate.inspectWrite(write('benign looking text'));
+    expect(v.action).toBe('reject');
+    expect((v as { reason: string }).reason).toMatch(/^scp_blocked:/);
+    expect(reads()).toBe(1); // read once, into a local; nothing is re-read after validation
+  });
+
+  it('a getter that says clean first and injection afterwards is judged on the one value it returned', async () => {
+    const { engine, reads } = flipping(['clean', 'injection']);
+    const { gate } = gateWith({ engine });
+    const v = await gate.inspectWrite(write('benign looking text'));
+    expect(reads()).toBe(1);
+    expect(v.action).toBe('allow'); // a single consistent answer; the engine is trusted code, but it cannot be both
+  });
+
+  it('a getter that returns a valid tier first and a junk tier later is not re-read', async () => {
+    const { engine, reads } = flipping(['reversal', { evil: true }]);
+    const { gate } = gateWith({ engine });
+    await gate.inspectWrite(write('benign looking text'));
+    expect(reads()).toBe(1);
+  });
+
+  it('a result whose property access throws is a fixed rejection, not an engine crash', async () => {
+    const hostile = new Proxy({}, { get() { throw new Error('boom'); } });
+    const { gate } = gateWith({ engine: stubEngine(() => hostile as unknown as ScanResult) });
+    const v = await gate.inspectWrite(write('benign looking text'));
+    expect(v.action).toBe('reject');
+    const plain = { get tier(): string { throw new Error('boom'); }, rules: [], budgetExhausted: false };
+    const v2 = await gateWith({ engine: stubEngine(() => plain as unknown as ScanResult) }).gate.inspectWrite(write('benign looking text'));
+    expect((v2 as { reason: string }).reason).toMatch(/^scp_engine_malformed:/);
+    expect((v as { reason: string }).reason).toMatch(/^scp_engine_(malformed|error):/); // a Proxy trips `await` itself (engine_error); a plain object with a throwing getter is engine_malformed
+  });
+
+  it('rule codes are copied once, filtered to the code grammar and capped', async () => {
+    let reads = 0;
+    const rules = new Proxy(['ok_rule', 'BAD CODE', 'x'.repeat(100), ...Array.from({ length: 200 }, (_, i) => `r${i}`)], {
+      get(target, key, receiver) {
+        if (typeof key === 'string' && /^\d+$/.test(key)) reads += 1;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const engine = stubEngine(() => ({ tier: 'injection', rules, budgetExhausted: false, encodedSecret: false }) as unknown as ScanResult);
+    const events: BoardGateEvent[] = [];
+    const gate = new ScpBoardGate({ engine, onEvent: (e) => events.push(e) });
+    await gate.inspectWrite(write('benign looking text'));
+    const blockedEvent = events.find((e) => e.type === 'write_blocked') as { rules?: string[] } | undefined;
+    expect(blockedEvent?.rules?.length).toBeLessThanOrEqual(64);
+    expect(blockedEvent?.rules).toContain('ok_rule');
+    expect(blockedEvent?.rules?.some((r) => r.includes(' '))).toBe(false);
+    expect(reads).toBeLessThanOrEqual(64); // each element read once, bounded
+  });
+});
