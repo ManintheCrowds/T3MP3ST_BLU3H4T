@@ -57,6 +57,8 @@ export class ClaimGate {
   private readonly scope: readonly string[];
   private readonly riskTiers: RiskTierGate;
   private readonly hitl?: HITLGateManager;
+  /** Intents with an approval prompt in flight. At most one prompt per intent at a time. */
+  private readonly approvalsInFlight = new Set<string>();
 
   constructor(options: ClaimGateOptions) {
     this.scope = [...options.scope];
@@ -111,6 +113,13 @@ export class ClaimGate {
       return { allowed: false, tier: gate.tier, humanApproved: false, reason: 'APPROVAL_NEEDED: no HITL gate configured' };
     }
 
+    // One prompt per intent: a second worker racing for the same intent is
+    // refused at once instead of stacking another prompt on the human.
+    const flightKey = JSON.stringify([request.missionId, request.intentId]);
+    if (this.approvalsInFlight.has(flightKey)) {
+      return { allowed: false, tier: gate.tier, humanApproved: false, reason: 'approval already pending for this intent' };
+    }
+    this.approvalsInFlight.add(flightKey);
     let approved = false;
     try {
       // Only a literal true approves. Truthy values ("yes", 1, {}) refuse.
@@ -123,6 +132,8 @@ export class ClaimGate {
       )) === true;
     } catch {
       approved = false;
+    } finally {
+      this.approvalsInFlight.delete(flightKey);
     }
     return approved
       ? { allowed: true, tier: gate.tier, humanApproved: true }

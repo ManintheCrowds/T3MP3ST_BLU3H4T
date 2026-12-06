@@ -247,10 +247,13 @@ describe('investigation board: claims', () => {
     const { intent } = await seededIntent(board, 'sqli_scan');
     const first = board.claimIntent({ intentId: intent.id, by: workerA });
     const second = board.claimIntent({ intentId: intent.id, by: workerB });
-    await vi.waitFor(() => expect(pending).toHaveLength(2));
+    // One prompt per intent: the racing second claim is refused without a second prompt.
+    await vi.waitFor(() => expect(pending).toHaveLength(1));
     pending.forEach((id) => hitl.approve(id));
     const results = await Promise.all([first, second]);
     expect(results.filter((r) => r.ok)).toHaveLength(1);
+    expect(pending).toHaveLength(1);
+    expect(results[1]).toMatchObject({ ok: false, reason: 'approval already pending for this intent' });
   });
 });
 
