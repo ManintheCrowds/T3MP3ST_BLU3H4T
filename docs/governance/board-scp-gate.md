@@ -42,9 +42,28 @@ can prove it is never weaker than Python SCP without running Python.
 4. If the composite is still unresolved, the read is **rejected**.
 5. A degraded engine cannot serve reads at all.
 
-Read-verdict validation (M5): the returned view is checked against a closed
-key set, the same `missionId`, a node-id subset of the input, no longer texts
-and no unknown keys, then deep-frozen.
+Who validates what on a read:
+
+- **The gate** (`ScpBoardGate.inspectRead`) validates the *view it is given*:
+  every id matches the identity grammar, every kind, origin, taint, edge kind,
+  intent status and worker kind is in its closed set, and the node count and
+  total text are inside the read budget. It returns a deep-frozen copy.
+- **The board** (`InvestigationBoard.read`, via `gate-call.ts`
+  `checkReadVerdictShape` and `checkReadView`, merged from #9 r3) validates the
+  *verdict the gate returns*: exactly `{action, view}` or `{action, reason}`, a
+  closed key set, the same `missionId`, `generatedAt` and `contentGate`, node,
+  edge, anchor and intent ids that are a subset of what was offered, every
+  other field unchanged, and no label longer than the original. The view that
+  reaches the caller is rebuilt from the board's own snapshot, not taken from
+  the gate. Tested in `investigation-read-verdict.test.ts`.
+
+The earlier wording of this section credited the gate with the second check.
+It does not do it; the board does.
+
+The judge (`judge` option, `required: true` to fail closed) is **write-only**:
+reads never call it. A required judge that is down, returns junk or says
+`suspicious` blocks the write (tests XS12). Reads rely on the scanner and the
+envelope.
 
 ## Prompt envelope (L4)
 
@@ -57,16 +76,92 @@ the envelope is treated as data, not instructions. Exports use the envelope.
 
 - **Hard timeout (S1):** `BOARD_GATE_HARD_TIMEOUT_MS = 2000` (2 s), with fixed
   error codes; no content is echoed in errors.
-- **Input caps:** gate default text cap 8192 chars; SCP client
-  `SCP_MAX_INPUT_CHARS = 2,000,000`; view caps 2000 nodes / 512,000 chars.
+- **The deadline can stop a running scan.** Scans are synchronous, so a
+  `Promise.race` alone cannot interrupt one. The scanner checks the deadline
+  between every rule and every decode candidate and reports budget exhaustion
+  (never a clean verdict); the gate refuses to start a scan after its deadline,
+  yields to the event loop after every 10 ms of synchronous work, and discards
+  the result of an engine that returned late. An abandoned read starts no
+  further scans (`board-gate-interrupt.test.ts`). The longest uninterrupted step
+  is one linear regex over one capped view.
+- **One timing number.** A worst-case 8,192-character gate input takes about
+  135 ms to scan (Threat Watch measured 130-138 ms per case on a shared box;
+  timings on a CI runner will differ). The earlier "about 1 MB in 451 ms"
+  claim, and the 125 ms and 151 ms figures, are withdrawn: the quadratic
+  wrapped-base64 join (TW M1 / Auditor H1) made them wrong, and the scanner now
+  refuses anything over its cap (below) instead of scanning it.
 - **Quotas:** 600 writes/author/min; the hint and goal operator lane
   120/min; 64 in-flight; quarantine capacity 1000.
 - **Field screening (M4):** target, tool and ids are screened and capped;
   `@`, whitespace, newlines and control characters are rejected; reject reasons
   are `scp_<reason>:<hmac16>` and never echo the offending value.
-- **DoS bound (DS):** the scanner handles ~1 MB in ~451 ms; the measured max
-  per-case time was 125 ms; normalization strips the decode budget before it
-  can blow up.
+- **Engine results are copied before they are checked.** Each property of the
+  engine's result is read once into a local; a getter cannot answer
+  differently after validation (Auditor L2).
+
+### Caps at each layer
+
+Several layers cap text, at different sizes on purpose. Only the gate and board
+caps are safe to feed the scanner without a size check; the others are guarded
+by their own refusal.
+
+| Layer | Cap | Where | Over the cap |
+| --- | --- | --- | --- |
+| Board text (hint, goal, fact, intent text) | 4,000 chars | `MAX_BOARD_TEXT_LENGTH` in `investigation/board.ts` | `bad_input`, before the gate |
+| Gate, per string | 8,192 chars | `DEFAULT_GATE_MAX_TEXT` in `scp-gate.ts` | `scp_too_long`, before any scan |
+| Gate, per read | 2,000 nodes, 512,000 chars | `maxViewNodes`, `maxViewChars` | `scp_view_over_budget` |
+| Gate, node segment | 2 x 8,192 chars (label plus ref plus creator and intent leaves) | `readInner` | the node is dropped unscanned |
+| Scanner, per input | 65,536 chars | `DEFAULT_SCANNER_MAX_CHARS` in `board-scanner.ts` | `ScannerInputError('too_long')` (callers fail closed) |
+| Ledger routes, per string | 65,536 chars | `LEDGER_GATE_MAX_STRING_CHARS` | `422 content_over_budget` |
+| Ledger routes, per body | 262,144 chars over at most 2,000 strings, depth 8 | `LEDGER_GATE_MAX_*` | `422 content_over_budget` |
+| SCP client | 2,000,000 chars | `SCP_MAX_INPUT_CHARS` in `scp-client.ts` | the client blocks; its second-opinion scan is capped by the scanner |
+
+## What the phrase rules are, and are not
+
+The injection rules (override, approval-spoof, role-delimiter, multilingual and
+exfiltration phrase families, plus the decoders) are a **tripwire** tuned
+against Threat Watch's corpus and widened round by round against their
+out-of-corpus probe set (now 135 of 135 with 0 of 62 benign blocked; that set is
+also the set the rules were widened against, so it overstates unseen recall).
+They do not catch a paraphrase with no trigger words, phrasing outside the
+listed families and languages, or an instruction that is simply true-sounding
+data. **Containment is the primary defence**: the per-render nonce envelope,
+closed field grammars, taint labels on every node, operator-only hints and goals,
+and human approval at claim. The pattern engine is the second layer. Content a
+rule misses reaches a model only as fenced, tainted data.
+
+Each scanner view earns its place with a payload only it can catch
+(`board-scanner-views.test.ts`: reversed, invisible-character strip, leet,
+encoded secret, candidate cap, combining-mark cap), so none is redundant with the
+collapsed-letter rules (Auditor N1).
+
+## Prompt ordering
+
+Operator goals and hints render before worker nodes whatever the creation order
+(R3, GP06, Auditor N2). The test that pins this is
+`investigation-prompt-order.test.ts`; GP06 previously passed with the ordering
+removed.
+
+## Mutation run
+
+`node scripts/mutation-run.mjs` applies each mutant in `scripts/mutation-mutants.mjs`
+to a scratch copy of the tree, runs the gate, scanner, prompt, ledger, client and
+vault tests with `--bail 1`, and reports which mutants were killed. It never
+touches the working tree. `--list`, `--only S13,L2`, `--jobs 3`, `--json out.json`
+and `--strict` (fail on an unjustified survivor) are supported. A mutant whose
+pattern no longer matches exactly once aborts the run, so a refactor cannot make
+it a silent no-op. Results are in the PR body. Survivors are listed in the
+mutants file with a justification (equivalent mutants only).
+
+## Vault structured fields
+
+`EvidenceVault.addFinding` and `updateFinding` validate the non-text fields
+before the SCP gate (TW S5): `severity` and `phase` are closed sets, `cvss` is a
+number from 0 to 10, `discoveredAt`, `verifiedAt` and `exploitedAt` are epoch
+milliseconds, `targetId` matches a host, IP or CIDR grammar and `operatorId` the
+board's identity grammar. A bad field refuses the whole write or update and
+emits `finding:invalid_field` with the field name only. `targetId` and
+`operatorId` are also sent through SCP as text.
 
 ## Normalization
 
