@@ -24,6 +24,24 @@ const FORBIDDEN_URL = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u
 const LDH_LABEL = /^(?!-)[a-z0-9-]{1,63}(?<!-)$/;
 const PATH = /^\/[A-Za-z0-9._%/+=:-]{0,512}$/;
 const MAX_TARGET_LENGTH = 2048;
+/** URL schemes a target may carry; any other scheme (file:, ftp:, gopher:, ...) is not a network target we scope. */
+const URL_SCHEMES = new Set(['http', 'https']);
+
+/**
+ * A path is the charset check plus: no "." or ".." segment, and no percent
+ * escape that is malformed or hides a dot, slash, backslash or NUL (a
+ * downstream decoder would turn it into traversal or a truncated string).
+ */
+function validPath(path: string): boolean {
+  if (!PATH.test(path)) return false;
+  if (path.split('/').some((segment) => segment === '.' || segment === '..')) return false;
+  for (const match of path.matchAll(/%(.{0,2})/g)) {
+    const hex = match[1] ?? '';
+    if (!/^[0-9A-Fa-f]{2}$/.test(hex)) return false;
+    if (['2e', '2f', '5c', '00'].includes(hex.toLowerCase())) return false;
+  }
+  return true;
+}
 
 function canonicalHost(raw: string): string | undefined {
   if (raw.length === 0 || raw.length > 254) return undefined;
@@ -105,7 +123,7 @@ function parseCidr(raw: string): CanonicalTarget | undefined {
 function parseUrl(raw: string): CanonicalTarget | undefined {
   if (FORBIDDEN_URL.test(raw)) return undefined;
   const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(raw);
-  if (!scheme) return undefined;
+  if (!scheme || !URL_SCHEMES.has((scheme[1] ?? '').toLowerCase())) return undefined;
   let url: URL;
   try {
     url = new URL(raw);
@@ -154,7 +172,7 @@ export function canonicalizeTarget(target: unknown): CanonicalTarget | undefined
     const ip = canonicalIp(bracketed[1]);
     const port = parsePort(bracketed[2]);
     const path = bracketed[3];
-    if (!ip || ip.version !== 6 || port === null || (path !== undefined && !PATH.test(path))) return undefined;
+    if (!ip || ip.version !== 6 || port === null || (path !== undefined && !validPath(path))) return undefined;
     const canonical = `[${ip.host}]${port ? `:${port}` : ''}${path ?? ''}`;
     return { kind: 'ip', host: ip.host, version: 6, port: port ?? undefined, path, canonical };
   }
@@ -168,7 +186,7 @@ export function canonicalizeTarget(target: unknown): CanonicalTarget | undefined
   const slash = target.indexOf('/');
   const authority = slash === -1 ? target : target.slice(0, slash);
   const path = slash === -1 ? undefined : target.slice(slash);
-  if (path !== undefined && !PATH.test(path)) return undefined;
+  if (path !== undefined && !validPath(path)) return undefined;
   const portMatch = /^(.*?)(?::([0-9]+))?$/.exec(authority);
   const hostPart = portMatch?.[1] ?? '';
   const port = parsePort(portMatch?.[2]);

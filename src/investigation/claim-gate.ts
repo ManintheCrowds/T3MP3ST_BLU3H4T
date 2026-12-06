@@ -15,6 +15,7 @@ import type { HITLGateManager } from '../governance/hitl.js';
 import { RiskTierGate, type RiskTier } from '../governance/risk-tiers.js';
 import { isTargetInAuthorizedScope } from '../governance/scope-match.js';
 import { ARCHETYPE_FIELD, TOOL_FIELD, canonicalIntentTarget } from './fields.js';
+import { MAX_TIMER_MS } from './limits.js';
 import { PRINCIPAL_ID } from './principals.js';
 
 export interface ClaimRequest {
@@ -48,9 +49,17 @@ export interface ClaimGateOptions {
    * manager itself has no timeout.
    */
   approvalTimeoutMs?: number;
+  /**
+   * Most approval prompts that may be waiting on a human at once, across
+   * all intents. A claim that would raise one more is refused at once,
+   * without a prompt, so a worker cannot bury the human in requests.
+   * Default 5.
+   */
+  maxPendingApprovals?: number;
 }
 
 export const DEFAULT_APPROVAL_TIMEOUT_MS = 15 * 60_000;
+export const DEFAULT_MAX_PENDING_APPROVALS = 5;
 
 /**
  * Builds the human-facing approval text from structured, grammar-checked
@@ -68,14 +77,18 @@ export class ClaimGate {
   /** Intents with an approval prompt in flight. At most one prompt per intent at a time. */
   private readonly approvalsInFlight = new Set<string>();
   private readonly approvalTimeoutMs: number;
+  private readonly maxPendingApprovals: number;
 
   constructor(options: ClaimGateOptions) {
     this.scope = [...options.scope];
     this.riskTiers = options.riskTiers ?? new RiskTierGate([...options.scope]);
     this.hitl = options.hitl;
     const timeout = options.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS;
-    if (!Number.isFinite(timeout) || timeout <= 0) throw new RangeError('approvalTimeoutMs must be a positive number');
+    if (!Number.isFinite(timeout) || timeout <= 0 || timeout > MAX_TIMER_MS) throw new RangeError(`approvalTimeoutMs must be a positive number up to ${MAX_TIMER_MS}`);
     this.approvalTimeoutMs = timeout;
+    const maxPending = options.maxPendingApprovals ?? DEFAULT_MAX_PENDING_APPROVALS;
+    if (!Number.isSafeInteger(maxPending) || maxPending < 1) throw new RangeError('maxPendingApprovals must be a positive integer');
+    this.maxPendingApprovals = maxPending;
   }
 
   /** True when `target` is inside the mission scope. Used at proposal time too. */
@@ -130,6 +143,9 @@ export class ClaimGate {
     const flightKey = JSON.stringify([request.missionId, request.intentId]);
     if (this.approvalsInFlight.has(flightKey)) {
       return { allowed: false, tier: gate.tier, humanApproved: false, reason: 'approval already pending for this intent' };
+    }
+    if (this.approvalsInFlight.size >= this.maxPendingApprovals) {
+      return { allowed: false, tier: gate.tier, humanApproved: false, reason: 'too many approvals pending' };
     }
     this.approvalsInFlight.add(flightKey);
     const description = approvalDescription(request);

@@ -42,7 +42,7 @@ describe('single-writer journal lock', () => {
     const first = await InvestigationBoard.open(options(), store(file));
     await first.addHint({ by: op, text: 'a' });
     await expect(InvestigationBoard.open(options(), store(file))).rejects.toThrow(/locked/);
-    expect(readFileSync(`${file}.lock`, 'utf8')).toBe(`${process.pid}\n`);
+    expect(readFileSync(`${file}.lock`, 'utf8')).toMatch(new RegExp(`^${process.pid} [0-9a-f]{32}\\n$`));
     expect(statSync(`${file}.lock`).mode & 0o777).toBe(0o600);
   });
 
@@ -63,7 +63,7 @@ describe('single-writer journal lock', () => {
     writeFileSync(`${file}.lock`, `${deadPid()}\n`);
     const board = await InvestigationBoard.open(options(), store(file));
     await board.addHint({ by: op, text: 'a' });
-    expect(readFileSync(`${file}.lock`, 'utf8')).toBe(`${process.pid}\n`);
+    expect(readFileSync(`${file}.lock`, 'utf8')).toMatch(new RegExp(`^${process.pid} [0-9a-f]{32}\\n$`));
   });
 
   it('refuses a lock held by a live process', async () => {

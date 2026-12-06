@@ -23,7 +23,7 @@ refused. Keep the authority with operator-facing code.
 | goal | human principal | `operator_human` | trusted (tainted on an ungated board) |
 | intent | holder of the mission's reason lock | `operator_human` or `llm_worker` | tainted unless human and every source is trusted |
 | fact | worker holding a live claim on the intent | `tool` | always tainted |
-| finding | any principal | from the principal | tainted unless human and the intent is trusted |
+| finding | a human principal, or the worker that last held a claim on the intent (anchors too) | from the principal | tainted unless human and the intent is trusted |
 | hint | human principal, any time | `operator_human` | trusted (tainted on an ungated board) |
 
 Origin and taint are set by the board from the principal and the node kind.
@@ -32,8 +32,11 @@ They are never read from input or from the journal.
 ## Controls
 
 - **Strict targets and scope.** Intent targets are parsed by
-  `governance/scope-match.ts` into a host, IP or CIDR (no URLs, userinfo,
-  whitespace or shell metacharacters) and only the canonical form is stored.
+  `governance/scope-match.ts` into a host, IP or CIDR (no URLs, userinfo, dot
+  segments, hidden escapes, whitespace or shell metacharacters) and only the
+  canonical form is stored. Paths on host targets refuse `.` and `..` segments
+  and `%2e`, `%2f`, `%5c` and `%00` escapes. The shared URL parser, used by
+  other scope checks, accepts only `http` and `https` schemes.
   An intent outside the mission scope is refused when proposed, checked again
   when claimed and again when the journal is replayed.
 - **Closed field grammars.** Ids, tool names, finding refs and archetypes have
@@ -54,11 +57,29 @@ They are never read from input or from the journal.
 - **Structural checks before the gate.** Principal kind, reason lock, claim
   holder and source nodes are checked before any text is sent to the gate, and
   again under the board lock afterwards.
-- **Limits.** Node count, total text bytes and writes per principal per window
-  are capped (`limits.ts`, `limit_reached`). Reads are budgeted, with slots
+- **Limits.** Node count, total text bytes, journal events and writes per
+  principal per window are capped (`limits.ts`, `limit_reached`). Every
+  journaled event counts, so claim, release, conclude and reason-lock events
+  are rate limited like writes. Workers and the system stop short of the
+  node, event and text caps: a reserve (500 nodes, 1,000 events, 10% of the
+  text budget, never more than half of a cap) is left for human hints,
+  goals and lock changes, so a looping worker cannot lock the humans out. A
+  full journal is a plain `limit_reached` refusal; it does not latch the board
+  read-only (only a real write failure does). Reads are budgeted, with slots
   reserved for trusted nodes; `omittedNodes` reports what was left out.
+- **Approval prompts are capped.** At most 5 prompts are pending at once
+  across all intents (`maxPendingApprovals`); more claims are refused until
+  one is answered or times out, so a worker cannot fatigue the human with a
+  stream of prompts.
 - **Approval does not block the board.** Human approval and gate calls run
   outside the board's critical section; a pending approval never blocks hints.
+- **Gates must be async and non-blocking.** A gate's deadline is a timer, so a
+  synchronous gate that blocks the event loop cannot be preempted (the board
+  treats an over-time answer as a failure afterwards, but the stall has
+  already happened). Run scans out of process.
+- **Injected clocks are trusted, within bounds.** A reading that is not finite,
+  is outside the Date range, or jumps more than a year ahead is refused with
+  `bad_input` and not remembered. Timeouts are capped at 2^31-1 ms.
 - **No side door.** Board internals are `#private`; the raw
   `InvestigationGraph` is not exported from the package root. `events()`
   returns metadata only (type, sequence, ids, principal, text length).
@@ -136,13 +157,62 @@ part of that PR.
   `tier` and `humanApproved` are never read back. `board.quarantined()` lists
   `{ seq, type, reason }` without text.
 - The journal is opened with `O_NOFOLLOW`, must be a regular file owned by the
-  current user, and is kept at mode 0600. A single-writer lock file
-  (`<path>.lock`, holding the pid) keeps out a second writer; a lock left by a
-  dead process is taken over. `board.close()` releases it.
+  current user, and is kept at mode 0600 (every file is created 0600, so there
+  is no wider window). A single-writer lock file (`<path>.lock`, holding the
+  pid and a random nonce) keeps out a second writer. The lock appears
+  atomically (written to a temp file, then `link()`ed). A lock left by a dead
+  process is taken over under a `.takeover` guard that serialises the removal,
+  and every append and `close()` re-checks that the lock still carries this
+  writer's nonce, so a writer that lost a race stops instead of interleaving.
+  A guard left by a dead process is cleared the same way. Pid reuse can make
+  a dead holder look alive; then remove the lock file by hand.
+  A failed `open()` releases the lock. `board.close()` releases it.
 - A crash-partial last line is ignored on load and cut before the next append.
   File size and event count are capped.
 - If a journal write fails, the board refuses all later writes.
-- Claims and the reason lock do not survive a restart.
+- Claims and the reason lock do not survive a restart. Nor does
+  `humanApproved`: a finished intent comes back unapproved, because approval
+  is never read from the journal. A reopened journal never re-runs a tool by
+  itself; any new claim goes through the tier and approval checks again.
+- Replay checks authority for every record, including `finding_linked` (the
+  linker must have held the intent) and `anchor_added` (a human or that
+  holder). A record that fails is quarantined with its dependents.
+- Use a random key: `generateJournalKey()` returns 32 random bytes. The store
+  checks only the length, because it cannot tell a random key from a chosen
+  one.
+
+### Tamper limits
+
+The journal is tamper-evident, not tamper-proof. Someone with write access to
+the file but not the key can do the following.
+
+- **Edit or insert lines.** Each line's MAC chains over the previous line's
+  stored MAC. An edited or inserted line fails verification and is
+  quarantined on its own, with the records that depend on it; its neighbours
+  still verify.
+- **Delete from the middle or reorder lines.** The line after a gap fails its
+  MAC and is quarantined. A reorder that puts a sequence number out of order
+  is refused outright (`replay_failed`), so the whole `open()` fails rather
+  than quarantining. With a head file (below), a missing line is also caught by
+  the count.
+- **Cut whole trailing lines.** The chain cannot see this; a prefix of a valid
+  chain is a valid chain. A sealed head file (`<path>.head`: record count and
+  last MAC, keyed) is the check. On load, a journal shorter than the head, or
+  whose last MAC differs, is refused. Losing the last `intent_finished`
+  reopens that intent, which could be claimed again; a low-tier tool would then
+  re-run, so detection matters. Limits of the head: an attacker who can also
+  restore an older head, or delete it, defeats it (a missing head is accepted,
+  and recreated only if every record verified). The head is a convenience
+  against accidental and casual cuts. A defence against a determined attacker
+  needs an anchor outside the file, such as a copy of the head in another
+  system. To accept an intentional cut, delete `<path>.head`.
+- **Inject an unsealed line.** A bare line without a MAC is quarantined, and
+  the line after it fails verification too, since the chain restarts from an
+  empty MAC at a bare line. This costs availability, not integrity.
+- **Rotate or lose the key.** A wrong key makes every record fail, and the
+  head fails too, so the open is refused instead of quietly opening an empty
+  board.
+
 - `board.export(reader, 'json' | 'mermaid')` goes through `read()`. JSON uses
   format `t3mp3st.investigation-board/v2` with `untrusted: true`, a fixed
   notice, `contentGate` and origin and taint on every node. Mermaid carries

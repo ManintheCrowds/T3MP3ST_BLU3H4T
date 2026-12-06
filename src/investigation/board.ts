@@ -35,7 +35,7 @@ import { exportBoard, type BoardExportFormat } from './export.js';
 import { ContentGateFailure, DEFAULT_CONTENT_GATE_TIMEOUT_MS, callGate, checkReadVerdictShape, checkReadView, checkWriteVerdict, deepFreeze } from './gate-call.js';
 import { ARCHETYPE_FIELD, FINDING_REF_FIELD, FieldError, ID_FIELD, TOOL_FIELD, canonicalIntentTarget, checkField } from './fields.js';
 import { InvestigationGraph, MAX_HINT_LENGTH } from './index.js';
-import { WriteRate, applyReadBudget, resolveLimits, resolveReadBudget, type BoardLimits, type ReadBudget } from './limits.js';
+import { MAX_TIMER_MS, WriteRate, applyReadBudget, effectiveReserve, resolveLimits, resolveReadBudget, type BoardLimits, type ReadBudget } from './limits.js';
 import { LeaseError, LeaseTable, monotonicClock, monotonicNow, type Clock, type Lease } from './lease.js';
 import { BoardAuthority, principalKey, type Principal } from './principals.js';
 import { BoardStoreError, MAX_JOURNAL_LINE_BYTES, validateBoardEvent, type BoardStore } from './store.js';
@@ -96,6 +96,8 @@ export interface BoardOptions {
   hitl?: HITLGateManager;
   /** How long a high-tier claim waits for a human before it is refused. Default 15 minutes. */
   approvalTimeoutMs?: number;
+  /** Most approval prompts waiting on a human at once, across intents. Default 5. */
+  maxPendingApprovals?: number;
   claimTtlMs?: number;
   reasonTtlMs?: number;
   clock?: Clock;
@@ -144,6 +146,8 @@ interface IntentRecord {
   tool: string;
   status: IntentState['status'];
   holder?: PrincipalRef;
+  /** Whoever claimed this intent most recently. Kept after release, expiry and conclusion. */
+  lastHolder?: PrincipalRef;
   claimedAt?: string;
   concludedAt?: string;
   tier?: IntentState['tier'];
@@ -219,6 +223,18 @@ function summarizeEvent(event: BoardEvent): BoardEventSummary {
   return Object.freeze(copy) as BoardEventSummary;
 }
 
+/**
+ * Which budget an event draws on. Worker lifecycle and write events stop
+ * short of the caps; human events and housekeeping (expiry, lease drops,
+ * the ungated marker) may use the reserve.
+ */
+function eventClass(event: BoardEvent): 'human' | 'worker' | 'system' {
+  if (event.type === 'intent_expired' || event.type === 'reason_expired') return 'system';
+  const by = (event as { by?: PrincipalRef }).by;
+  if (!by) return 'system';
+  return by.kind === 'human' ? 'human' : 'worker';
+}
+
 const ref = (principal: Principal): PrincipalRef => ({ kind: principal.kind, id: principal.id });
 const refKey = (principal: PrincipalRef): string => `${principal.kind}:${principal.id}`;
 const sameRef = (a: PrincipalRef | undefined, b: PrincipalRef): boolean => !!a && a.kind === b.kind && a.id === b.id;
@@ -251,6 +267,8 @@ export class InvestigationBoard {
   readonly #policyVersion?: string;
   readonly #verdictCache = new Map<string, BoardView>();
   #nodeCount = 0;
+  /** Journal records this board's journal holds, including quarantined ones the store still has. */
+  #eventTotal = 0;
   #textBytes = 0;
   #ungatedJournaled = false;
 
@@ -280,7 +298,7 @@ export class InvestigationBoard {
     this.#content = gate;
     this.#ungated = isUnsafeNoContentGate(gate);
     const timeout = options.contentGateTimeoutMs ?? DEFAULT_CONTENT_GATE_TIMEOUT_MS;
-    if (!Number.isFinite(timeout) || timeout <= 0) throw new BoardError('bad_input', 'contentGateTimeoutMs must be a positive number');
+    if (!Number.isFinite(timeout) || timeout <= 0 || timeout > MAX_TIMER_MS) throw new BoardError('bad_input', `contentGateTimeoutMs must be a positive number up to ${MAX_TIMER_MS}`);
     this.#gateTimeoutMs = timeout;
     const rounds = options.contentGateMaxRounds ?? DEFAULT_CONTENT_GATE_MAX_ROUNDS;
     if (!Number.isInteger(rounds) || rounds < 1 || rounds > 10) throw new BoardError('bad_input', 'contentGateMaxRounds must be an integer from 1 to 10');
@@ -303,10 +321,20 @@ export class InvestigationBoard {
    * still claimed in the journal is reopened (journaled as
    * leases_dropped_on_open), because no worker can still be heartbeating
    * a lease from a previous process.
+   *
+   * If the replay fails, the store is closed (its writer lock released)
+   * before the error is thrown, so the caller can fix the cause and open
+   * a new store on the same journal.
    */
   static async open(options: BoardOptions, store: BoardStore): Promise<InvestigationBoard> {
     const board = new InvestigationBoard(options);
-    await board.#replayFrom(store);
+    try {
+      await board.#replayFrom(store);
+    } catch (err) {
+      // No board will exist to close the store, so release its writer lock here.
+      await store.close?.().catch(() => undefined);
+      throw err;
+    }
     return board;
   }
 
@@ -354,6 +382,7 @@ export class InvestigationBoard {
       if (event.type === 'reason_acquired') reasonHolder = { ...event.by };
       if (event.type === 'reason_released' || event.type === 'reason_expired') reasonHolder = undefined;
     }
+    this.#eventTotal = records.length;
     this.#store = store;
     const stillClaimed = [...this.#intents.values()].filter((record) => record.status === 'claimed').map((record) => record.id);
     if (stillClaimed.length > 0) {
@@ -402,6 +431,19 @@ export class InvestigationBoard {
         const record = this.#intents.get(event.intentId);
         if (!record) break;
         if (record.status !== 'claimed' || !sameRef(record.holder, event.by)) return { reason: 'not_held' };
+        break;
+      }
+      case 'finding_linked': {
+        const record = this.#intents.get(event.intentId);
+        if (!record) break;
+        if (event.by.kind !== 'human' && !sameRef(record.lastHolder, event.by)) return { reason: 'not_held' };
+        break;
+      }
+      case 'anchor_added': {
+        if (event.by.kind === 'human') break;
+        const owner = this.#intentOfNode(event.nodeId);
+        const record = owner === undefined ? undefined : this.#intents.get(owner);
+        if (!record || !sameRef(record.lastHolder, event.by)) return { reason: 'not_authorized' };
         break;
       }
       case 'leases_dropped_on_open': {
@@ -489,6 +531,8 @@ export class InvestigationBoard {
     // Read-only look before the gate; the real check repeats under the lock.
     const before = this.#claimable(intentId, by);
     if (typeof before === 'string') return { ok: false, reason: before };
+    // A claim that goes on to the gate counts against the principal's rate, like any journaled write.
+    this.#takeWrite(by);
 
     const decision = await this.#gate.check({
       missionId: this.missionId,
@@ -529,9 +573,11 @@ export class InvestigationBoard {
 
   async releaseIntent(intentId: string, byInput: Principal): Promise<IntentState> {
     const by = this.#requirePrincipal(byInput);
+    this.#takeWrite(by);
     return this.#exclusive(() => {
       const record = this.#requireIntent(intentId);
       this.#reapLocked();
+      this.#assertEventRoom(by.kind);
       this.#leaseOp(() => this.#claims.release(record.id, principalKey(by)));
       this.#commit({ type: 'intent_released', intentId: record.id, by: ref(by) });
       return this.#intentState(record);
@@ -540,9 +586,11 @@ export class InvestigationBoard {
 
   async concludeIntent(intentId: string, byInput: Principal): Promise<IntentState> {
     const by = this.#requirePrincipal(byInput);
+    this.#takeWrite(by);
     return this.#exclusive(() => {
       const record = this.#requireIntent(intentId);
       this.#requireLiveClaim(record, by);
+      this.#assertEventRoom(by.kind);
       this.#claims.release(record.id, principalKey(by));
       this.#commit({ type: 'intent_finished', intentId: record.id, by: ref(by) });
       return this.#intentState(record);
@@ -565,7 +613,10 @@ export class InvestigationBoard {
     return this.#nodeFor(event);
   }
 
-  /** Links an evidence-vault finding id to the intent that proved it. Verification stays with the quote gate. */
+  /**
+   * Links an evidence-vault finding id to the intent that proved it. Verification stays with the quote gate.
+   * Only a human principal, or the intent's last holder (who may still link after releasing or concluding it), may link.
+   */
   async linkFinding(rawInput: { intentId: string; by: Principal; findingRef: string }): Promise<InvestigationNode> {
     const input = snapshotInput(rawInput);
     const by = this.#requirePrincipal(input.by);
@@ -574,6 +625,7 @@ export class InvestigationBoard {
     const findingRef = field(() => checkField(input.findingRef, FINDING_REF_FIELD, 'findingRef'));
     const event = await this.#exclusive(() => {
       const record = this.#requireIntent(intentId);
+      this.#requireCurator(record, by);
       return this.#commit({ type: 'finding_linked', nodeId: randomUUID(), intentId: record.id, by: ref(by), findingRef });
     });
     return this.#nodeFor(event);
@@ -596,6 +648,7 @@ export class InvestigationBoard {
     return this.#nodeFor(event);
   }
 
+  /** Anchors a node to a known asset. Same rule as linkFinding: a human, or the last holder of the node's intent. */
   async anchor(rawInput: { nodeId: string; assetId: string; by: Principal }): Promise<void> {
     const input = snapshotInput(rawInput);
     const by = this.#requirePrincipal(input.by);
@@ -603,7 +656,18 @@ export class InvestigationBoard {
     const nodeId = field(() => checkField(input.nodeId, ID_FIELD, 'nodeId'));
     const assetId = field(() => checkField(input.assetId, ID_FIELD, 'assetId'));
     await this.#exclusive(() => {
-      this.#commit({ type: 'anchor_added', nodeId, assetId, by: ref(by) });
+      if (!this.#graph.getNode(nodeId)) throw new BoardError('not_found', 'no such node');
+      if (by.kind !== 'human') {
+        const owner = this.#intentOfNode(nodeId);
+        this.#requireCurator(owner === undefined ? undefined : this.#intents.get(owner), by);
+      }
+      try {
+        this.#commit({ type: 'anchor_added', nodeId, assetId, by: ref(by) });
+      } catch (err) {
+        // The graph refuses a node kind that cannot be anchored or an unknown asset. Nothing was journaled.
+        if (err instanceof Error && !(err instanceof BoardError)) throw new BoardError('illegal', 'anchor rejected');
+        throw err;
+      }
     });
   }
 
@@ -613,6 +677,7 @@ export class InvestigationBoard {
 
   async acquireReason(byInput: Principal): Promise<ReasonLockState> {
     const by = this.#requirePrincipal(byInput);
+    this.#takeWrite(by);
     return this.#exclusive(() => {
       this.#reapLocked();
       const current = this.#reasonLock.get(this.missionId);
@@ -635,8 +700,10 @@ export class InvestigationBoard {
 
   async releaseReason(byInput: Principal): Promise<void> {
     const by = this.#requirePrincipal(byInput);
+    this.#takeWrite(by);
     await this.#exclusive(() => {
       this.#reapLocked();
+      this.#assertEventRoom(by.kind);
       this.#leaseOp(() => this.#reasonLock.release(this.missionId, principalKey(by)));
       this.#commit({ type: 'reason_released', by: ref(by) });
     });
@@ -730,14 +797,32 @@ export class InvestigationBoard {
     }
   }
 
-  /** Refuses a node-creating event that would pass the node or text caps. */
+  /**
+   * Refuses an event that would pass the node, text or journal-event caps.
+   * Worker events stop short of each cap, so human hints and goals (and
+   * housekeeping such as lease expiry) still fit after a worker has used
+   * everything it is allowed. A refusal is a plain limit_reached: it throws
+   * before anything is applied or journaled and does not latch the board.
+   */
   #checkCapacity(event: BoardEvent): void {
+    this.#assertEventRoom(eventClass(event));
     if (!NODE_EVENTS.has(event.type)) return;
+    const worker = eventClass(event) === 'worker';
     const text = (event as { text?: string }).text;
-    if (this.#nodeCount + 1 > this.#limits.maxNodes) throw new BoardError('limit_reached', 'board node limit reached');
-    if (text !== undefined && this.#textBytes + Buffer.byteLength(text) > this.#limits.maxTextBytes) {
+    const nodeCap = this.#limits.maxNodes - (worker ? effectiveReserve(this.#limits.humanNodeReserve, this.#limits.maxNodes) : 0);
+    if (this.#nodeCount + 1 > nodeCap) throw new BoardError('limit_reached', 'board node limit reached');
+    const textCap = this.#limits.maxTextBytes - (worker ? Math.floor(this.#limits.maxTextBytes / 10) : 0);
+    if (text !== undefined && this.#textBytes + Buffer.byteLength(text) > textCap) {
       throw new BoardError('limit_reached', 'board text limit reached');
     }
+  }
+
+  /** Throws limit_reached when no journal room is left for `who`. Call before changing any state. */
+  #assertEventRoom(who: 'human' | 'worker' | 'system'): void {
+    const storeCap = this.#store?.maxEvents;
+    const cap = storeCap === undefined ? this.#limits.maxEvents : Math.min(this.#limits.maxEvents, storeCap);
+    const reserve = who === 'worker' ? effectiveReserve(this.#limits.humanEventReserve, cap) : 0;
+    if (this.#eventTotal + 1 > cap - reserve) throw new BoardError('limit_reached', 'board event limit reached');
   }
 
   #snapshot(): BoardView {
@@ -756,9 +841,9 @@ export class InvestigationBoard {
 
   #newClaimGate(options: BoardOptions): ClaimGate {
     try {
-      return new ClaimGate({ scope: options.scope, riskTiers: options.riskTiers, hitl: options.hitl, approvalTimeoutMs: options.approvalTimeoutMs });
+      return new ClaimGate({ scope: options.scope, riskTiers: options.riskTiers, hitl: options.hitl, approvalTimeoutMs: options.approvalTimeoutMs, maxPendingApprovals: options.maxPendingApprovals });
     } catch {
-      throw new BoardError('bad_input', 'approvalTimeoutMs must be a positive number');
+      throw new BoardError('bad_input', 'approvalTimeoutMs or maxPendingApprovals is malformed');
     }
   }
 
@@ -871,8 +956,15 @@ export class InvestigationBoard {
       throw err;
     }
     this.#checkCapacity(event);
-    this.#apply(event);
+    const previousSeq = this.#seq;
+    try {
+      this.#apply(event);
+    } catch (err) {
+      this.#seq = previousSeq; // a refused event does not consume its sequence number
+      throw err;
+    }
     this.#journal.push(event);
+    this.#eventTotal++;
     if (this.#store) this.#unflushed.push(event);
     return event;
   }
@@ -946,7 +1038,7 @@ export class InvestigationBoard {
       }
       case 'intent_claimed': {
         const record = this.#requireIntent(event.intentId);
-        Object.assign(record, { status: 'claimed', holder: { ...event.by }, claimedAt: event.at, tier: event.tier, humanApproved: event.humanApproved });
+        Object.assign(record, { status: 'claimed', holder: { ...event.by }, lastHolder: { ...event.by }, claimedAt: event.at, tier: event.tier, humanApproved: event.humanApproved });
         return;
       }
       case 'intent_released':
@@ -1037,6 +1129,20 @@ export class InvestigationBoard {
     const record = this.#intents.get(intentId);
     if (record === undefined || record.status === 'concluded') return record ? 'intent is finished' : 'no such intent';
     return record;
+  }
+
+  /** A human may curate any intent; a worker only one it claimed last. */
+  #requireCurator(record: IntentRecord | undefined, by: Principal): void {
+    if (by.kind === 'human') return;
+    if (!record || !sameRef(record.lastHolder, ref(by))) {
+      throw new BoardError('not_held', 'principal is not the last holder of this intent');
+    }
+  }
+
+  /** The intent a node belongs to: itself, or the intent that yielded or proved it. Goals and hints belong to none. */
+  #intentOfNode(nodeId: string): string | undefined {
+    if (this.#intents.has(nodeId)) return nodeId;
+    return this.#graph.listEdges().find((edge) => edge.to === nodeId && (edge.kind === 'yields' || edge.kind === 'proves'))?.from;
   }
 
   #requireIntent(intentId: string): IntentRecord {

@@ -18,6 +18,19 @@ export interface BoardLimits {
   writesPerWindow: number;
   /** Rate window in ms. Default 60 000. */
   windowMs: number;
+  /** Most journal events the board will write (capped by the store's own limit). Default 100 000. */
+  maxEvents: number;
+  /**
+   * Journal events kept back for human principals and system housekeeping:
+   * worker events are refused this far below maxEvents. Default 1000, and at
+   * most half of the cap in force.
+   */
+  humanEventReserve: number;
+  /**
+   * Nodes kept back for human principals: worker nodes are refused this far
+   * below maxNodes. Default 500, and at most half of maxNodes.
+   */
+  humanNodeReserve: number;
 }
 
 export interface ReadBudget {
@@ -27,17 +40,32 @@ export interface ReadBudget {
   trustedSlots: number;
 }
 
-export const DEFAULT_BOARD_LIMITS: Readonly<BoardLimits> = Object.freeze({ maxNodes: 5_000, maxTextBytes: 4 * 1024 * 1024, writesPerWindow: 120, windowMs: 60_000 });
+export const DEFAULT_BOARD_LIMITS: Readonly<BoardLimits> = Object.freeze({ maxNodes: 5_000, maxTextBytes: 4 * 1024 * 1024, writesPerWindow: 120, windowMs: 60_000, maxEvents: 100_000, humanEventReserve: 1_000, humanNodeReserve: 500 });
 export const DEFAULT_READ_BUDGET: Readonly<ReadBudget> = Object.freeze({ maxNodes: 500, trustedSlots: 100 });
 
 const positiveInt = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) > 0;
 
+const nonNegativeInt = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+
 export function resolveLimits(input: Partial<BoardLimits> | undefined): Readonly<BoardLimits> {
   const limits = { ...DEFAULT_BOARD_LIMITS, ...input };
-  if (!positiveInt(limits.maxNodes) || !positiveInt(limits.maxTextBytes) || !positiveInt(limits.writesPerWindow) || !positiveInt(limits.windowMs)) {
+  if (
+    !positiveInt(limits.maxNodes) ||
+    !positiveInt(limits.maxTextBytes) ||
+    !positiveInt(limits.writesPerWindow) ||
+    !positiveInt(limits.windowMs) ||
+    !positiveInt(limits.maxEvents) ||
+    !nonNegativeInt(limits.humanEventReserve) ||
+    !nonNegativeInt(limits.humanNodeReserve)
+  ) {
     throw new RangeError('board limits must be positive integers');
   }
   return Object.freeze(limits);
+}
+
+/** The reserve actually in force under `cap`: the configured one, but never more than half of the cap. */
+export function effectiveReserve(configured: number, cap: number): number {
+  return Math.min(configured, Math.floor(cap / 2));
 }
 
 export function resolveReadBudget(input: Partial<ReadBudget> | undefined): Readonly<ReadBudget> {
@@ -100,3 +128,6 @@ export function applyReadBudget(view: BoardView, budget: Readonly<ReadBudget>): 
     omitted: view.nodes.length - nodes.length,
   };
 }
+
+/** Longest delay setTimeout honours; larger values fire at once, which would turn a long timeout into none. */
+export const MAX_TIMER_MS = 2 ** 31 - 1;

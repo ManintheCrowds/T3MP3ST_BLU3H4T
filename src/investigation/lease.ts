@@ -11,16 +11,27 @@ export type Clock = () => number;
 /** Default clock: wall-clock origin plus a monotonic offset, so it never steps backwards. */
 export const monotonicNow: Clock = () => performance.timeOrigin + performance.now();
 
+/** Largest time a Date can hold; beyond it toISOString throws. */
+export const MAX_CLOCK_MS = 8.64e15;
+/** A reading this far ahead of the last one is a spike, not time passing (one year). */
+export const MAX_CLOCK_JUMP_MS = 366 * 24 * 60 * 60 * 1000;
+
 /**
  * Wraps `clock` so it never goes backwards (a backward step reads as the
- * last value) and never returns a non-finite value (that throws
- * LeaseError('bad_input') before the caller changes anything).
+ * last value). A reading that is not a finite number inside the Date range,
+ * or that jumps more than a year past the last reading, throws
+ * LeaseError('bad_input') before the caller changes anything, and is not
+ * remembered: one wild reading from an injected clock neither breaks the
+ * board with a RangeError nor ratchets time forward for good.
  */
 export function monotonicClock(clock: Clock = monotonicNow): Clock {
   let last = Number.NEGATIVE_INFINITY;
   return () => {
     const now = clock();
-    if (typeof now !== 'number' || !Number.isFinite(now)) throw new LeaseError('bad_input', 'clock returned an invalid time');
+    if (typeof now !== 'number' || !Number.isFinite(now) || Math.abs(now) > MAX_CLOCK_MS) {
+      throw new LeaseError('bad_input', 'clock returned an invalid time');
+    }
+    if (Number.isFinite(last) && now - last > MAX_CLOCK_JUMP_MS) throw new LeaseError('bad_input', 'clock jumped implausibly far ahead');
     last = Math.max(last, now);
     return last;
   };
