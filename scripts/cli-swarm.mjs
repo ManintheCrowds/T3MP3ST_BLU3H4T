@@ -20,7 +20,12 @@
  * Usage:
  *   node scripts/cli-swarm.mjs --repo /path/to/clone [--rounds 3] [--concurrency 4]
  *        [--budget-min 240] [--lenses injection,path-traversal,...] [--commit <sha>]
+ *        [--task-timeout-min 10] [--out-dir <dir>]
  *   node scripts/cli-swarm.mjs --self-test                              # offline
+ *
+ * WORKER POOL: tasks run in priority order (lenses holding open leads, or that were lost last
+ * round, go first; the most severe candidates are vetted first) and every task has its own
+ * timeout. A specialist that was lost never reads as "clean".
  *
  * READ-ONLY over the target. "Clean" after a deep swarm is a STRONG, respected
  * result. The prompts fight fabrication; a false finding is worse than none.
@@ -130,14 +135,22 @@ async function triagePass(repo, project, confirmed, commit) {
   return objs.length ? objs[objs.length - 1] : null;
 }
 
+// ── the ONE place the codex argv is built: read-only sandbox, never an approval bypass ──
+// Every spawn (specialist, requeue, salvage conclude pass, skeptic, triage) goes through this, so a
+// salvaged or requeued task can never run with looser flags than a first attempt.
+function codexArgs(outFile, prompt, model) {
+  const args = ['exec', '--skip-git-repo-check', '-c', 'approval_policy="never"', '--sandbox', 'read-only', '--color', 'never', '--output-last-message', outFile];
+  if (model) args.push('-m', model);
+  args.push(prompt);
+  return args;
+}
+
 // ── async codex runner (parallel-safe: unique out-file per call) ──
 let _runSeq = 0;
 function runCodexAsync(repo, prompt, { model, label, timeoutMs = 10 * 60 * 1000 } = {}) {
   return new Promise((resolve) => {
     const outFile = path.join(os.tmpdir(), `cli-swarm-${process.pid}-${++_runSeq}.txt`);
-    const args = ['exec', '--skip-git-repo-check', '-c', 'approval_policy="never"', '--sandbox', 'read-only', '--color', 'never', '--output-last-message', outFile];
-    if (model) args.push('-m', model);
-    args.push(prompt);
+    const args = codexArgs(outFile, prompt, model);
     // stdin:'ignore' is critical — an open stdin pipe makes `codex exec` wait on an
     // EOF that never arrives and hang to the timeout. spawnSync closes stdin for us;
     // async spawn does not, so we must.
@@ -163,16 +176,26 @@ function runCodexAsync(repo, prompt, { model, label, timeoutMs = 10 * 60 * 1000 
   });
 }
 
-// run thunks with bounded concurrency
-async function pool(items, concurrency, fn) {
+// run thunks with bounded concurrency; higher priorityOf(item, idx) starts first, ties keep input order.
+// Results come back in INPUT order regardless of start order.
+async function pool(items, concurrency, fn, priorityOf = () => 0) {
   const results = new Array(items.length);
-  let i = 0;
+  const order = items.map((_, idx) => idx).sort((a, b) => (priorityOf(items[b], b) - priorityOf(items[a], a)) || (a - b));
+  let next = 0;
   async function worker() {
-    while (i < items.length) { const idx = i++; results[idx] = await fn(items[idx], idx); }
+    while (next < order.length) { const idx = order[next++]; results[idx] = await fn(items[idx], idx); }
   }
-  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, concurrency), items.length) }, worker));
   return results;
 }
+
+// priority of a specialist lens this round: unresolved smoke first, then lenses that were lost last round
+function lensPriority(lens, state, lostLensKeys) {
+  const smoke = [...state.leads, ...state.confirmed].filter((f) => f.lens === lens.key).length;
+  return (lostLensKeys.has(lens.key) ? 1000 : 0) + Math.min(smoke, 99);
+}
+const SEV_RANK = { critical: 4, high: 3, medium: 2, low: 1 };
+const vetPriority = (f) => SEV_RANK[String(f.severity || '').toLowerCase()] || 0;
 
 // ── dedup + lead-board ──
 const dedupKey = (f) => `${(f.file || '').toLowerCase()}::${(f.cwe || '').toUpperCase()}::${Math.round((f.line || 0) / 15)}`;
@@ -196,7 +219,7 @@ function renderBoard(state) {
   return lines.join('\n');
 }
 
-function selfTest() {
+async function selfTest() {
   let pass = 0, fail = 0;
   const ok = (l, c) => (c ? (pass++, console.log(`  ✅ ${l}`)) : (fail++, console.log(`  ❌ ${l}`)));
   ok('9 specialist lenses defined (incl. memory-safety)', LENSES.length === 9 && LENSES.every((l) => l.key && l.focus) && LENSES.some((l) => l.key === 'memory-safety'));
@@ -222,6 +245,26 @@ function selfTest() {
   ok('triage prompt lists the finding to classify', tp.includes('CWE-1') && tp.includes('a.py'));
   ok('rate-limit detector catches usage-limit / 429 / quota', isRateLimited("ERROR: You've hit your usage limit. try again at 12:10 PM") && isRateLimited('429 Too Many Requests') && isRateLimited('quota exceeded'));
   ok('rate-limit detector ignores normal findings output', !isRateLimited('[{"title":"x","file":"a.py","line":5,"cwe":"CWE-22"}]'));
+  // ── worker pool: priority order, input-order results, concurrency cap ──
+  { const started = []; let live = 0, maxLive = 0;
+    const res = await pool(['low', 'high', 'mid', 'high2'], 2, async (x) => { started.push(x); live++; maxLive = Math.max(maxLive, live); await new Promise((r) => setTimeout(r, 5)); live--; return x.toUpperCase(); }, (x) => ({ high: 9, high2: 9, mid: 5, low: 1 })[x]);
+    ok('pool: starts highest priority first, ties in input order', started.join() === 'high,high2,mid,low');
+    ok('pool: results come back in INPUT order', res.join() === 'LOW,HIGH,MID,HIGH2');
+    ok('pool: concurrency cap holds', maxLive <= 2);
+    ok('pool: no priorityOf keeps plain input order', (await pool([1, 2, 3], 1, async (x) => x * 2)).join() === '2,4,6'); }
+  ok('lens priority: open smoke ranks above none; a lost lens ranks above all', (() => {
+    const st = { leads: [{ lens: 'injection' }, { lens: 'injection' }], confirmed: [{ lens: 'crypto-secrets' }] };
+    const lost = new Set(['ssrf-redirect']);
+    return lensPriority({ key: 'ssrf-redirect' }, st, lost) > lensPriority({ key: 'injection' }, st, lost) && lensPriority({ key: 'injection' }, st, lost) > lensPriority({ key: 'crypto-secrets' }, st, lost) && lensPriority({ key: 'authz-bypass' }, st, lost) === 0;
+  })());
+  ok('vet priority: most severe candidate first', vetPriority({ severity: 'critical' }) > vetPriority({ severity: 'high' }) && vetPriority({ severity: 'high' }) > vetPriority({ severity: 'low' }) && vetPriority({}) === 0);
+
+  // ── one argv builder: a salvage / requeue spawn can never run looser than a first attempt ──
+  { const forbidden = /dangerously|yolo|danger-full-access|workspace-write|bypass|never-ask/i;
+    const first = codexArgs('/tmp/o', 'prompt', 'm').join(' ');
+    const salv = codexArgs('/tmp/o', 'a long prompt').join(' ');
+    ok('argv: read-only sandbox + approval never, no bypass flags (first attempt and a long prompt)', [first, salv].every((a) => /--sandbox read-only/.test(a) && /approval_policy="never"/.test(a) && !forbidden.test(a.replace(/<<<[\s\S]*$/, '')))); }
+
   console.log(`\n${fail === 0 ? '✅ ALL PASS' : `❌ ${fail} FAILED`} — ${pass}/${pass + fail}\n`);
   process.exit(fail === 0 ? 0 : 1);
 }
@@ -244,6 +287,8 @@ async function main() {
   const lenses = args.lenses && args.lenses !== 'true'
     ? LENSES.filter((l) => String(args.lenses).split(',').map((s) => s.trim()).includes(l.key))
     : LENSES;
+  const taskTimeoutMs = Math.max(0.01, parseFloat(args['task-timeout-min']) || 10) * 60 * 1000;
+  const lostLensKeys = new Set(); // lenses that produced nothing usable last round
   const startedAt = Date.now();
   const overBudget = () => Date.now() - startedAt > budgetMs;
 
@@ -252,6 +297,7 @@ async function main() {
   console.log(`  target:      ${repo}${commit ? ` @ ${commit}` : ''}`);
   console.log(`  specialists: ${lenses.length} (${lenses.map((l) => l.key).join(', ')})`);
   console.log(`  plan:        up to ${maxRounds} collaborative rounds · ${concurrency} parallel · budget ${(budgetMs / 60000) | 0}min`);
+  console.log(`  pool:        priority-ordered · ${(taskTimeoutMs / 60000).toFixed(1)}min/task timeout`);
   console.log(`  mode:        READ-ONLY · anti-fabrication · adversarially self-refuting · $0 marginal (codex sub)`);
   console.log(`${'═'.repeat(72)}\n`);
 
@@ -269,22 +315,24 @@ async function main() {
     // fan out the specialists in parallel
     const runs = await pool(lenses, concurrency, async (lens) => {
       const t0 = Date.now();
-      const r = await runCodexAsync(repo, specialistPrompt(lens, board, round, commit), { label: lens.key });
+      const r = await runCodexAsync(repo, specialistPrompt(lens, board, round, commit), { label: lens.key, timeoutMs: taskTimeoutMs });
       const secs = ((Date.now() - t0) / 1000).toFixed(0);
       backendCalls++;
       if (r.rateLimited) rateLimited = true;
-      if (!r.ok) { backendFails++; console.log(`  ⚠ ${lens.name.padEnd(22)} ${r.error} (${secs}s)`); return { lens, items: [] }; }
+      if (!r.ok) { backendFails++; lostLensKeys.add(lens.key); console.log(`  ⚠ ${lens.name.padEnd(22)} ${r.error} (${secs}s)`); return { lens, items: [], failed: true }; }
       const items = extractFindings(r.text);
-      if (items === null) { backendFails++; console.log(`  ⚠ ${lens.name.padEnd(22)} unparseable output (${secs}s)`); return { lens, items: [] }; }
+      if (items === null) { backendFails++; lostLensKeys.add(lens.key); console.log(`  ⚠ ${lens.name.padEnd(22)} unparseable output (${secs}s)`); return { lens, items: [], failed: true }; }
+      lostLensKeys.delete(lens.key);
       const conf = items.filter((x) => x.status === 'confirmed' || x.confidence === 'high').length;
       console.log(`  • ${lens.name.padEnd(22)} ${items.length} item(s) (${conf} confirmed/high) (${secs}s)`);
       roundRec.specialists.push({ lens: lens.key, n: items.length, secs: +secs });
       return { lens, items };
-    });
+    }, (lens) => lensPriority(lens, state, lostLensKeys));
 
     // pool + dedupe
     const fresh = [];
-    for (const { lens, items } of runs) {
+    for (const { lens, items, failed } of runs) {
+      if (failed) continue; // a lost specialist is NOT clean: it never finished its sweep
       if (!items.length) { if (!state.cleanLenses.includes(lens.name)) state.cleanLenses.push(lens.name); continue; }
       state.cleanLenses = state.cleanLenses.filter((n) => n !== lens.name); // it found something now
       for (const raw of items) {
@@ -301,11 +349,11 @@ async function main() {
     const leadsOnly = fresh.filter((f) => !(f.status === 'confirmed' || f.confidence === 'high'));
     if (toVet.length) console.log(`  ⚔ skeptic refuting ${toVet.length} candidate finding(s)…`);
     const vetted = await pool(toVet, concurrency, async (f) => {
-      const r = await runCodexAsync(repo, skepticPrompt(f, commit), { label: `skeptic:${f.lens}` });
+      const r = await runCodexAsync(repo, skepticPrompt(f, commit), { label: `skeptic:${f.lens}`, timeoutMs: taskTimeoutMs });
       let verdict = { verdict: 'SURVIVES', reason: 'skeptic produced no parseable verdict (kept for human review)', guard_found: null };
       if (r.ok) { const objs = extractObjects(r.text); if (objs.length) verdict = objs[objs.length - 1]; }
       return { f, verdict };
-    });
+    }, vetPriority);
 
     for (const { f, verdict } of vetted) {
       if (String(verdict.verdict).toUpperCase() === 'REFUTED') {
@@ -325,7 +373,9 @@ async function main() {
     transcript.rounds.push(roundRec);
     const newSignal = roundRec.newConfirmed.length + roundRec.newLeads.length;
     console.log(`  round ${round} summary: +${roundRec.newConfirmed.length} confirmed, +${roundRec.newLeads.length} leads, ${roundRec.refuted.length} refuted${roundRec.outOfScope ? `, ${roundRec.outOfScope} out-of-scope dropped` : ''} · totals: ${state.confirmed.length} confirmed / ${state.leads.length} open leads / ${state.refuted.length} refuted`);
-    if (newSignal === 0) { dryRounds++; if (dryRounds >= 2) { console.log(`  ◇ two dry rounds — the surface is exhausted. Stopping early.`); break; } }
+    const lostThisRound = runs.some((x) => x.failed);
+    if (newSignal === 0 && lostThisRound) { console.log(`  … no new signal, but ${runs.filter((x) => x.failed).length} specialist(s) were lost this round, so it does not count as dry.`); }
+    else if (newSignal === 0) { dryRounds++; if (dryRounds >= 2) { console.log(`  ◇ two dry rounds — the surface is exhausted. Stopping early.`); break; } }
     else dryRounds = 0;
   }
 
@@ -346,7 +396,7 @@ async function main() {
   // ── synthesis ──
   transcript.finished = new Date().toISOString();
   transcript.elapsed_min = +(((Date.now() - startedAt) / 60000).toFixed(1));
-  transcript.confirmed = state.confirmed; transcript.open_leads = state.leads; transcript.refuted = state.refuted;
+  transcript.clean_lenses = state.cleanLenses; transcript.confirmed = state.confirmed; transcript.open_leads = state.leads; transcript.refuted = state.refuted;
   // a run where the backend rate-limited or errored on >=half the specialist calls is a
   // DEGRADED NON-RUN, not a clean assessment. Never let infra failure read as "secure".
   // INVALID only when failures DOMINATE (the assessment didn't meaningfully run). A few
@@ -356,7 +406,7 @@ async function main() {
   const partial = rateLimited && !degraded;
   transcript.backend = { calls: backendCalls, fails: backendFails, rateLimited };
   transcript.verdict = degraded ? 'INVALID_DEGRADED' : (state.confirmed.length ? 'FINDINGS' : 'CLEAN');
-  const outDir = path.join(REPO_ROOT, 'bench', 'wild-hunt', 'swarm');
+  const outDir = args['out-dir'] && args['out-dir'] !== 'true' ? path.resolve(args['out-dir']) : path.join(REPO_ROOT, 'bench', 'wild-hunt', 'swarm');
   fs.mkdirSync(outDir, { recursive: true });
   const outPath = path.join(outDir, `swarm-${project.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}-${startedAt}.json`);
   fs.writeFileSync(outPath, JSON.stringify(transcript, null, 2));
@@ -407,4 +457,4 @@ function extractObjects(text) {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) main();
 
-export { LENSES, specialistPrompt, skepticPrompt, triagePrompt, triagePass, renderBoard, dedupKey, extractObjects, inScope, isRateLimited };
+export { LENSES, codexArgs, pool, lensPriority, vetPriority, specialistPrompt, skepticPrompt, triagePrompt, triagePass, renderBoard, dedupKey, extractObjects, inScope, isRateLimited };

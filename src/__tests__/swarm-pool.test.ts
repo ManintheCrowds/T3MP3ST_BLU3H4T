@@ -1,0 +1,77 @@
+/**
+ * cli-swarm end to end with a FAKE `codex` on PATH (no real agent, no quota):
+ * a specialist that hangs is cut off by its per-task timeout and never reads as "clean".
+ */
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { spawnSync } from 'child_process';
+import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync, readdirSync, readFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join, resolve } from 'path';
+
+const posix = process.platform !== 'win32';
+const SCRIPT = resolve(__dirname, '../../scripts/cli-swarm.mjs');
+
+// The fake agent decides what to do from its prompt and writes its reply where --output-last-message says.
+//   conclude prompt  -> $FAKE_CONCLUDE (a JSON array)
+//   Injection lens   -> $FAKE_INJECTION: "hang" prints a partial line then sleeps | "hang-silent" sleeps | "json" answers
+//   Crypto lens      -> "[]"
+//   skeptic          -> SURVIVES
+const FAKE = `#!/bin/sh
+out=""; prev=""; last=""
+for a in "$@"; do
+  if [ "$prev" = "--output-last-message" ]; then out="$a"; fi
+  prev="$a"; last="$a"
+done
+reply() { if [ -n "$out" ]; then printf '%s' "$1" > "$out"; else printf '%s' "$1"; fi; }
+case "$last" in
+  *"A specialist run on this repository was stopped"*) reply "$FAKE_CONCLUDE"; exit 0 ;;
+  *"SKEPTICAL senior security reviewer"*) reply '{"verdict":"SURVIVES","reason":"fake","guard_found":null}'; exit 0 ;;
+  *'specialist "Injection"'*)
+     case "$FAKE_INJECTION" in
+       hang) echo "partial: eval(userInput) in lib/a.js"; echo "looked at lib/a.js" >&2; exec sleep 30 ;;
+       hang-silent) exec sleep 30 ;;
+       *) reply "$FAKE_INJECTION_REPLY"; exit 0 ;;
+     esac ;;
+  *'specialist "Crypto / secrets"'*) reply '[]'; exit 0 ;;
+esac
+reply '[]'
+`;
+
+describe.skipIf(!posix)('cli-swarm worker pool with a fake codex', () => {
+  let root: string, bin: string, repo: string;
+  const savedPath = process.env.PATH;
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), 't3mp3st-swarm-e2e-'));
+    bin = join(root, 'bin'); repo = join(root, 'target');
+    mkdirSync(bin); mkdirSync(join(repo, 'lib'), { recursive: true });
+    writeFileSync(join(bin, 'codex'), FAKE); chmodSync(join(bin, 'codex'), 0o755);
+    writeFileSync(join(repo, 'lib', 'a.js'), 'function run(userInput) {\n  return eval(userInput);\n}\n');
+  });
+  afterAll(() => { process.env.PATH = savedPath; rmSync(root, { recursive: true, force: true }); });
+
+  const finding = (code: string) => JSON.stringify([{ title: 'eval of input', file: 'lib/a.js', line: 2, cwe: 'CWE-95', vuln_class: 'injection', severity: 'high', confidence: 'high', summary: 's', reachability: 'userInput -> eval', exact_code: code, status: 'confirmed' }]);
+
+  function swarm(env: Record<string, string>, extra: string[] = []) {
+    const outDir = join(root, `out-${Math.random().toString(36).slice(2)}`);
+    const r = spawnSync(process.execPath, [SCRIPT, '--repo', repo, '--rounds', '1', '--lenses', 'injection,crypto-secrets', '--triage', 'false',
+      '--task-timeout-min', '0.02', '--out-dir', outDir, ...extra],
+    { env: { ...process.env, PATH: `${bin}:${savedPath}`, ...env }, encoding: 'utf8', timeout: 60000 });
+    const file = readdirSync(outDir)[0];
+    const transcript = file ? JSON.parse(readFileSync(join(outDir, file), 'utf8')) : null;
+    return { status: r.status, out: r.stdout + r.stderr, transcript };
+  }
+
+  it('a specialist that hangs is cut off by its timeout and never counted clean', () => {
+    const r = swarm({ FAKE_INJECTION: 'hang-silent', FAKE_CONCLUDE: '[]' });
+    expect(r.out).toMatch(/Injection\s+timeout/);
+    expect(r.transcript.clean_lenses).toEqual(['Crypto / secrets']); // the lost lens is not listed clean
+    expect(r.out).not.toMatch(/CLEAN —/);
+  });
+
+  it('a normal run is unchanged: a real finding, exit 0', () => {
+    const r = swarm({ FAKE_INJECTION: 'json', FAKE_INJECTION_REPLY: finding('return eval(userInput);') });
+    expect(r.transcript.confirmed).toHaveLength(1);
+    expect(r.transcript.verdict).toBe('FINDINGS');
+    expect(r.status).toBe(0);
+  });
+}, 120000);
