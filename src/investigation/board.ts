@@ -242,16 +242,15 @@ export class InvestigationBoard {
     if (!this.gate.inScope(target)) {
       throw new BoardError('out_of_scope', 'target not in authorized scope');
     }
+    // Structural checks first, so a caller who could never write does not reach the content gate.
+    this.precheckReasonHolder(by);
+    this.sourcesFor(fromIds);
     const origin: NodeOrigin = by.kind === 'human' ? 'operator_human' : 'llm_worker';
     const text = await this.screenWrite('intent', by, origin, input.text, { target, tool });
     const event = await this.exclusive(() => {
+      // Re-checked under the lock: the gate ran outside it and state may have moved.
       this.requireReasonHolder(by);
-      const from = fromIds.map((nodeId) => {
-        const node = this.graph.getNode(nodeId);
-        if (node?.kind === 'goal') return { nodeId, edge: 'spawns' as const };
-        if (node?.kind === 'fact') return { nodeId, edge: 'derived_from' as const };
-        throw new BoardError('illegal', 'an intent can only come from a goal or a fact');
-      });
+      const from = this.sourcesFor(fromIds);
       return this.commit({ type: 'intent_proposed', nodeId: randomUUID(), by: ref(by), text, target, tool, from });
     });
     return this.nodeFor(event);
@@ -333,9 +332,11 @@ export class InvestigationBoard {
   /** Deposits a fact yielded by an intent. Only the principal holding a live claim may do this. */
   async recordFact(input: { intentId: string; by: Principal; text: string }): Promise<InvestigationNode> {
     const by = this.requirePrincipal(input.by);
+    const intentId = field(() => checkField(input.intentId, ID_FIELD, 'intentId'));
+    this.precheckLiveClaim(this.requireIntent(intentId), by);
     const text = await this.screenWrite('fact', by, 'tool', input.text);
     const event = await this.exclusive(() => {
-      const record = this.requireIntent(input.intentId);
+      const record = this.requireIntent(intentId);
       this.requireLiveClaim(record, by);
       return this.commit({ type: 'fact_recorded', nodeId: randomUUID(), intentId: record.id, by: ref(by), text });
     });
@@ -356,13 +357,13 @@ export class InvestigationBoard {
   /** Human judgment, any time. Human principals only. Never waits on a claim, a lease or the reason lock. */
   async addHint(input: { by: Principal; text: string; about?: string }): Promise<InvestigationNode> {
     const by = this.requirePrincipal(input.by, 'human');
-    if (input.about !== undefined) field(() => checkField(input.about, ID_FIELD, 'about'));
+    if (input.about !== undefined) {
+      field(() => checkField(input.about, ID_FIELD, 'about'));
+      this.checkHintTarget(input.about);
+    }
     const text = await this.screenWrite('hint', by, 'operator_human', input.text);
     const event = await this.exclusive(() => {
-      if (input.about !== undefined) {
-        const target = this.graph.getNode(input.about);
-        if (!target || target.kind === 'hint') throw new BoardError('illegal', 'hint target rejected');
-      }
+      if (input.about !== undefined) this.checkHintTarget(input.about);
       return this.commit({ type: 'hint_added', nodeId: randomUUID(), by: ref(by), text, about: input.about });
     });
     return this.nodeFor(event);
@@ -716,6 +717,37 @@ export class InvestigationBoard {
     if (!lease || lease.holder !== principalKey(by) || !sameRef(record.holder, ref(by))) {
       throw new BoardError('not_held', 'principal does not hold a live claim on this intent');
     }
+  }
+
+  /** Read-only pre-gate check: `by` holds a live reason lock. Never reaps or journals. */
+  private precheckReasonHolder(by: Principal): void {
+    const lease = this.reasonLock.get(this.missionId);
+    if (!lease || lease.holder !== principalKey(by)) {
+      throw new BoardError('reason_lock', 'principal does not hold the reason lock for this mission');
+    }
+  }
+
+  /** Read-only pre-gate check: `by` holds a live claim on `record`. Never reaps or journals. */
+  private precheckLiveClaim(record: IntentRecord, by: Principal): void {
+    if (record.status === 'concluded') throw new BoardError('concluded', 'intent already concluded');
+    const lease = this.claims.get(record.id);
+    if (!lease || lease.holder !== principalKey(by) || !sameRef(record.holder, ref(by))) {
+      throw new BoardError('not_held', 'principal does not hold a live claim on this intent');
+    }
+  }
+
+  private sourcesFor(fromIds: readonly string[]): { nodeId: string; edge: 'spawns' | 'derived_from' }[] {
+    return fromIds.map((nodeId) => {
+      const node = this.graph.getNode(nodeId);
+      if (node?.kind === 'goal') return { nodeId, edge: 'spawns' as const };
+      if (node?.kind === 'fact') return { nodeId, edge: 'derived_from' as const };
+      throw new BoardError('illegal', 'an intent can only come from a goal or a fact');
+    });
+  }
+
+  private checkHintTarget(about: string): void {
+    const target = this.graph.getNode(about);
+    if (!target || target.kind === 'hint') throw new BoardError('illegal', 'hint target rejected');
   }
 
   private requireReasonHolder(by: Principal, code: BoardErrorCode = 'reason_lock'): void {
