@@ -32,6 +32,7 @@ import {
 } from './content-gate.js';
 import { BOARD_EVENT_VERSION, type BoardEvent, type BoardEventBody, type PrincipalRef } from './events.js';
 import { exportBoard, type BoardExportFormat } from './export.js';
+import { ContentGateFailure, DEFAULT_CONTENT_GATE_TIMEOUT_MS, callGate, checkReadVerdictShape, checkWriteVerdict } from './gate-call.js';
 import { ARCHETYPE_FIELD, FINDING_REF_FIELD, FieldError, ID_FIELD, TOOL_FIELD, canonicalIntentTarget, checkField } from './fields.js';
 import { InvestigationGraph, MAX_HINT_LENGTH } from './index.js';
 import { LeaseError, LeaseTable, type Clock, type Lease } from './lease.js';
@@ -53,6 +54,7 @@ export type BoardErrorCode =
   | 'reason_lock'
   | 'concluded'
   | 'content_rejected'
+  | 'content_gate_failed'
   | 'illegal'
   | 'store_failed'
   | 'replay_failed';
@@ -85,6 +87,8 @@ export interface BoardOptions {
    * or UNSAFE_NO_CONTENT_GATE to opt out explicitly (tests only).
    */
   contentGate: BoardContentGate;
+  /** Deadline for each content-gate call, in ms. A gate that misses it fails closed. Default 2000. */
+  contentGateTimeoutMs?: number;
 }
 
 export interface ProposeIntentInput {
@@ -172,6 +176,7 @@ export class InvestigationBoard {
   private unflushed: BoardEvent[] = [];
   private storeFailure?: Error;
   private readonly ungated: boolean;
+  private readonly gateTimeoutMs: number;
   private ungatedJournaled = false;
 
   constructor(options: BoardOptions) {
@@ -191,6 +196,9 @@ export class InvestigationBoard {
     }
     this.content = gate;
     this.ungated = isUnsafeNoContentGate(gate);
+    const timeout = options.contentGateTimeoutMs ?? DEFAULT_CONTENT_GATE_TIMEOUT_MS;
+    if (!Number.isFinite(timeout) || timeout <= 0) throw new BoardError('bad_input', 'contentGateTimeoutMs must be a positive number');
+    this.gateTimeoutMs = timeout;
   }
 
   /**
@@ -451,11 +459,13 @@ export class InvestigationBoard {
       this.reapLocked();
       return this.snapshot();
     });
-    const verdict = await this.content.inspectRead({ sink: 'llm_context', missionId: this.missionId, reader: by.id, principal: ref(by), view });
+    const verdict = await this.gated(async () =>
+      checkReadVerdictShape(await this.content.inspectRead({ sink: 'llm_context', missionId: this.missionId, reader: by.id, principal: ref(by), view })),
+    );
     if (verdict.action !== 'allow') {
       throw new BoardError('content_rejected', `board read refused: ${verdict.reason}`);
     }
-    return verdict.view;
+    return verdict.view as BoardView;
   }
 
   /** Exports the graph as `by` may see it. Goes through read(), so the content gate applies. */
@@ -506,22 +516,36 @@ export class InvestigationBoard {
   ): Promise<string> {
     const text = requireText(raw, `${kind} text`);
     if (text.length > MAX_BOARD_TEXT_LENGTH) throw new BoardError('bad_input', `${kind} text too long`);
-    const verdict = await this.content.inspectWrite({
-      sink: 'state',
-      missionId: this.missionId,
-      kind,
-      author: by.id,
-      principal: ref(by),
-      origin,
-      text,
-      fields,
-    });
+    const verdict = await this.gated(async () =>
+      checkWriteVerdict(
+        await this.content.inspectWrite({
+          sink: 'state',
+          missionId: this.missionId,
+          kind,
+          author: by.id,
+          principal: ref(by),
+          origin,
+          text,
+          fields: fields ? Object.freeze({ ...fields }) : undefined,
+        }),
+      ),
+    );
     if (verdict.action !== 'allow') {
       throw new BoardError('content_rejected', `board write refused: ${verdict.reason}`);
     }
     const screened = requireText(verdict.text, `${kind} text`);
     if (screened.length > MAX_BOARD_TEXT_LENGTH) throw new BoardError('bad_input', `${kind} text too long`);
     return screened;
+  }
+
+  /** Calls the content gate under its deadline. Throws, timeouts and malformed verdicts all become content_gate_failed. */
+  private async gated<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      return await callGate(fn, this.gateTimeoutMs);
+    } catch (err) {
+      if (err instanceof ContentGateFailure) throw new BoardError('content_gate_failed', 'content gate failed');
+      throw err;
+    }
   }
 
   /**
