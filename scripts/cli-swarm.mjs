@@ -40,7 +40,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { extractFindings, normalizeFinding, parseArgs } from './cli-hunt.mjs';
@@ -389,7 +389,13 @@ async function runWithSalvage({ run: rawRun, parse, prompt, label, timeoutMs, sa
 
 // A salvaged finding must quote real code: exact_code has to occur in the cited file inside the repo.
 // (The swarm's analogue of the quote gate; it is applied ONLY to salvaged findings.)
+const QUOTE_MAX_BYTES = 2 * 1024 * 1024;
+const QUOTE_LINE_WINDOW = 10;
+// A salvaged claim must quote real code from a regular, in-repo file, within QUOTE_LINE_WINDOW lines of the
+// line it cites. Never blocks (FIFOs and devices are refused, the open is non-blocking), never loads a huge
+// file (2 MB cap), and the file read is the one that was checked (O_NOFOLLOW + fstat dev/ino re-check).
 function quoteInRepo(repo, f) {
+  let fd;
   try {
     const root = fs.realpathSync(repo);
     const abs = path.resolve(root, String(f.file || ''));
@@ -397,10 +403,24 @@ function quoteInRepo(repo, f) {
     const norm = (t) => String(t).replace(/\s+/g, ' ').trim();
     const want = norm(f.exact_code || '');
     if (want.length < 8) return false;
+    const line = Number(f.line);
+    if (!Number.isInteger(line) || line < 1) return false;
     const real = fs.realpathSync(abs);
     if (!real.startsWith(root + path.sep)) return false;
-    return norm(fs.readFileSync(real, 'utf8')).includes(want);
-  } catch { return false; }
+    const st = fs.lstatSync(real);
+    if (!st.isFile() || st.size > QUOTE_MAX_BYTES) return false;
+    const C = fs.constants;
+    fd = fs.openSync(real, C.O_RDONLY | (C.O_NOFOLLOW || 0) | (C.O_NONBLOCK || 0));
+    const fst = fs.fstatSync(fd);
+    if (!fst.isFile() || fst.dev !== st.dev || fst.ino !== st.ino || fst.size > QUOTE_MAX_BYTES) return false;
+    const buf = Buffer.alloc(fst.size);
+    let off = 0;
+    while (off < buf.length) { const n = fs.readSync(fd, buf, off, buf.length - off, off); if (n <= 0) break; off += n; }
+    const lines = buf.subarray(0, off).toString('utf8').split('\n');
+    if (line > lines.length) return false;
+    const window = lines.slice(Math.max(0, line - 1 - QUOTE_LINE_WINDOW), Math.min(lines.length, line + QUOTE_LINE_WINDOW));
+    return norm(window.join('\n')).includes(want);
+  } catch { return false; } finally { if (fd !== undefined) { try { fs.closeSync(fd); } catch {} } }
 }
 
 // priority of a specialist lens this round: unresolved smoke first, then lenses that were lost last round
@@ -562,12 +582,30 @@ async function selfTest() {
     fs.mkdirSync(path.join(dir, 'lib'));
     fs.writeFileSync(path.join(dir, 'lib', 'a.js'), 'function f(input) {\n  const x   =  danger(input);\n  return x;\n}\n');
     fs.writeFileSync(path.join(outside, 'secret.js'), 'const leaked = danger(input);');
-    try { fs.symlinkSync(path.join(outside, 'secret.js'), path.join(dir, 'lib', 'link.js')); } catch {}
-    ok('quote: real code (whitespace-insensitive) in an in-repo file passes', quoteInRepo(dir, { file: 'lib/a.js', exact_code: 'const x = danger(input);' }));
-    ok('quote: invented code fails', !quoteInRepo(dir, { file: 'lib/a.js', exact_code: 'eval(req.body.cmd + more)' }));
-    ok('quote: tiny / empty quotes fail', !quoteInRepo(dir, { file: 'lib/a.js', exact_code: 'x' }) && !quoteInRepo(dir, { file: 'lib/a.js', exact_code: '' }));
-    ok('quote: missing file and path traversal fail', !quoteInRepo(dir, { file: 'lib/nope.js', exact_code: 'danger(input)' }) && !quoteInRepo(dir, { file: '../' + path.basename(outside) + '/secret.js', exact_code: 'const leaked = danger(input);' }));
-    ok('quote: a symlink that escapes the repo fails', !fs.existsSync(path.join(dir, 'lib', 'link.js')) || !quoteInRepo(dir, { file: 'lib/link.js', exact_code: 'const leaked = danger(input);' }));
+    // the symlink fixtures MUST exist, or the symlink checks below would pass vacuously (Auditor NIT-4)
+    let linked = false;
+    try { fs.symlinkSync(path.join(outside, 'secret.js'), path.join(dir, 'lib', 'link.js')); fs.symlinkSync(path.join(dir, 'lib', 'a.js'), path.join(dir, 'lib', 'inner.js')); linked = true; } catch {}
+    ok('quote: symlink fixtures were created (no vacuous pass)', process.platform === 'win32' || (linked && fs.lstatSync(path.join(dir, 'lib', 'link.js')).isSymbolicLink()));
+    ok('quote: real code (whitespace-insensitive) at the cited line passes', quoteInRepo(dir, { file: 'lib/a.js', line: 2, exact_code: 'const x = danger(input);' }));
+    ok('quote: invented code fails', !quoteInRepo(dir, { file: 'lib/a.js', line: 2, exact_code: 'eval(req.body.cmd + more)' }));
+    ok('quote: tiny / empty quotes fail', !quoteInRepo(dir, { file: 'lib/a.js', line: 2, exact_code: 'x' }) && !quoteInRepo(dir, { file: 'lib/a.js', line: 2, exact_code: '' }));
+    ok('quote: missing file and path traversal fail', !quoteInRepo(dir, { file: 'lib/nope.js', line: 1, exact_code: 'danger(input)' }) && !quoteInRepo(dir, { file: '../' + path.basename(outside) + '/secret.js', line: 1, exact_code: 'const leaked = danger(input);' }));
+    ok('quote: a symlink that escapes the repo fails', process.platform === 'win32' || (linked && !quoteInRepo(dir, { file: 'lib/link.js', line: 1, exact_code: 'const leaked = danger(input);' })));
+    ok('quote: a symlink to a file inside the repo is followed', process.platform === 'win32' || (linked && quoteInRepo(dir, { file: 'lib/inner.js', line: 2, exact_code: 'const x = danger(input);' })));
+    // S6: tie the quote to its claim, refuse non-regular and huge files
+    const far = Array.from({ length: 60 }, (_, i) => `const filler${i} = ${i};`); far[2] = "import helperModule from 'helper';"; far[49] = 'return eval(userControlled);';
+    fs.writeFileSync(path.join(dir, 'lib', 'far.js'), far.join('\n'));
+    ok('quote: real code far from the cited line fails (S6)', !quoteInRepo(dir, { file: 'lib/far.js', line: 50, exact_code: "import helperModule from 'helper';" }) && quoteInRepo(dir, { file: 'lib/far.js', line: 45, exact_code: 'return eval(userControlled);' }));
+    ok('quote: a missing, zero, negative or past-the-end line fails', ![undefined, 0, -3, 999, 'two'].some((line) => quoteInRepo(dir, { file: 'lib/a.js', line, exact_code: 'const x = danger(input);' })));
+    { const big = path.join(dir, 'lib', 'big.js'); const fdb = fs.openSync(big, 'w'); fs.writeSync(fdb, 'const x = danger(input);\n'); fs.ftruncateSync(fdb, QUOTE_MAX_BYTES + 1); fs.closeSync(fdb);
+      ok('quote: a file over 2 MB is refused without loading it', !quoteInRepo(dir, { file: 'lib/big.js', line: 1, exact_code: 'const x = danger(input);' })); }
+    ok('quote: a directory is refused', !quoteInRepo(dir, { file: 'lib', line: 1, exact_code: 'const x = danger(input);' }));
+    if (process.platform !== 'win32') {
+      let fifo = false;
+      try { execFileSync('mkfifo', [path.join(dir, 'lib', 'pipe.js')]); fifo = true; } catch {}
+      const t0 = Date.now();
+      ok('quote: a FIFO is refused at once, never blocking (S6)', fifo && !quoteInRepo(dir, { file: 'lib/pipe.js', line: 1, exact_code: 'const x = danger(input);' }) && Date.now() - t0 < 1000);
+    }
     fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(outside, { recursive: true, force: true }); }
 
   console.log(`\n${fail === 0 ? '✅ ALL PASS' : `❌ ${fail} FAILED`} — ${pass}/${pass + fail}\n`);
