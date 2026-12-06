@@ -48,18 +48,17 @@ describe.skipIf(!posix)('runLocalAgent — timeout keeps partial output and note
     dir = mkdtempSync(join(tmpdir(), 't3mp3st-fake-agent-'));
     const bin = join(dir, 'claude');
     // prints partial output + a note on stderr, then hangs (exec so SIGKILL reaches the sleeper)
-    writeFileSync(bin, '#!/bin/sh\nif [ "$FAKE_MODE" = "ok" ]; then echo done-output; exit 0; fi\necho partial-finding-line\necho "progress note api_key=PLACEHOLDER" >&2\nexec sleep 30\n');
+    // the mode rides in the prompt: the child env is an allow-list, so a FAKE_MODE variable would not reach it
+    writeFileSync(bin, '#!/bin/sh\ncase "$*" in *mode-ok*) echo done-output; exit 0 ;; esac\necho partial-finding-line\necho "progress note api_key=PLACEHOLDER" >&2\nexec sleep 30\n');
     chmodSync(bin, 0o755);
     process.env.PATH = `${dir}:${savedPath}`;
   });
   afterAll(() => {
     process.env.PATH = savedPath;
-    delete process.env.FAKE_MODE;
     rmSync(dir, { recursive: true, force: true });
   });
 
   it('flags timedOut and returns the partial stdout and a scrubbed stderr tail', async () => {
-    delete process.env.FAKE_MODE;
     const r = await runLocalAgent('claude', 'x', { timeoutMs: 600 });
     expect(r.ok).toBe(false);
     expect(r.timedOut).toBe(true);
@@ -70,8 +69,7 @@ describe.skipIf(!posix)('runLocalAgent — timeout keeps partial output and note
   });
 
   it('does not flag timedOut on a normal completion', async () => {
-    process.env.FAKE_MODE = 'ok';
-    const r = await runLocalAgent('claude', 'x', { timeoutMs: 5000 });
+    const r = await runLocalAgent('claude', 'mode-ok', { timeoutMs: 5000 });
     expect(r.ok).toBe(true);
     expect(r.timedOut).toBeUndefined();
     expect(r.output).toContain('done-output');

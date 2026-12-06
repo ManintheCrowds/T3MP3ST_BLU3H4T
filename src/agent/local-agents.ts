@@ -57,19 +57,75 @@ export function agentHome(): string {
 const expand = (p: string): string => (p.startsWith('~') ? agentHome() + p.slice(1) : p);
 
 /**
- * Env for a spawned agent CLI. Two adjustments to our own env:
- *   - strip the injected provider keys so the CLI falls back to its OWN native login (not t3mp3st's).
- *   - point HOME (and USERPROFILE on Windows) at the agentHome() so the CLI finds that login even
- *     when t3mp3st itself runs with HOME redirected for app-config storage. Same home the detector
- *     used, so "detected as authed" and "actually authenticates when spawned" stay consistent.
+ * Variables a spawned agent CLI may inherit. Everything else in our env (cloud keys, CI tokens, provider
+ * keys, database URLs) stays behind: the agent authenticates with its own native login under HOME.
+ * Locale (LC_*) and the agents' own config-dir pointers are kept so a working setup keeps working.
  */
-function childEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
+const AGENT_ENV_ALLOW = new Set([
+  'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LANGUAGE', 'TERM', 'TZ', 'TMPDIR', 'TEMP', 'TMP',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'no_proxy', 'all_proxy',
+  'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS', 'REQUESTS_CA_BUNDLE',
+  'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'HERMES_HOME',
+  // Windows: process start and profile lookup need these
+  'USERPROFILE', 'SYSTEMROOT', 'SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'APPDATA', 'LOCALAPPDATA',
+]);
+
+/**
+ * Extra variable NAMES an operator allows through (comma-separated T3MP3ST_AGENT_ENV_ALLOW). Provider keys
+ * can never be added this way: they would make the CLI use t3mp3st's key instead of the user's login.
+ */
+function extraAllowedEnv(): string[] {
+  return (process.env.T3MP3ST_AGENT_ENV_ALLOW || '').split(',').map((v) => v.trim())
+    .filter((v) => /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(v) && !PROVIDER_ENV_TO_STRIP.includes(v));
+}
+
+/**
+ * Env for a spawned agent CLI, built from an ALLOW-list (never a copy of our env with a few keys removed):
+ *   - only AGENT_ENV_ALLOW, LC_* and the operator's T3MP3ST_AGENT_ENV_ALLOW names are passed, so GITHUB_TOKEN,
+ *     AWS_* and provider keys never reach the child and the CLI falls back to its OWN native login.
+ *   - HOME (and USERPROFILE on Windows) point at agentHome() so the CLI finds that login even when t3mp3st
+ *     itself runs with HOME redirected for app-config storage. Same home the detector used.
+ */
+export function childEnv(): NodeJS.ProcessEnv {
+  const extra = new Set(extraAllowedEnv());
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    if (AGENT_ENV_ALLOW.has(k) || k.startsWith('LC_') || extra.has(k)) env[k] = v;
+  }
   for (const k of PROVIDER_ENV_TO_STRIP) delete env[k];
   const home = agentHome();
   env.HOME = home;
   if (process.platform === 'win32') env.USERPROFILE = home;
   return env;
+}
+
+/**
+ * How much the spawned agent may do. 'work' is a read-only analyst: no edits, no shell, no network tools.
+ * 'conclude' (the salvage pass, a pure text transform) gets no tools at all.
+ */
+export type AgentProfile = 'work' | 'conclude';
+
+const CLAUDE_DENY_WORK = ['Bash', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'WebFetch', 'WebSearch', 'KillShell', 'BashOutput'];
+const CLAUDE_DENY_CONCLUDE = [...CLAUDE_DENY_WORK, 'Read', 'Glob', 'Grep', 'LS', 'Task', 'TodoWrite', 'NotebookRead'];
+
+/**
+ * Least-privilege flags per agent, applied to EVERY spawn (pool, /dispatch, LLM backend). The flag names
+ * follow each CLI's documented options; whether a given installed version honours them is not verified
+ * here (see docs/WORKER_POOL.md). Never adds a bypass flag: hermes '--yolo' is added only when the caller
+ * allows it AND the operator opted in (B-06); the worker pool never allows it.
+ */
+export function leastPrivilegeFlags(id: LocalAgentId, profile: AgentProfile = 'work'): string[] {
+  if (id === 'claude') {
+    return ['--permission-mode', 'default', '--strict-mcp-config', '--disallowedTools', (profile === 'conclude' ? CLAUDE_DENY_CONCLUDE : CLAUDE_DENY_WORK).join(',')];
+  }
+  if (id === 'codex') return ['--skip-git-repo-check', '--sandbox', 'read-only', '-c', 'approval_policy="never"', '--color', 'never'];
+  return [];
+}
+
+/** A private, empty working directory for one spawn, so the agent never starts inside the server's checkout. */
+function scratchDir(): string {
+  return mkdtempSync(join(tmpdir(), 't3mp3st-agent-'));
 }
 
 export type LocalAgentId = 'claude' | 'codex' | 'hermes';
@@ -89,7 +145,7 @@ interface AgentSpec {
   /** macOS keychain fallback service name */
   keychainService?: string;
   /** build the argv for a headless one-shot prompt */
-  oneShot: (prompt: string, model?: string) => string[];
+  oneShot: (prompt: string, model?: string, o?: { profile?: AgentProfile; allowYolo?: boolean }) => string[];
   /** worker-pool scheduling: higher = preferred when a task does not pin an agent */
   priority: number;
   /** worker-pool scheduling: max concurrent one-shots this agent may run */
@@ -108,7 +164,7 @@ const SPECS: AgentSpec[] = [
     parseVersion: (o) => (o.match(/[\d]+\.[\d]+(\.[\d]+)?/) || ['?'])[0],
     authArtifacts: ['~/.claude/.credentials.json', '~/.claude.json'],
     keychainService: 'Claude Code-credentials',
-    oneShot: (p, m) => ['-p', p, '--output-format', 'text', ...(m ? ['--model', m] : [])],
+    oneShot: (p, m, o) => ['-p', p, '--output-format', 'text', ...leastPrivilegeFlags('claude', o?.profile), ...(m ? ['--model', m] : [])],
     priority: 30,
     maxRunning: 2,
   },
@@ -122,7 +178,7 @@ const SPECS: AgentSpec[] = [
     versionArgs: ['--version'],
     parseVersion: (o) => (o.match(/[\d]+\.[\d]+(\.[\d]+)?/) || ['?'])[0],
     authArtifacts: ['~/.codex/auth.json', '~/.config/codex/auth.json'],
-    oneShot: (p, m) => ['exec', ...(m ? ['-m', m] : []), p],
+    oneShot: (p, m, o) => ['exec', ...leastPrivilegeFlags('codex', o?.profile), ...(m ? ['-m', m] : []), p],
     priority: 20,
     maxRunning: 2,
   },
@@ -136,7 +192,7 @@ const SPECS: AgentSpec[] = [
     versionArgs: ['--version'],
     parseVersion: (o) => (o.match(/v([\d]+\.[\d]+(\.[\d]+)?)/)?.[1]) || (o.match(/[\d]+\.[\d]+(\.[\d]+)?/) || ['?'])[0],
     authArtifacts: ['~/.hermes/.env'],
-    oneShot: (p, m) => ['-z', p, ...(hermesYoloEnabled() ? ['--yolo'] : []), ...(m ? ['-m', m] : [])],
+    oneShot: (p, m, o) => ['-z', p, ...(o?.allowYolo !== false && hermesYoloEnabled() ? ['--yolo'] : []), ...(m ? ['-m', m] : [])],
     priority: 10,
     maxRunning: 2,
   },
@@ -267,6 +323,16 @@ export function getAgentSchedule(id: string): { priority: number; maxRunning: nu
   return spec ? { priority: spec.priority, maxRunning: spec.maxRunning } : undefined;
 }
 
+export interface AgentRunOptions {
+  model?: string;
+  timeoutMs?: number;
+  maxChars?: number;
+  /** least-privilege profile for the spawn; default 'work' */
+  profile?: AgentProfile;
+  /** false = never pass hermes '--yolo' even if the operator opted in (the worker pool always passes false) */
+  allowYolo?: boolean;
+}
+
 /**
  * Drive a connected agent with a one-shot headless prompt (real round-trip — SPENDS the agent's quota).
  * Used by /ping (liveness proof) and /dispatch (actually using the operator).
@@ -274,30 +340,34 @@ export function getAgentSchedule(id: string): { priority: number; maxRunning: nu
 export function runLocalAgent(
   id: string,
   prompt: string,
-  opts: { model?: string; timeoutMs?: number; maxChars?: number } = {},
+  opts: AgentRunOptions = {},
 ): Promise<AgentRunResult> {
   const spec = getSpec(id);
   const t0 = Date.now();
   if (!spec) return Promise.resolve({ ok: false, latencyMs: 0, output: '', error: `unknown agent: ${id}` });
-  const args = spec.oneShot(prompt, opts.model);
+  const args = spec.oneShot(prompt, opts.model, { profile: opts.profile, allowYolo: opts.allowYolo });
   const timeoutMs = opts.timeoutMs ?? 120000;
   const maxChars = opts.maxChars ?? 4000;
-  // child env: provider keys stripped + HOME pinned to the real agent home (see childEnv).
+  // child env: allow-list only + HOME pinned to the real agent home (see childEnv).
   const env = childEnv();
   return new Promise((resolve) => {
+    let cwd: string | undefined;
+    const cleanup = (): void => { if (cwd) { try { rmSync(cwd, { recursive: true, force: true }); } catch { /* noop */ } cwd = undefined; } };
     // stdin:'ignore' so the agent doesn't stall waiting on piped input (e.g. `claude -p`'s 3s stdin wait).
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(spec.bin, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+      cwd = scratchDir();
+      child = spawn(spec.bin, args, { env, cwd, stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (e) {
       // e.g. ERR_INVALID_ARG_VALUE for a NUL byte in argv: settle, never throw out of the executor
+      cleanup();
       resolve({ ok: false, latencyMs: Date.now() - t0, output: '', error: `spawn failed (${(e as NodeJS.ErrnoException).code || 'error'})` });
       return;
     }
     let out = '';
     let errOut = '';
     let done = false;
-    const finish = (r: AgentRunResult): void => { if (!done) { done = true; clearTimeout(timer); resolve(r); } };
+    const finish = (r: AgentRunResult): void => { if (!done) { done = true; clearTimeout(timer); cleanup(); resolve(r); } };
     const timer = setTimeout(() => {
       try { child.kill('SIGKILL'); } catch { /* noop */ }
       finish({ ok: false, latencyMs: Date.now() - t0, output: out.trim().slice(0, maxChars), error: `timed out after ${timeoutMs}ms`, timedOut: true, notes: scrubNotes(errOut) });
@@ -341,12 +411,14 @@ export function localAgentChat(id: string, prompt: string, opts: { model?: strin
   let viaStdin = true;
   let outFile: string | null = null;
   let workDir: string | null = null;
+  let cwd: string;
+  try { cwd = scratchDir(); } catch (e) { return Promise.reject(new Error(`spawn failed (${(e as NodeJS.ErrnoException).code || 'error'})`)); }
+  workDir = cwd;
   if (id === 'claude') {
-    args = ['-p', '--output-format', 'text', ...(model ? ['--model', model] : [])];
+    args = ['-p', '--output-format', 'text', ...leastPrivilegeFlags('claude'), ...(model ? ['--model', model] : [])];
   } else if (id === 'codex') {
-    workDir = mkdtempSync(join(tmpdir(), 't3mp3st-codexllm-'));
     outFile = join(workDir, 'reply.txt');
-    args = ['exec', '--skip-git-repo-check', '--color', 'never', '--sandbox', 'read-only', '--output-last-message', outFile, ...(model ? ['-m', model] : [])];
+    args = ['exec', ...leastPrivilegeFlags('codex'), '--output-last-message', outFile, ...(model ? ['-m', model] : [])];
   } else { // hermes — takes the prompt as an arg
     args = ['-z', prompt, ...(hermesYoloEnabled() ? ['--yolo'] : []), ...(model ? ['-m', model] : [])];
     viaStdin = false;
@@ -356,7 +428,7 @@ export function localAgentChat(id: string, prompt: string, opts: { model?: strin
   return new Promise((resolve, reject) => {
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(spec.bin, args, { env, stdio: [viaStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+      child = spawn(spec.bin, args, { env, cwd, stdio: [viaStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
     } catch (e) {
       cleanup();
       reject(new Error(`spawn failed (${(e as NodeJS.ErrnoException).code || 'error'})`));
@@ -489,7 +561,7 @@ export interface PoolTaskResult {
 }
 
 export interface WorkerPoolDeps {
-  run: (id: string, prompt: string, opts: { model?: string; timeoutMs?: number; maxChars?: number }) => Promise<AgentRunResult>;
+  run: (id: string, prompt: string, opts: AgentRunOptions) => Promise<AgentRunResult>;
   detect: () => Promise<AgentDetection[]>;
 }
 
@@ -751,7 +823,7 @@ export class WorkerPool {
   }
 
   /** deps.run that can never throw or return garbage: a spawn error becomes a failed result */
-  protected async safeRun(agent: LocalAgentId, prompt: string, opts: { model?: string; timeoutMs?: number; maxChars?: number }): Promise<AgentRunResult> {
+  protected async safeRun(agent: LocalAgentId, prompt: string, opts: AgentRunOptions): Promise<AgentRunResult> {
     try {
       const r = await this.deps.run(agent, prompt, opts);
       if (!r || typeof r !== 'object') return { ok: false, latencyMs: 0, output: '', error: 'runner returned no result' };
@@ -779,7 +851,7 @@ export class WorkerPool {
     const baseTimeout = task.timeoutMs ?? this.defaultTimeoutMs;
     const timeoutMs = clampTimeout(baseTimeout * Math.pow(this.requeueTimeoutFactor, entry.attempt - 1));
     const t0 = Date.now();
-    const r = await this.safeRun(agent, entry.prompt ?? task.prompt, { model: task.model, timeoutMs, maxChars: task.maxChars });
+    const r = await this.safeRun(agent, entry.prompt ?? task.prompt, { model: task.model, timeoutMs, maxChars: task.maxChars, profile: 'work', allowYolo: false });
     const durationMs = Date.now() - t0;
     const record = (outcome: PoolAttemptRecord['outcome']): void => {
       entry.history.push({ attempt: entry.attempt, stage, agent, outcome, durationMs });
@@ -868,6 +940,8 @@ export class WorkerPool {
       model: task.model,
       timeoutMs: clampTimeout(this.salvageOpts.concludeTimeoutMs ?? 30000),
       maxChars: task.maxChars,
+      profile: 'conclude',
+      allowYolo: false,
     });
     const concluded = r.ok ? r.output.trim() : '';
     const usable = !!concluded && valid(concluded);
