@@ -208,3 +208,18 @@ describe('a HITL request lives only as long as the admit that asked (TW #10 S3)'
     expect(hitl.getResolvedRequests()).toHaveLength(2);
   });
 });
+
+describe('only a strict true from the approval channel approves (Auditor #10 NIT-2)', () => {
+  it('truthy non-boolean answers are denials', async () => {
+    for (const answer of [1, 'yes', 'true', {}, [], 'approved']) {
+      const calls: string[] = [];
+      const hitl = { requestApproval: async () => answer as unknown as boolean };
+      const pool = new WorkerPool({ admit: createGovernedAdmit({ gate: new RiskTierGate(['.example.invalid']), hitl }), deps: { run: async (_a, p) => { calls.push(p); return { ok: true, latencyMs: 1, output: '' }; }, detect } });
+      const r = await pool.submit({ id: 'x', prompt: 'test the form', work: { tool: 'sqli_scan', target: 'a.example.invalid' } });
+      expect(r.reason, JSON.stringify(answer)).toMatch(/APPROVAL_DENIED/);
+      expect(calls).toHaveLength(0);
+    }
+    const ok = new WorkerPool({ admit: createGovernedAdmit({ gate: new RiskTierGate(['.example.invalid']), hitl: { requestApproval: async () => true } }), deps: { run: async () => ({ ok: true, latencyMs: 1, output: '' }), detect } });
+    expect((await ok.submit({ id: 'y', prompt: 'test the form', work: { tool: 'sqli_scan', target: 'a.example.invalid' } })).outcome).toBe('ok');
+  });
+});

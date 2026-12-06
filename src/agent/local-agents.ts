@@ -1264,6 +1264,7 @@ export function createGovernedAdmit(opts: GovernedAdmitOptions): PoolAdmit {
     const action = approvalText(req, tool, target, tier);
     // tied to the pool's admit timeout: when the pool stops waiting, the request is withdrawn (status 'timeout')
     const approved = await opts.hitl.requestApproval(opts.operatorId || 'worker-pool', opts.operatorArchetype || 'POOL', approvalField(tool, 64), action, 'high', { signal: req.signal, timeoutMs: req.timeoutMs });
-    return approved ? { allow: true } : { allow: false, reason: 'APPROVAL_DENIED: human approval denied or timed out' };
+    // only a strict boolean true is an approval: 'yes', 1 or an object from a misbehaving channel is a denial
+    return approved === true ? { allow: true } : { allow: false, reason: 'APPROVAL_DENIED: human approval denied or timed out' };
   };
 }
