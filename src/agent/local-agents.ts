@@ -1203,6 +1203,21 @@ export function assessWork(gate: GovernedAdmitOptions['gate'], req: Pick<PoolAdm
   return { tool, target, tier, promptTargets: extractPromptTargets(prompt) };
 }
 
+/** One approval field: capped, JSON-quoted, and every non-printable-ASCII character escaped (no newline, bidi or line-separator spoofing). */
+function approvalField(v: unknown, max = 128): string {
+  const raw = String(v ?? '');
+  const capped = raw.length > max ? `${raw.slice(0, max)}...` : raw;
+  return JSON.stringify(capped).replace(/[^\x20-\x7e]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
+
+/**
+ * The text a human approves, from a FIXED template: every variable is a quoted, escaped, capped field on one
+ * line, so nothing a task supplies can add a line, fake a "pre-approved" note, or hide the prompt digest.
+ */
+export function approvalText(req: Pick<PoolAdmitRequest, 'stage' | 'attempt' | 'agent' | 'digest'>, tool: string, target: string | undefined, tier: string): string {
+  return `worker-pool spawn | stage=${approvalField(req.stage, 16)} attempt=${Number.isInteger(req.attempt) ? req.attempt : 0} agent=${approvalField(req.agent, 16)} tool=${approvalField(tool, 64)} target=${target === undefined ? 'none' : approvalField(target, 253)} tier=${approvalField(tier, 8)} prompt_sha256=${/^[0-9a-f]{64}$/.test(req.digest) ? req.digest : 'invalid'}`;
+}
+
 /** The ONE scope check the pool admit uses, for every tier (RiskTierGate.isInScope -> isTargetInAuthorizedScope). */
 export function poolScopeCheck(gate: Pick<RiskTierGate, 'isInScope'>, target: string): boolean {
   try { return gate.isInScope(target) === true; } catch { return false; }
@@ -1237,8 +1252,8 @@ export function createGovernedAdmit(opts: GovernedAdmitOptions): PoolAdmit {
     if (!g.allowed && !g.requiresApproval) return { allow: false, reason: `GATE_BLOCKED: ${g.reason || 'blocked by risk-tier gate'}` };
     if (tier !== 'high' && g.allowed) return { allow: true };
     if (!opts.hitl) return { allow: false, reason: 'NO_APPROVAL_CHANNEL: the work needs human approval and no approval channel is wired' };
-    const action = `${req.stage} (attempt ${req.attempt}) of ${tool}${target ? ` against ${target}` : ''} on ${req.agent}; prompt sha256 ${req.digest}`;
-    const approved = await opts.hitl.requestApproval(opts.operatorId || 'worker-pool', opts.operatorArchetype || 'POOL', tool, action, 'high');
+    const action = approvalText(req, tool, target, tier);
+    const approved = await opts.hitl.requestApproval(opts.operatorId || 'worker-pool', opts.operatorArchetype || 'POOL', approvalField(tool, 64), action, 'high');
     return approved ? { allow: true } : { allow: false, reason: 'APPROVAL_DENIED: human approval denied or timed out' };
   };
 }
