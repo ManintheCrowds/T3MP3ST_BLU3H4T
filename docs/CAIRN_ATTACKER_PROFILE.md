@@ -338,7 +338,7 @@ own tree or in the cited advisory; it does not mean a live trace was seen.
   (Host header). CISA KEV process for patch tracking.
 - **False-positive note:** Any Starlette 1.0.0 app is in the affected
   range, not only Cairn. Reverse proxies also rewrite Host. Inventory the
-  framework version first; do not treat a odd Host header as proof of
+  framework version first; do not treat an odd Host header as proof of
   Cairn or of exploitation.
 - **Confidence:** High that Cairn’s locked starlette 1.0.0 is in the
   affected range and that the CVE is in KEV. Low as a *Cairn attribution*
@@ -376,10 +376,10 @@ own tree or in the cited advisory; it does not mean a live trace was seen.
 | HITL / RESPONDER | Unchanged: rate-limit or block only with human confirmation. |
 
 A sanctioned lab trace, if later approved, should be used only to raise or
-lower confidence on R5–R7, and only under the isolation conditions already
-recorded in the Threat Watch take (pinned SHA and image digest, server on
-`127.0.0.1`, no compose defaults or local mode, dependency bumps first,
-authorized lab targets only, SCP on all output).
+lower confidence on R5–R7, and only under these isolation conditions:
+pinned SHA and image digest, server on `127.0.0.1`, no compose defaults or
+local mode, dependency bumps first, authorized lab targets only, and SCP on
+all output.
 
 ---
 
@@ -402,6 +402,3 @@ authorized lab targets only, SCP on all output).
 - [GHSA-86qp-5c8j-p5mr](https://github.com/advisories/GHSA-86qp-5c8j-p5mr) /
   [CVE-2026-48710](https://nvd.nist.gov/vuln/detail/CVE-2026-48710) /
   [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog).
-- Internal context (not in this repository): Threat Watch take
-  `/workspace/cairn-threat-watch-take.md` and Scout gap analysis
-  `/workspace/scout-trials/cairn/cairn-gap-analysis.md` (6 Dec 2026, CT).
