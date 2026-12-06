@@ -173,6 +173,20 @@ describe('SCP board gate: writes (sink state)', () => {
     expect((await gate.inspectWrite(write('resolve the host', { kind: 'intent', fields: { target: '192.0.2.0/24', tool: 'port_scan' } }))).action).toBe('allow');
   });
 
+  it('N3/N1: a target is validated by the shared scope parser, not the old permissive grammar', async () => {
+    const { gate } = gateWith();
+    // Dropped characters and traversal / encoded-dot / non-http(s) smuggling are refused.
+    for (const target of ['192.0.2.*', 'a[b]c', 'app.example.invalid/%2e%2e/etc', '../etc/passwd', 'app.example.invalid/..%2f..', 'file:///etc/passwd', 'javascript:alert(1)', 'host%00.example.invalid', 'a%5cb']) {
+      expect((await gate.inspectWrite(write('scan', { kind: 'intent', fields: { target, tool: 'port_scan' } }))).action, target).toBe('reject');
+    }
+    // Valid documentation targets pass and the canonical form is stored.
+    const okV6 = await gate.inspectWrite(write('scan', { kind: 'intent', fields: { target: '[2001:db8::1]:443', tool: 'port_scan' } }));
+    expect(okV6.action).toBe('allow');
+    // Mixed case and a bare documentation IP still canonicalize cleanly and pass.
+    expect((await gate.inspectWrite(write('scan', { kind: 'intent', fields: { target: 'APP.Example.Invalid', tool: 'port_scan' } }))).action).toBe('allow');
+    expect((await gate.inspectWrite(write('scan', { kind: 'intent', fields: { target: '198.51.100.7:8443', tool: 'port_scan' } }))).action).toBe('allow');
+  });
+
   it('LG01: secrets are masked before storage', async () => {
     const { gate } = gateWith();
     const key = 'ghp_' + 'Zx9Qw8Er7T'.repeat(4);

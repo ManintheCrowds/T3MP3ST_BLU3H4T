@@ -32,6 +32,7 @@ import {
   type ScanResult,
   type ScanTier,
 } from '../governance/board-scanner.js';
+import { canonicalizeTarget } from '../governance/scope-match.js';
 import type { SCPClient } from '../governance/scp-client.js';
 import type { BoardContentGate, BoardRead, BoardReadVerdict, BoardView, BoardWrite, BoardWriteVerdict, IntentState } from './content-gate.js';
 
@@ -158,8 +159,10 @@ export interface QuarantineEntry {
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const TOOL_RE = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
 /** Host, IP, CIDR, wildcard host or host/path. No userinfo, whitespace, controls or quotes. */
-const TARGET_RE = /^(?![./])[A-Za-z0-9*[\]][A-Za-z0-9._:*[\]/%-]{0,252}$/;
-const WRITE_FIELDS: Record<string, RegExp> = { target: TARGET_RE, tool: TOOL_RE };
+// `target` is validated by the shared scope parser (#9 r3): it refuses ./..
+// segments, %2e/%2f/%5c/%00 and non-http(s) schemes, and drops the old
+// permissive %/*/[]/ characters (Auditor N3 / TW N1). Other fields keep a grammar.
+const WRITE_FIELDS: Record<string, RegExp> = { tool: TOOL_RE };
 const ASSET_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const NODE_KINDS = new Set(['goal', 'intent', 'fact', 'finding', 'hint']);
 const EDGE_KINDS = new Set(['spawns', 'yields', 'derived_from', 'proves', 'informs']);
@@ -292,8 +295,15 @@ export class ScpBoardGate implements BoardContentGate {
     if (copy.fields !== undefined) {
       if (copy.fields === null || typeof copy.fields !== 'object') throw new GateRejection('bad_field');
       for (const [name, value] of Object.entries({ ...copy.fields })) {
+        if (typeof value !== 'string') throw new GateRejection('bad_field', [name]);
+        if (name === 'target') {
+          const canon = canonicalizeTarget(value);
+          if (!canon) throw new GateRejection('bad_field', [name]);
+          fields[name] = canon.canonical; // validated + canonicalized (board stores canonical host, #9 r3)
+          continue;
+        }
         const grammar = WRITE_FIELDS[name];
-        if (!grammar || typeof value !== 'string' || !grammar.test(value)) throw new GateRejection('bad_field', [name]);
+        if (!grammar || !grammar.test(value)) throw new GateRejection('bad_field', [name]);
         fields[name] = value;
       }
     }
