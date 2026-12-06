@@ -242,6 +242,16 @@ describe.skipIf(!posix)('cli-swarm worker pool with a fake codex', () => {
     expect(r.status).toBe(0);
   });
 
+  it('an unknown, empty or bare --lenses value exits 2 and never prints CLEAN (Auditor #10 r2 L4)', () => {
+    for (const bad of [['--lenses', 'bogus'], ['--lenses', 'injection,bogus'], ['--lenses', ''], ['--lenses', ','], ['--lenses']]) {
+      const r = spawnSync(process.execPath, [SCRIPT, '--repo', repo, '--rounds', '1', ...bad], { env: { ...process.env, PATH: `${bin}:${savedPath}` }, encoding: 'utf8', timeout: 20000 });
+      const out = r.stdout + r.stderr;
+      expect(r.status, JSON.stringify(bad)).toBe(2);
+      expect(out, JSON.stringify(bad)).toMatch(/--lenses/);
+      expect(out, JSON.stringify(bad)).not.toMatch(/CLEAN/);
+    }
+  });
+
   it('a requeued empty answer after a timeout is partial coverage: CLEAN_PARTIAL, exit 5, the lens is not clean (TW #10 r2 N-6)', () => {
     const r = swarm({ FAKE_INJECTION: 'requeue', FAKE_INJECTION_REPLY: '[]', FAKE_CONCLUDE: 'no json at all' }, ['--max-attempts', '2']);
     expect(r.out).toMatch(/Injection[^\n]*\[attempt 2\]/);

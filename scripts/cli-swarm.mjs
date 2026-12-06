@@ -611,6 +611,10 @@ function renderBoard(state) {
 async function selfTest() {
   let pass = 0, fail = 0;
   const ok = (l, c) => (c ? (pass++, console.log(`  ✅ ${l}`)) : (fail++, console.log(`  ❌ ${l}`)));
+  ok('L4: --lenses: all when absent; a known list selects; an unknown, empty or bare value is an error, never zero specialists',
+    selectLenses(undefined).lenses.length === LENSES.length && selectLenses('injection, crypto-secrets').lenses.length === 2
+    && /unknown --lenses value\(s\): bogus/.test(selectLenses('injection,bogus').error) && !!selectLenses('bogus').error
+    && !!selectLenses('').error && !!selectLenses(',').error && !!selectLenses(true).error && !!selectLenses('true').error);
   ok('9 specialist lenses defined (incl. memory-safety)', LENSES.length === 9 && LENSES.every((l) => l.key && l.focus) && LENSES.some((l) => l.key === 'memory-safety'));
   ok('specialist prompt carries anti-fab doctrine', /VALID, respected result/.test(specialistPrompt(LENSES[0], '', 1)));
   ok('specialist prompt demands self-refutation', /REFUTE YOURSELF FIRST/.test(specialistPrompt(LENSES[0], '', 1)));
@@ -797,6 +801,17 @@ async function selfTest() {
   process.exit(fail === 0 ? 0 : 1);
 }
 
+// --lenses k1,k2 -> {lenses} or {error}. Absent = all lenses. A bare flag, an empty list or any unknown key is an error.
+function selectLenses(raw) {
+  if (raw === undefined) return { lenses: LENSES };
+  const keys = String(raw).split(',').map((k) => k.trim()).filter(Boolean);
+  const valid = LENSES.map((l) => l.key);
+  if (raw === true || raw === 'true' || !keys.length) return { error: `--lenses needs a comma-separated list of: ${valid.join(', ')}` };
+  const unknown = keys.filter((k) => !valid.includes(k));
+  if (unknown.length) return { error: `unknown --lenses value(s): ${unknown.join(', ')} (valid: ${valid.join(', ')})` };
+  return { lenses: LENSES.filter((l) => keys.includes(l.key)) };
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args['self-test']) return selfTest();
@@ -812,9 +827,11 @@ async function main() {
   const maxRounds = Math.max(1, parseInt(args.rounds, 10) || 3);
   const concurrency = Math.max(1, parseInt(args.concurrency, 10) || 4);
   const budgetMs = (parseFloat(args['budget-min']) || 240) * 60 * 1000;
-  const lenses = args.lenses && args.lenses !== 'true'
-    ? LENSES.filter((l) => String(args.lenses).split(',').map((s) => s.trim()).includes(l.key))
-    : LENSES;
+  // an unknown or empty --lenses value is an input error: running zero specialists must never print CLEAN
+  // (Auditor #10 r2 L4; main has the same hole)
+  const lensSel = selectLenses(args.lenses);
+  if (lensSel.error) { console.error(lensSel.error); process.exit(2); }
+  const lenses = lensSel.lenses;
   const taskTimeoutMs = Math.max(0.01, parseFloat(args['task-timeout-min']) || 10) * 60 * 1000;
   const salvageTimeoutMs = Math.max(0.01, parseFloat(args['salvage-timeout-min']) || 3) * 60 * 1000;
   const maxAttempts = Math.min(5, Math.max(1, parseInt(args['max-attempts'], 10) || 1));
@@ -1038,4 +1055,4 @@ function extractObjects(text) {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) main();
 
-export { LENSES, killLiveGroups, agentRunEnv, appendCapped, childEnv, resolveBin, codexStdin, makeFence, verdictExitCode, codexArgs, pool, runWithSalvage, concludePrompt, continuationPrompt, quoteInRepo, scrubText, lensPriority, vetPriority, specialistPrompt, skepticPrompt, triagePrompt, triagePass, renderBoard, dedupKey, extractObjects, inScope, isRateLimited };
+export { LENSES, selectLenses, killLiveGroups, agentRunEnv, appendCapped, childEnv, resolveBin, codexStdin, makeFence, verdictExitCode, codexArgs, pool, runWithSalvage, concludePrompt, continuationPrompt, quoteInRepo, scrubText, lensPriority, vetPriority, specialistPrompt, skepticPrompt, triagePrompt, triagePass, renderBoard, dedupKey, extractObjects, inScope, isRateLimited };
