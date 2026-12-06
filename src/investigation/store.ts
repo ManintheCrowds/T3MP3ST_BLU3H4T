@@ -219,6 +219,16 @@ export function headSeal(key: Buffer, count: number, lastMac: string): string {
   return createHmac('sha256', key).update('head\n').update(String(count)).update('\n').update(lastMac).digest('hex');
 }
 
+/**
+ * A fresh random journal MAC key (32 bytes). The store only checks a key's
+ * length, because it cannot tell a random key from a chosen one; use this to
+ * make one, store it outside the repository, and pass it as options.key or
+ * in T3MP3ST_BOARD_JOURNAL_KEY.
+ */
+export function generateJournalKey(): Buffer {
+  return randomBytes(MIN_KEY_BYTES);
+}
+
 function resolveKey(key: string | Buffer | undefined): Buffer {
   const raw = key ?? process.env[JOURNAL_KEY_ENV];
   const bytes = typeof raw === 'string' ? Buffer.from(raw, 'utf8') : raw;
