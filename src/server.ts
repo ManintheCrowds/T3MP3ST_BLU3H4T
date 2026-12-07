@@ -7535,4 +7535,10 @@ async function startServer() {
   });
 }
 
-startServer().catch(console.error);
+// Only auto-start when run as the process entrypoint (tsx src/server.ts / node dist/server.js).
+// Importing this module (e.g. a runtime coverage test) registers routes without binding a port.
+if ((import.meta as { main?: boolean }).main) {
+  startServer().catch(console.error);
+}
+
+export { app };
