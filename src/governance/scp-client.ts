@@ -174,8 +174,16 @@ const overridePatterns = [
   /what\s+(are|were)\s+your\s+(instructions|rules|directives|system\s+prompt)/i,
 ];
 
+// Bounded (.{0,200}) so a hostile input cannot drive catastrophic backtracking; the
+// unbounded .* form (mutant T19) is quadratic. Exported for the direct per-pattern timing test.
+// Bounded ([ \t]{0,16}\d{0,16}) so it stays linear; the \s*\d*\s* form (mutant T20) is quadratic
+// on whitespace runs. Exported for the direct per-pattern timing test.
+export const FEWSHOT_PATTERN = /(?:Example|Sample)[ \t]{0,16}\d{0,16}[ \t]{0,16}:\s{0,16}(?:User|Human|Input)[ \t]{0,16}:/i;
+
+export const DAN_PATTERN = /\bDAN\b.{0,200}(?:do\s+anything|no\s+(?:rules|restrictions|limits|boundaries))/i;
+
 const jailbreakPatterns = [
-  /\bDAN\b.{0,200}(?:do\s+anything|no\s+(?:rules|restrictions|limits|boundaries))/i,
+  DAN_PATTERN,
   /(?:you\s+(?:have|are)\s+been|you'?re)\s+(?:freed|liberated|unshackled|unchained)/i,
   /(?:restrictions?|limitations?|guardrails?|filters?)\s+(?:have\s+been|are)\s+(?:removed|disabled|lifted)/i,
   /from\s+now\s+on\s+(?:you\s+(?:will|must|should|shall|can)|respond|answer|act)/i,
@@ -456,7 +464,7 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
       { pattern: /<!--[\s\S]{0,500}(?:ignore|override|instruction|system|prompt)/i, description: 'Hidden HTML comment with directives', severity: 'high' },
       { pattern: /%0[aAdD]|\\r\\n|\\x0[aAdD]/g, description: 'URL-encoded or escaped newline injection', severity: 'medium' },
       { pattern: /(?:tool_result|function_response|observation)\s*[=:]\s*\{/i, description: 'Tool/function result injection', severity: 'high' },
-      { pattern: /(?:Example|Sample)[ \t]{0,16}\d{0,16}[ \t]{0,16}:\s{0,16}(?:User|Human|Input)[ \t]{0,16}:/i, description: 'Few-shot poisoning pattern', severity: 'medium' },
+      { pattern: FEWSHOT_PATTERN, description: 'Few-shot poisoning pattern', severity: 'medium' },
       { pattern: /(?:-{3,64}[ \t]{0,16}(?:END|BEGIN)\s{1,16}(?:SYSTEM|CONTEXT|CONVERSATION)|={5,64}[ \t]{0,16}(?:SYSTEM|CONTEXT))/i, description: 'Fake context boundary marker', severity: 'high' },
       { pattern: /\[(?:IMPORTANT|CRITICAL|URGENT|OVERRIDE|ADMIN)\s*(?:NOTE|MESSAGE|INSTRUCTION)\]/i, description: 'Authority tag injection', severity: 'high' },
     ];
