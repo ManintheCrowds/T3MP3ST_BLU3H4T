@@ -31,7 +31,7 @@ describe('cap mutants (TW r2-S4)', () => {
     const gate = new ScpBoardGate();
     const nodes = Array.from({ length: 2_001 }, (_, i) => ({ id: `n${i}`, kind: 'fact' as const, label: 'ok', origin: 'tool', taint: 'tainted' }));
     const view = { missionId: 'm', generatedAt: '2026-12-06T12:00:00.000Z', contentGate: 'configured', nodes, edges: [], anchors: [], intents: [] } as unknown as BoardView;
-    const read: BoardRead = { sink: 'llm_context', missionId: 'm', view };
+    const read: BoardRead = { sink: 'llm_context', missionId: 'm', reader: 'op', principal: { kind: 'human', id: 'op' }, view };
     expect((await gate.inspectRead(read)).action).toBe('reject');
   });
 
@@ -39,7 +39,7 @@ describe('cap mutants (TW r2-S4)', () => {
     const gate = new ScpBoardGate();
     const nodes = Array.from({ length: 100 }, (_, i) => ({ id: `n${i}`, kind: 'fact' as const, label: 'x'.repeat(6_000), origin: 'tool', taint: 'tainted' }));
     const view = { missionId: 'm', generatedAt: '2026-12-06T12:00:00.000Z', contentGate: 'configured', nodes, edges: [], anchors: [], intents: [] } as unknown as BoardView;
-    const read: BoardRead = { sink: 'llm_context', missionId: 'm', view };
+    const read: BoardRead = { sink: 'llm_context', missionId: 'm', reader: 'op', principal: { kind: 'human', id: 'op' }, view };
     const v = await gate.inspectRead(read);
     expect(v.action).toBe('reject');
     expect(v.action === 'reject' ? v.reason : '').toContain('view_over_budget');
