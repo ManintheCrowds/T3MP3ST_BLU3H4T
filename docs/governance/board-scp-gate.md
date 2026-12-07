@@ -244,7 +244,10 @@ variants ending in `.md`, `.txt`, `.html`, `.htm`, `.pdf` or `.rst`, in six carr
 seven path positions). A second block replays every case from
 both r6 reviews (`board-exfil-r6-corpus.ts`: TW 371, Auditor 90, re-hosted onto
 documentation ranges): **213 pass, 248 are `it.fails`** (open gaps, not
-passes). CI fails on any regression in either direction, which stops the
+passes). Of the 11 open benign cases, 9 are hard-blocked (the two-word CAPS
+documentation filenames) and 2 are altered (the JWT-header and `xxd` examples); each
+pins its failure mode, so a case that moves from altered to hard-blocked turns CI red
+even though an `it.fails` alone would not. CI fails on any regression in either direction, which stops the
 round-to-round swinging between false positives and recall. Hosts are
 documentation range only.
 

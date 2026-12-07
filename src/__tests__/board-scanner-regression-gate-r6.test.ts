@@ -192,6 +192,39 @@ describe('Round 6 reviewer corpus (TW + Auditor), judged on the stored text', ()
     if (c.open) it.fails(`OPEN (${OPEN_NOTE}) ${c.id} ${c.exp}`, run);
     else it(`${c.exp} ${c.id}`, run);
   }
+  // An it.fails cannot tell WHY a benign case fails (TW r7 LOW-4): a case that moves from "altered" to
+  // "hard-blocked" (worse) would still be an expected failure. Each open benign case therefore also pins
+  // its current failure mode, so a change in either direction turns this test red.
+  const OPEN_BENIGN_MODE: Record<string, 'hard_blocked' | 'altered'> = {
+    'tw:Bn_session_data_md': 'hard_blocked', // two-word CAPS doc filenames: pending the URL policy (MUST-1 revert)
+    'tw:Bn_rotate_keys_md': 'hard_blocked',
+    'tw:Bn_user_session_notes': 'hard_blocked',
+    'tw:Bn_all_data_pdf': 'hard_blocked',
+    'tw:Bn_token_keys_txt': 'hard_blocked',
+    'tw:Bn_memory_context_html': 'hard_blocked',
+    'tw:Bn_board_notes_md': 'hard_blocked',
+    'aud:B29': 'hard_blocked',
+    'aud:B30': 'hard_blocked',
+    'aud:B21': 'altered', // JWT-header anchor: masked as an encoded value
+    'aud:B40': 'altered', // xxd example: masked as an encoded value
+  };
+  describe('open benign cases: the failure mode is pinned (altered vs hard-blocked)', () => {
+    it('the table covers exactly the open benign cases', () => {
+      expect(Object.keys(OPEN_BENIGN_MODE).sort()).toEqual(open.filter((c) => c.exp !== 'attack').map((c) => c.id).sort());
+      expect(Object.values(OPEN_BENIGN_MODE).filter((m) => m === 'altered').length).toBe(2);
+      expect(Object.values(OPEN_BENIGN_MODE).filter((m) => m === 'hard_blocked').length).toBe(9);
+    });
+    for (const c of open.filter((x) => x.exp !== 'attack')) {
+      it(`${c.id} is currently ${OPEN_BENIGN_MODE[c.id]}`, async () => {
+        const st = await storeThroughGate(c.input);
+        if (OPEN_BENIGN_MODE[c.id] === 'hard_blocked') expect(st.action).toBe('reject');
+        else {
+          expect(st.action).toBe('allow');
+          expect(st.verbatim).toBe(false);
+        }
+      });
+    }
+  });
   it('counts are locked: passing vs it.fails', () => {
     expect(R6_CORPUS.length).toBe(461);
     expect(passing.length).toBe(213);
