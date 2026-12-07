@@ -41,6 +41,15 @@ export interface ScanOptions {
 }
 
 export const BOARD_SCANNER_ENGINE_ID = 'board-scanner';
+/**
+ * Reversal rules that are only ever a promise to rewrite: a hit means "maskSecrets should have
+ * redacted this run". The gate re-scans the text it is about to store; if one of these is still
+ * present and sanitising changes nothing, the masker did not do its job and the write fails closed
+ * instead of being stored verbatim under a "neutralised" label. Plain reversal rules (hashes,
+ * "ignore" prose, mixed scripts) are deliberately NOT in this set: they are allowed by contract.
+ */
+export const MASK_EXPECTED_RULES: ReadonlySet<string> = new Set(['markdown_encoded_value']);
+
 export const BOARD_SCANNER_POLICY_VERSION = 'board-scanner/2026-12-06.1';
 export const DEFAULT_SCANNER_MAX_CHARS = 65_536;
 

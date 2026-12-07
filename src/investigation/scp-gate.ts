@@ -7,7 +7,10 @@
  *   clean / hostile_ux       ALLOW (secrets masked)                  keep node
  *   reversal                 NEUTRALIZE: sanitize, re-inspect to a   keep node only if it re-inspects
  *                            fixed point; allow if it never reaches  below injection
- *                            injection
+ *                            injection. A mask-class rule that is still
+ *                            firing on text sanitising cannot change
+ *                            (the masker missed it) is a BLOCK, never a
+ *                            verbatim store.
  *   injection                BLOCK (quarantine hash + codes only)    drop node (and its edges)
  *   anything else            BLOCK                                   reject the read
  *   (error, timeout, budget exhausted, unknown or malformed tier,
@@ -26,6 +29,7 @@ import { createHmac, randomBytes } from 'node:crypto';
 import {
   BOARD_SCANNER_ENGINE_ID,
   BOARD_SCANNER_POLICY_VERSION,
+  MASK_EXPECTED_RULES,
   maskSecrets,
   sanitizeText,
   scanText,
@@ -372,6 +376,9 @@ export class ScpBoardGate implements BoardContentGate {
       const sanitized = sanitizeText(text);
       if (sanitized.trim() === '') throw new GateRejection('blocked', [...rules, 'sanitized_empty']);
       if (sanitized === text) {
+        // A rule that promises a rewrite (a mask-class rule) is still firing and nothing changed the
+        // text: the masker missed it. Never store it verbatim under a "neutralised" label.
+        if (result.rules.some((r) => MASK_EXPECTED_RULES.has(r))) throw new GateRejection('blocked', [...rules, 'reversal_not_neutralized']);
         await this.runJudge(text);
         return { text, neutralized: true, rules: [...rules] };
       }
