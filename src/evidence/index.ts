@@ -98,6 +98,7 @@ const PHASES: ReadonlySet<string> = new Set(Object.values(KillChainPhase));
 const TARGET_ID_RE = /^[A-Za-z0-9[][A-Za-z0-9._:/%[\]-]{0,254}$/;
 /** Operator ids: the same identity grammar the investigation board uses. */
 const OPERATOR_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
+const FINDING_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const MAX_EPOCH_MS = 8.64e15;
 
 const isEpochMs = (v: unknown): boolean => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 && v <= MAX_EPOCH_MS;
@@ -118,6 +119,7 @@ export function invalidFindingField(f: Partial<Finding>): string | undefined {
   }
   if (f.targetId !== undefined && !(typeof f.targetId === 'string' && TARGET_ID_RE.test(f.targetId))) return 'targetId';
   if (f.operatorId !== undefined && !(typeof f.operatorId === 'string' && OPERATOR_ID_RE.test(f.operatorId))) return 'operatorId';
+  if (f.id !== undefined && !(typeof f.id === 'string' && FINDING_ID_RE.test(f.id))) return 'id';
   for (const key of ['title', 'description', 'remediation'] as const) {
     if (f[key] !== undefined && typeof f[key] !== 'string') return key;
   }
