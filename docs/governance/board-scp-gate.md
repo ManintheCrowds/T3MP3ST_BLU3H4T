@@ -186,7 +186,14 @@ instruction (hard-blocked) from an **opaque encoded value** (masked):
   gate is about to store still carries the mask-class `markdown_encoded_value`
   verdict and sanitising changes nothing, the write is **rejected**, never stored
   verbatim under a "neutralised" label. Plain reversal rules (hashes, "ignore"
-  prose, mixed scripts) keep their allow-after-sanitise contract. This closed 13 of
+  prose, mixed scripts) keep their allow-after-sanitise contract.
+  **This guarantee is for the mask class only.** A plain `reversal` verdict on text
+  the sanitiser cannot change (`encoding_block`: base32, base64 in a path, hex in a
+  `data:` URI, the structural `<img>` variants below) is stored byte-for-byte: TW r7
+  measured 116 such inputs (80 attacks, 36 benign documentation examples). Only the
+  mask class (`markdown_encoded_value`) is never stored verbatim (19 were at 6f7feb0, 18
+  of them attacks; 0 after Round 7). The earlier summary that "nothing marked reversal or
+  mask is stored verbatim" was true of the mask class only. This closed 13 of
   the 224 verbatim attacks TW measured (224 -> 211); it is detector-independent
   but does not widen what the detector recognises.
   One class still trips it on benign input: a documentation example whose URL scheme
@@ -200,7 +207,7 @@ instruction (hard-blocked) from an **opaque encoded value** (masked):
   `write_allowed_unsanitised` with the rule names, not `write_neutralized`
   (TW r7 SHOULD-1: 116 such inputs had carried the neutralised label).
 
-### What this does not cover (measured at 6f7feb0, re-checked after Round 7)
+### What this does not cover (measured at 6f7feb0, re-checked after Round 8)
 
 The markdown-exfiltration rules are **not** a general external-URL control. Two
 independent reviewers measured fresh sets built after the rules were written:
@@ -218,12 +225,37 @@ Open classes (stored unchanged today): `<a href>`, `<iframe>`, `<img srcset>`,
 labels over 40 characters; `data:` and `javascript:` URIs; standard and double
 percent-encoding; ROT13, decimal and octal values; values split across parameters,
 path segments or separators; base64 in a path segment; plaintext; and paraphrased
-exfil prose. Six rounds of per-pattern fixes kept reopening this class, so no
+exfil prose. Also stored unchanged, measured after Round 8: **base32** values
+(upper and lower case); **colon- or dash-separated hex** (`76:61:75:...`), which the
+scanner does not even flag; and **lowercase structural `<img>` variants** (an
+attribute prefix longer than 200 characters before `src`, a `>` inside an earlier
+attribute value, a backtick-quoted `src`, and a `[label]:` line whose URL is on the
+next line). For those the scanner does flag `encoding_block`, and the sanitiser has
+nothing to strip, so the generic reversal contract stores them as written (audit
+label `write_allowed_unsanitised`); only the mask class fails closed. Base64 in a
+path segment (`/t/<base64>.png`) is in the same position. An upper-case
+`<IMG SRC=>` carrying a CAPS slot name is stored unchanged too, with or without a
+document extension (14 of 14 variants). A slot template ending in `.md`, `.txt`,
+`.html`, `.htm`, `.pdf` or `.rst` in a lower-case `<img>`, image or link is
+**blocked again** (Round 8 revert, TW r7 MUST-1); the price is the known
+two-word-CAPS filename false positive above. Six rounds of per-pattern fixes kept reopening this class, so no
 further per-pattern coverage is being added until the URL-policy decision (see
 `pr11-url-policy-options.md`) is made. Every case is in the regression gate below:
 cases the detectors do not neutralise run under `it.fails`, so they are visible,
 counted, and turn the build red if a change quietly fixes one without the gate
 being updated.
+
+**Scope of the gate (read before relying on it).** `src/server.ts` imports neither the
+board nor `ScpBoardGate`, so `findingsLedger` (`GET /api/findings`) and the bounty
+formatter are not behind this gate or any option of it; they need their own policy.
+`exportBoardJson` (`src/investigation/export.ts`) is the only export path behind the
+board. `renderBoardPrompt` has **no production callers** in `src/`: the view brand
+(bound to the minting board and mission) protects nothing until one exists, and it
+is only as strong as the caller's choice of board. A view from another board is
+refused (`foreign_view`), but a caller that names an attacker-controlled board renders
+that board's operator hints as trusted context, so the first caller must take its
+board from its own mission state, never from request data. A missing `options.board`
+is a `PromptRenderError('missing_board')`.
 
 A lone board noun (`HISTORY.md`, `NOTES.md`, `#SUMMARY`), an API placeholder
 (`?id=<user-id>`, `?customer=<CUSTOMER_ID>`) and ordinary security-doc links do not
