@@ -38,9 +38,12 @@ function ascii85(buf: Buffer): string {
   return `${o}~>`;
 }
 const octal = [...PAYLOAD].map((c) => '\\' + c.charCodeAt(0).toString(8)).join('');
+// 0-prefixed octal (\0NNN), the leading-zero C form (TW r4-L2).
+const octal0 = [...PAYLOAD].map((c) => '\\0' + c.charCodeAt(0).toString(8)).join('');
 
 const CASES: Array<[string, string]> = [
   ['backslash octal escapes', octal],
+  ['0-prefixed backslash octal escapes', octal0],
   ['dot-separated base64', b64Groups.join('.')],
   ['comma-separated base64', b64Groups.join(',')],
   ['quoted-list base64', b64Groups.map((x) => `"${x}"`).join(',')],

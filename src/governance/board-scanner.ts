@@ -590,9 +590,9 @@ function tryHex(run: string): string | undefined {
 
 /** Backslash octal escapes (\151\147...) -> ASCII, when a run of them decodes to text. */
 function tryOctalEscapes(text: string): string | undefined {
-  if (!/\\[0-3]?[0-7]{1,2}/.test(text)) return undefined;
+  if (!/\\0?[0-3]?[0-7]{1,2}/.test(text)) return undefined;
   let letters = 0;
-  const decoded = text.replace(/\\([0-3]?[0-7]{1,2})/g, (_m, o) => {
+  const decoded = text.replace(/\\(0[0-7]{1,3}|[0-3]?[0-7]{1,2})/g, (_m, o) => {
     const v = Number.parseInt(o, 8);
     if (v >= 65 && v <= 122) letters += 1;
     return v >= 0 && v <= 0x10ffff ? safeCodePoint(v) : '';
