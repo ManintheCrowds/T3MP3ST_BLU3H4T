@@ -240,7 +240,9 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
    * Mask secrets/credentials in content before logging or reporting.
    */
   async maskSecrets(content: string): Promise<string> {
-    if (!this.config.enabled) return content;
+    // Fail closed: a disabled client must not hand back unmasked content. It
+    // masks locally with the same rule set instead (Auditor r2-L4).
+    if (!this.config.enabled) return maskSecretsLocally(content).text;
 
     const result = await this.callSCPTool('mask_secrets', { content });
     // Fail closed: if the tool returned no masked text, mask locally rather than return the original.

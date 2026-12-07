@@ -51,3 +51,22 @@ describe('the board-scanner second opinion is live in the client (C3)', () => {
     expect(r.action).toBe('blocked');
   });
 });
+
+describe('maskSecrets fails closed on a disabled client (Auditor r2-L4)', () => {
+  it('masks locally rather than returning unmasked content when disabled', async () => {
+    const c = new SCPClient({ enabled: false });
+    const secret = 'token: ' + 'sk-' + 'live_' + 'A'.repeat(24);
+    const masked = await c.maskSecrets(secret);
+    expect(masked).not.toContain('A'.repeat(24));
+    expect(masked).toContain('[REDACTED');
+  });
+
+  it('a client disabled at runtime also masks locally', async () => {
+    const c = new SCPClient({ enabled: true });
+    c.disable();
+    const key = 'AKIA' + 'ABCDEFGHIJKLMNOP';
+    const masked = await c.maskSecrets(key);
+    expect(masked).not.toContain(key);
+    expect(masked).toContain('[REDACTED');
+  });
+});
