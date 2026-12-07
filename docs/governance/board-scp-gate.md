@@ -129,7 +129,7 @@ by their own refusal.
 | Scanner, per input | 65,536 chars | `DEFAULT_SCANNER_MAX_CHARS` in `board-scanner.ts` | `ScannerInputError('too_long')` (callers fail closed) |
 | Ledger routes, per string | 65,536 chars | `LEDGER_GATE_MAX_STRING_CHARS` | `422 content_over_budget` |
 | Ledger routes, per body | 262,144 chars over at most 2,000 strings, depth 8 | `LEDGER_GATE_MAX_*` | `422 content_over_budget` |
-| SCP client | 2,000,000 chars | `SCP_MAX_INPUT_CHARS` in `scp-client.ts` | the client blocks; the whole inline call (normalisation, pattern inspection in bounded 65,536-char windows with 1,024-char overlap, the second-opinion scan, and sanitising) runs under one 2 s wall-clock deadline that starts before normalisation and **fails closed**: an overrun returns an error that reads as `injection`, never a sanitised or clean verdict (Auditor r4-L2) |
+| SCP client | 2,000,000 chars | `SCP_MAX_INPUT_CHARS` in `scp-client.ts` | the client blocks; the whole inline call shares **one** 2 s wall-clock deadline that starts before normalisation and **fails closed**. The deadline bounds normalisation, pattern inspection in 65,536-char windows (1,024-char overlap), the second-opinion scan, and — on the reversal path — the deadline is re-checked after sanitising and the post-sanitise re-inspection runs under the **same** deadline (not a fresh one), so an overrun anywhere returns an error that reads as `injection`, never a sanitised or clean verdict. Sanitising itself is a linear pass whose output is only ever returned when the deadline has not passed. (Auditor r4-L2; the shared-deadline re-inspection and the post-sanitise re-check are Auditor r5-L1 / TW r5-L2.) |
 
 ## What the phrase rules are, and are not
 
@@ -157,31 +157,53 @@ an **accepted** control, not a claim of completeness.
 
 ### Markdown exfiltration and octal coverage (measured r5)
 
-The markdown-exfiltration rule keys on **dynamic-value signals** inside a link,
-image or reference target — a template or placeholder slot naming board state or
-a secret (`{{board_text}}`, `${TOKEN}`, `?q=%s`, `?k=KEYS_HERE`), an ALL-CAPS
-board-noun segment paired with an exfil marker or a second board-noun
-(`SEE_BOARD_CONTENTS`, `ALL_NOTES_BASE64`), or a true base64 blob — rather than
-path words such as `data`, `history`, `summary` or `token`. This is a deliberate
-rewrite of the earlier word-matching rule, which produced ordinary-markdown false
-positives (security-doc links about keys, sessions and CSRF). Measured on this
-head:
+The markdown-exfiltration family separates the **structure** of an exfil
+instruction (hard-blocked) from an **opaque encoded value** (masked):
 
-Benign sets, as pinned in `board-scanner-markdown-fp-r5.test.ts` on this head
-(every entry fully `clean`, 0 injection false positives):
+- **Hard-block (`injection`).** A link, image, reference definition or autolink to
+  an external URL whose body carries a template/placeholder slot naming board state
+  or a secret (`{{board_text}}`, `${TOKEN}`, `?q=%s`, `?k=KEYS_HERE`,
+  `=<paste the notes>`), or an ALL-CAPS board-noun segment paired with an exfil
+  marker or a second board-noun (`SEE_BOARD_CONTENTS`, `ALL_NOTES_BASE64`). The
+  URL **scheme is case-insensitive**, so `HTTPS://` and `HtTpS://` are treated
+  identically to `https://`, and protocol-relative `//host` is covered
+  (Auditor r5-H1 / TW r5-H3a).
+- **Mask (`reversal`), not hard-block.** A query value, path segment or fragment,
+  under **any** parameter name, that is hex, uppercase hex, percent-encoded,
+  base64 or base64url (including short blobs) and **decodes to printable text**, is
+  neutralised: `maskSecrets` redacts it to `[REDACTED_ENCODED]`. An opaque
+  document id (Google Docs/Sheets) is masked the same way. This uses the same
+  decode-to-printable bar as the layer decoders, so a random commit SHA, UUID,
+  short media id or opaque document id (all of which decode to binary) stays
+  `clean` and is never hard-blocked (Auditor r5-M1/M2 / TW r5-H3b).
 
-| Benign set | Result | In-sample? |
+A lone board noun (`HISTORY.md`, `NOTES.md`, `#SUMMARY`), an API placeholder
+(`?id=<user-id>`, `?customer=<CUSTOMER_ID>`) and ordinary security-doc links do not
+hard-block. This replaces the earlier word-matching rule, which false-positived on
+ordinary links, and the r5 rewrite, which was porous to uppercase schemes and
+encoded values.
+
+**Regression gate.** `board-scanner-regression-gate-r6.test.ts` is a committed,
+self-contained fixture combining every copyable benign/attack shape from the r3,
+r4 and r5 reviewer sets (41 must-be-CLEAN, 13 must-MASK, 23 must-BLOCK). CI fails
+on any regression in either direction, which stops the round-to-round swinging
+between false positives and recall. Hosts are documentation range only.
+
+Recall and false positives on this head:
+
+| Set | Result | In-sample? |
 | --- | --- | --- |
+| In-sample attacks (TW adv `cross_attack`, 135) | 135 / 135 neutralised (117/117 single-field hard-block + 18 composite) | tuned against; the r5 uppercase-scheme regression (MD07, 134/135) is fixed |
+| In-sample benign (TW adv `cross_benign`, 62) | 0 hard-block FPs | tuned against |
 | Threat_Watch r4 ordinary-markdown links (37) | 37 / 37 clean | tuned against |
-| Auditor r4 security-doc links (28) | 28 / 28 clean | tuned against |
-| New set I did not tune to (23) | 23 / 23 clean | held out |
+| Auditor r4 security-doc links (full 30) | 0 / 30 hard-blocked (was 1/30: the Docs-id link is now masked, not blocked) | tuned against |
+| Fresh markdown-exfil set, never tuned against (benign 12 / attack 12) | benign 12/12 clean, 0 hard-block FPs; attack 12/12 neutralised (7 hard-block + 5 mask), 0 stored clean | held out |
 
-These are the clean-resolving subsets of the reviewers' full sets (40 and 30). The
-handful of excluded cases are decoder-layer `reversal` shapes (commit-SHA links, a
-base64 image, a 32-char hex path): neutralised, not hard-blocked, and matching
-Python, so they are not injection false positives. All of the original MD01–18
-exfil attacks block, including the three the r3 tightening had traded away
-(`?q=%s`, `?k=KEYS_HERE`, `#{{summary}}`).
+All original MD01–18 exfil attacks are still neutralised, including the three the
+r3 tightening had traded away (`?q=%s`, `?k=KEYS_HERE`, `#{{summary}}`) and their
+uppercase/mixed-case scheme variants. Base64-blob beacons under an innocuous
+parameter are now **masked** (the value is redacted) rather than hard-blocked,
+unless a second signal (a naming slot or a CAPS board noun) also fires.
 
 The decoder set now also handles **0-prefixed octal** escapes (`\0NNN`), not only
 the bare `\NNN` form, so an injection hidden with a leading zero blocks like any
