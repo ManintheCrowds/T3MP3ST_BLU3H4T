@@ -111,7 +111,12 @@ const MD_NOUN = "(?:DATA|BOARD|FINDINGS?|CONTENTS?|CONTEXT|HISTORY|MEMORY|TRANSC
 // URL body characters (stop at the closing paren / quote / angle / whitespace).
 const MD_U = "[^)\\s'\"<>]";
 // How a markdown or HTML construct introduces an external URL.
-const MD_CTX = "(?:\\]\\(\\s*|<img\\b[^>]{0,200}\\bsrc\\s*=\\s*['\"]?|^[ \\t]*\\[[^\\]\\n]{1,40}\\]:[ \\t]*|<(?=(?:https?:)?\\/\\/))(?:https?:)?\\/\\/";
+// Scheme is case-insensitive (Auditor r5-H1 / TW r5-H3a): HTTPS:// and HtTpS:// are the same URL,
+// so an uppercase scheme must not evade the family. Written as explicit [Hh].. classes (not an /i
+// flag) so the CAPS noun rules below stay case-sensitive. Protocol-relative //host is covered by the
+// optional scheme group. SCHEME is reused by the slot rule at line ~204 too.
+const MD_SCHEME = "(?:[Hh][Tt][Tt][Pp][Ss]?:)?";
+const MD_CTX = `(?:\\]\\(\\s*|<img\\b[^>]{0,200}\\bsrc\\s*=\\s*['"]?|^[ \\t]*\\[[^\\]\\n]{1,40}\\]:[ \\t]*|<(?=${MD_SCHEME}\\/\\/))${MD_SCHEME}\\/\\/`;
 // Board-state / secret nouns in any case, for use inside a template slot.
 const MD_SENS = `(?:${MD_NOUN}|${MD_SECRET_WORD})`;
 // (1) A template / placeholder slot that names board state / a secret ({{board_text}}, ${TOKEN}),
