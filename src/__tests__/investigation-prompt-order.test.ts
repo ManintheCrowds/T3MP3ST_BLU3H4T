@@ -1,32 +1,30 @@
-/** Mutants R3 and R9: operator text is rendered first, and an unlabelled node is never trusted. */
+/**
+ * Mutant R3: operator text is rendered first. (R9, "an unlabelled node is never trusted", needs a
+ * view shape a real board cannot emit and lives in investigation-prompt-shaped-views.test.ts.)
+ * Round 7: the view comes out of a real board.read(), because the brand is private to that path.
+ */
 import { describe, expect, it } from 'vitest';
-import type { BoardView } from '../investigation/content-gate.js';
-import { brandBoardView } from '../investigation/view-brand.js';
-import { renderBoardPrompt } from '../investigation/prompt.js';
+import { realView } from './helpers/board-views.js';
 
-function records(prompt: ReturnType<typeof renderBoardPrompt>): Array<Record<string, unknown>> {
-  return prompt.messages[1].content.split('\n').slice(1, -1).map((line) => JSON.parse(line));
-}
+const OPERATOR = new Set(['goal', 'hint']);
 
-const view = (nodes: Array<Record<string, unknown>>): BoardView => brandBoardView(({ missionId: 'mission-1', generatedAt: '2026-12-06T12:00:00.000Z', contentGate: 'configured', nodes, edges: [], anchors: [], intents: [] }) as unknown as BoardView);
-
-describe('prompt ordering and defaults', () => {
-  it('R3 / GP06: operator goals and hints render before worker nodes, whatever the creation order', () => {
-    const nodes = [
-      { id: 'f1', kind: 'fact', label: 'worker fact 1', origin: 'tool', taint: 'tainted' },
-      { id: 'i1', kind: 'intent', label: 'worker intent', origin: 'llm_worker', taint: 'tainted' },
-      { id: 'h1', kind: 'hint', label: 'operator hint', origin: 'operator_human', taint: 'trusted' },
-      { id: 'f2', kind: 'fact', label: 'worker fact 2', origin: 'tool', taint: 'tainted' },
-      { id: 'g1', kind: 'goal', label: 'operator goal', origin: 'operator_human', taint: 'trusted' },
-    ];
-    const kinds = records(renderBoardPrompt(view(nodes), { instructions: 'Review the board.' })).map((r) => r.kind);
-    expect(kinds).toEqual(['hint', 'goal', 'fact', 'intent', 'fact']); // operator nodes first, each group in creation order
-  });
-
-  it('R9 / PV: a node with no taint label renders as tainted, and one with no origin as unlabelled', () => {
-    const [rec] = records(renderBoardPrompt(view([{ id: 'f1', kind: 'fact', label: 'no labels at all' }]), { instructions: 'Review the board.' }));
-    expect(rec.taint).toBe('tainted');
-    expect(rec.origin).toBe('unlabelled');
-    expect(rec.trust).toBe('untrusted_data');
+describe('prompt ordering', () => {
+  it('R3 / GP06: operator goals and hints render before worker nodes, whatever the creation order', async () => {
+    const f = await realView([
+      { kind: 'fact', label: 'worker fact 1' },
+      { kind: 'intent', label: 'worker intent' },
+      { kind: 'hint', label: 'operator hint' },
+      { kind: 'fact', label: 'worker fact 2' },
+      { kind: 'goal', label: 'operator goal' },
+    ]);
+    const created = f.view.nodes.map((n) => n.kind);
+    // The fixture really interleaves them: an operator node is created after a worker node.
+    expect(created.findIndex((k) => !OPERATOR.has(k))).toBeLessThan(created.lastIndexOf('goal'));
+    const rendered = f.render({ instructions: 'Review the board.' }).messages[1].content.split('\n').slice(1, -1).map((l) => JSON.parse(l) as { kind: string; text: string });
+    const expected = [...f.view.nodes.filter((n) => OPERATOR.has(n.kind)), ...f.view.nodes.filter((n) => !OPERATOR.has(n.kind))].map((n) => n.label);
+    expect(rendered.map((r) => r.text)).toEqual(expected); // operator nodes first, each group in creation order
+    const firstWorker = rendered.findIndex((r) => !OPERATOR.has(r.kind));
+    expect(rendered.slice(0, firstWorker).every((r) => OPERATOR.has(r.kind))).toBe(true);
+    expect(rendered.slice(firstWorker).every((r) => !OPERATOR.has(r.kind))).toBe(true);
   });
 });

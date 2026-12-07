@@ -30,7 +30,6 @@ import {
   type IntentState,
   type ReasonLockState,
 } from './content-gate.js';
-import { brandBoardView } from './view-brand.js';
 import { BOARD_EVENT_VERSION, type BoardEvent, type BoardEventBody, type PrincipalRef } from './events.js';
 import { exportBoard, type BoardExportFormat } from './export.js';
 import { ContentGateFailure, DEFAULT_CONTENT_GATE_TIMEOUT_MS, callGate, checkReadVerdictShape, checkReadView, checkWriteVerdict, deepFreeze } from './gate-call.js';
@@ -240,6 +239,33 @@ const ref = (principal: Principal): PrincipalRef => ({ kind: principal.kind, id:
 const refKey = (principal: PrincipalRef): string => `${principal.kind}:${principal.id}`;
 const sameRef = (a: PrincipalRef | undefined, b: PrincipalRef): boolean => !!a && a.kind === b.kind && a.id === b.id;
 const worst = (...taints: (NodeTaint | undefined)[]): NodeTaint => (taints.every((t) => t === 'trusted') ? 'trusted' : 'tainted');
+
+// ---------------------------------------------------------------------------
+// View provenance brand (Auditor r3-L5; bound to board and mission in Round 7)
+// ---------------------------------------------------------------------------
+// `renderBoardPrompt` renders operator-origin nodes as trusted context, so it only renders a view
+// that came out of THIS board's read(). Membership is tracked here, in a module-private WeakMap
+// keyed on object identity, and the brand records which board minted it and for which mission. The
+// minting function below is not exported, so no other module can brand a view; the only export is
+// the read-only check. A view minted by another board (even one with the same mission id), or one
+// whose mission differs, is not accepted (Auditor r6 NIT2 / TW r6 N-1). The WeakRef lets a branded
+// view and its board be collected independently.
+const VIEW_BRANDS = new WeakMap<object, { board: WeakRef<object>; missionId: string }>();
+
+function brandView<T extends BoardView>(board: InvestigationBoard, view: T): T {
+  VIEW_BRANDS.set(view, { board: new WeakRef(board), missionId: board.missionId });
+  return view;
+}
+
+/** 'ok' only for the exact view object `board.read()` returned, for this board and its mission. */
+export function viewBrandStatus(view: unknown, board: InvestigationBoard): 'ok' | 'foreign' | 'unbranded' {
+  if (typeof view !== 'object' || view === null) return 'unbranded';
+  const brand = VIEW_BRANDS.get(view);
+  if (!brand) return 'unbranded';
+  const sameBoard = brand.board.deref() === board;
+  const sameMission = brand.missionId === board.missionId && (view as { missionId?: unknown }).missionId === board.missionId;
+  return sameBoard && sameMission ? 'ok' : 'foreign';
+}
 
 export class InvestigationBoard {
   readonly missionId: string;
@@ -743,7 +769,7 @@ export class InvestigationBoard {
     const view = this.#budgeted(this.#snapshot());
     const cacheKey = this.#verdictCacheKey(by, view);
     const cached = cacheKey ? this.#verdictCache.get(cacheKey) : undefined;
-    if (cached) return brandBoardView(deepFreeze({ ...structuredClone(cached), generatedAt: view.generatedAt }));
+    if (cached) return brandView(this, deepFreeze({ ...structuredClone(cached), generatedAt: view.generatedAt }));
     // The gate gets its own copy; its verdict is checked against `view`.
     const offered = structuredClone(view);
     const verdict = await this.#gated(async () => {
@@ -757,7 +783,7 @@ export class InvestigationBoard {
       if (this.#verdictCache.size >= VERDICT_CACHE_SIZE) this.#verdictCache.delete(this.#verdictCache.keys().next().value as string);
       this.#verdictCache.set(cacheKey, verdict.view);
     }
-    return brandBoardView(verdict.view);
+    return brandView(this, verdict.view);
   }
 
   /** Exports the graph as `by` may see it. Goes through read(), so the content gate applies. */

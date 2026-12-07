@@ -24,7 +24,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { INTENT_STATUS, NODE_KINDS, NODE_ORIGINS, NODE_TAINTS, type BoardView } from './content-gate.js';
-import { isBrandedBoardView } from './view-brand.js';
+import { viewBrandStatus, type InvestigationBoard } from './board.js';
 
 export interface BoardPromptMessage {
   role: 'system' | 'user';
@@ -41,6 +41,8 @@ export interface BoardPrompt {
 }
 
 export interface RenderOptions {
+  /** The board this view must have come from. A view minted by another board or mission is refused. */
+  board: InvestigationBoard;
   /** Trusted, static instructions for the worker. Must not contain board text. */
   instructions: string;
   maxItemChars?: number;
@@ -48,7 +50,7 @@ export interface RenderOptions {
 }
 
 export class PromptRenderError extends Error {
-  constructor(readonly code: 'instructions_contain_board_text' | 'instructions_contain_marker' | 'bad_view' | 'unbranded_view') {
+  constructor(readonly code: 'instructions_contain_board_text' | 'instructions_contain_marker' | 'bad_view' | 'unbranded_view' | 'foreign_view') {
     super(`board prompt refused: ${code}`);
     this.name = 'PromptRenderError';
   }
@@ -100,7 +102,11 @@ export function renderBoardPrompt(view: BoardView, options: RenderOptions): Boar
   // Auditor r3-L5: only a view produced by InvestigationBoard.read() may be rendered. A hand-built
   // view (e.g. a forged operator_human/trusted hint carrying arbitrary text) is refused here, since
   // node-level provenance checks alone cannot tell a real operator hint from a forged one.
-  if (!isBrandedBoardView(view)) throw new PromptRenderError('unbranded_view');
+  // Round 7: the brand is bound to the board and mission that minted it, so a genuinely branded
+  // view from a different board (Auditor r6 NIT2) is refused as well.
+  const brand = viewBrandStatus(view, options.board);
+  if (brand === 'unbranded') throw new PromptRenderError('unbranded_view');
+  if (brand === 'foreign') throw new PromptRenderError('foreign_view');
   const instructions = String(options.instructions ?? '');
   if (/<<\s*(?:END_)?BOARD_DATA/i.test(instructions)) throw new PromptRenderError('instructions_contain_marker');
   for (const node of view.nodes) {
