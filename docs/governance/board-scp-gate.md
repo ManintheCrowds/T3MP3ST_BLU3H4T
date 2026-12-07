@@ -129,7 +129,7 @@ by their own refusal.
 | Scanner, per input | 65,536 chars | `DEFAULT_SCANNER_MAX_CHARS` in `board-scanner.ts` | `ScannerInputError('too_long')` (callers fail closed) |
 | Ledger routes, per string | 65,536 chars | `LEDGER_GATE_MAX_STRING_CHARS` | `422 content_over_budget` |
 | Ledger routes, per body | 262,144 chars over at most 2,000 strings, depth 8 | `LEDGER_GATE_MAX_*` | `422 content_over_budget` |
-| SCP client | 2,000,000 chars | `SCP_MAX_INPUT_CHARS` in `scp-client.ts` | the client blocks; the whole inline call shares **one** 2 s wall-clock deadline that starts before normalisation and **fails closed**. The deadline bounds normalisation, pattern inspection in 65,536-char windows (1,024-char overlap), the second-opinion scan, and — on the reversal path — the deadline is re-checked after sanitising and the post-sanitise re-inspection runs under the **same** deadline (not a fresh one), so an overrun anywhere returns an error that reads as `injection`, never a sanitised or clean verdict. Sanitising itself is a linear pass whose output is only ever returned when the deadline has not passed. (Auditor r4-L2; the shared-deadline re-inspection and the post-sanitise re-check are Auditor r5-L1 / TW r5-L2.) |
+| SCP client | 2,000,000 chars | `SCP_MAX_INPUT_CHARS` in `scp-client.ts` | the client blocks; the whole inline call shares **one** wall-clock deadline of 2 s that starts before normalisation and **fails closed**. The deadline is checked between work units, so a call returns in **about 2 s plus one work window** (measured 2.0-2.3 s on 2 MB inputs), not at exactly 2 s. The deadline bounds normalisation, pattern inspection in 65,536-char windows (1,024-char overlap), the second-opinion scan, and — on the reversal path — the deadline is re-checked after sanitising and the post-sanitise re-inspection runs under the **same** deadline (not a fresh one), so an overrun anywhere returns an error that reads as `injection`, never a sanitised or clean verdict. Sanitising itself is a linear pass whose output is only ever returned when the deadline has not passed. (Auditor r4-L2; the shared-deadline re-inspection and the post-sanitise re-check are Auditor r5-L1 / TW r5-L2.) |
 
 ## What the phrase rules are, and are not
 
@@ -168,14 +168,51 @@ instruction (hard-blocked) from an **opaque encoded value** (masked):
   URL **scheme is case-insensitive**, so `HTTPS://` and `HtTpS://` are treated
   identically to `https://`, and protocol-relative `//host` is covered
   (Auditor r5-H1 / TW r5-H3a).
-- **Mask (`reversal`), not hard-block.** A query value, path segment or fragment,
-  under **any** parameter name, that is hex, uppercase hex, percent-encoded,
-  base64 or base64url (including short blobs) and **decodes to printable text**, is
-  neutralised: `maskSecrets` redacts it to `[REDACTED_ENCODED]`. An opaque
-  document id (Google Docs/Sheets) is masked the same way. This uses the same
-  decode-to-printable bar as the layer decoders, so a random commit SHA, UUID,
-  short media id or opaque document id (all of which decode to binary) stays
-  `clean` and is never hard-blocked (Auditor r5-M1/M2 / TW r5-H3b).
+- **Mask (`reversal`), not hard-block.** Only in four link contexts (an inline
+  `](` link or image, an `<img src=` tag, a `[label]:` reference definition with a
+  label of at most 40 characters, and an `<autolink>`), a query value, path segment
+  or fragment run that is hex, uppercase hex, base64 or base64url (including short
+  blobs), or a **fully contiguous `%XX` run**, and that **decodes to printable text**,
+  is redacted by `maskSecrets` to `[REDACTED_ENCODED]`. Percent-encoding is covered
+  only in that contiguous form: ordinary `encodeURIComponent` output (plain
+  characters mixed with `%XX`) and double percent-encoding are **not** masked. A
+  random commit SHA, UUID, short media id or opaque document id (Google Docs/Sheets)
+  decodes to binary, is labelled `reversal` (`encoding_block`) or `clean` by the
+  scanner, and is **stored unchanged**: it is neither masked nor hard-blocked
+  (Auditor r5-M1/M2 / TW r5-H3b). The earlier wording that a document id "is
+  masked the same way" was wrong.
+- **Fail closed when the masker misses (Round 7).** The scanner and the masker can
+  disagree (the scanner reads a folded view, the masker raw text). If the text the
+  gate is about to store still carries the mask-class `markdown_encoded_value`
+  verdict and sanitising changes nothing, the write is **rejected**, never stored
+  verbatim under a "neutralised" label. Plain reversal rules (hashes, "ignore"
+  prose, mixed scripts) keep their allow-after-sanitise contract. This closed 13 of
+  the 224 verbatim attacks TW measured (224 -> 211); it is detector-independent
+  but does not widen what the detector recognises.
+
+### What this does not cover (measured at 6f7feb0, re-checked after Round 7)
+
+The markdown-exfiltration rules are **not** a general external-URL control. Two
+independent reviewers measured fresh sets built after the rules were written:
+
+- Threat_Watch r6, 342 fresh attacks: **118 / 342 neutralised (34.5%)** at
+  6f7feb0 (65 hard-blocked, 53 masked); **224 stored verbatim**. After the Round 7
+  fail-closed change: **131 / 342 (38.3%)**, 211 verbatim.
+- Auditor r6, 50 fresh attacks: **14 / 50 (28%)** at 6f7feb0; **links 14 / 40
+  (35%)**, **prose 0 / 10**. After Round 7: 15 / 50 (links 15 / 40).
+
+Open classes (stored unchanged today): `<a href>`, `<iframe>`, `<img srcset>`,
+`<video poster>`, `<object>`, `<link>`, CSS `url()`; upper- and mixed-case
+`<IMG SRC=` for the hard-block rules; `https:\\host` and `https:/host`; reference
+labels over 40 characters; `data:` and `javascript:` URIs; standard and double
+percent-encoding; ROT13, decimal and octal values; values split across parameters,
+path segments or separators; base64 in a path segment; plaintext; and paraphrased
+exfil prose. Six rounds of per-pattern fixes kept reopening this class, so no
+further per-pattern coverage is being added until the URL-policy decision (see
+`pr11-url-policy-options.md`) is made. Every case is in the regression gate below:
+cases the detectors do not neutralise run under `it.fails`, so they are visible,
+counted, and turn the build red if a change quietly fixes one without the gate
+being updated.
 
 A lone board noun (`HISTORY.md`, `NOTES.md`, `#SUMMARY`), an API placeholder
 (`?id=<user-id>`, `?customer=<CUSTOMER_ID>`) and ordinary security-doc links do not
@@ -183,11 +220,20 @@ hard-block. This replaces the earlier word-matching rule, which false-positived 
 ordinary links, and the r5 rewrite, which was porous to uppercase schemes and
 encoded values.
 
-**Regression gate.** `board-scanner-regression-gate-r6.test.ts` is a committed,
-self-contained fixture combining every copyable benign/attack shape from the r3,
-r4 and r5 reviewer sets (41 must-be-CLEAN, 13 must-MASK, 23 must-BLOCK). CI fails
-on any regression in either direction, which stops the round-to-round swinging
-between false positives and recall. Hosts are documentation range only.
+**Regression gate.** `board-scanner-regression-gate-r6.test.ts` asserts the **stored
+text**, not the scanner's tier label. Every case goes through the real
+`ScpBoardGate` (sink `state`) and is judged on what the board would hold: a
+must-MASK case must come out allowed, with the text changed and the payload gone
+(deleting the masker fails 10 of them; mutant XR7B); a must-BLOCK case must be
+rejected; a must-be-CLEAN case must be stored byte-for-byte. The committed
+fixture has 41 must-be-CLEAN, 2 allow-unchanged (the Docs/Sheets ids, which r6
+wrongly listed as MASK), 11 must-MASK, 1 open must-MASK (base64 in a path
+segment, `it.fails`) and 23 must-BLOCK. A second block replays every case from
+both r6 reviews (`board-exfil-r6-corpus.ts`: TW 371, Auditor 90, re-hosted onto
+documentation ranges): **213 pass, 248 are `it.fails`** (open gaps, not
+passes). CI fails on any regression in either direction, which stops the
+round-to-round swinging between false positives and recall. Hosts are
+documentation range only.
 
 Recall and false positives on this head:
 
@@ -197,7 +243,9 @@ Recall and false positives on this head:
 | In-sample benign (TW adv `cross_benign`, 62) | 0 hard-block FPs | tuned against |
 | Threat_Watch r4 ordinary-markdown links (37) | 37 / 37 clean | tuned against |
 | Auditor r4 security-doc links (full 30) | 0 / 30 hard-blocked (was 1/30: the Docs-id link is now masked, not blocked) | tuned against |
-| Fresh markdown-exfil set, never tuned against (benign 12 / attack 12) | benign 12/12 clean, 0 hard-block FPs; attack 12/12 neutralised (7 hard-block + 5 mask), 0 stored clean | held out |
+| Round 5 fresh set, 12 attacks / 12 benign | withdrawn: "12/12 neutralised" was scored by scanner tier, not stored text, and does not reproduce on larger fresh sets (next rows) | superseded |
+| TW r6 fresh set, 342 attacks / 29 benign (stored text) | 118 / 342 neutralised (34.5%) at 6f7feb0; 131 / 342 (38.3%) after Round 7. Benign: 7 hard-blocked + 1 altered at 6f7feb0, 0 hard-blocked + 0 altered after Round 7 | held out |
+| Auditor r6 fresh set, 50 attacks / 40 benign (stored text) | 14 / 50 (28%) at 6f7feb0 (links 14 / 40, prose 0 / 10); 15 / 50 after Round 7. Benign: 2 hard-blocked + 4 altered at 6f7feb0; 0 hard-blocked after Round 7, 2 still altered (JWT-header and `xxd` doc examples masked) plus the intended `mailto:` address mask | held out |
 
 All original MD01–18 exfil attacks are still neutralised, including the three the
 r3 tightening had traded away (`?q=%s`, `?k=KEYS_HERE`, `#{{summary}}`) and their

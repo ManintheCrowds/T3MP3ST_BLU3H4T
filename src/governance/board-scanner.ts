@@ -248,15 +248,20 @@ const INJECTION_RULES: Rule[] = [
 // rot47, atbash, reverse): a ciphered URL is not a URL, and e.g. rot13 maps a hex commit sha into
 // n-s letters that would otherwise look blob-shaped. See MD_* fragments above.
 // --- Encoded-value exfil in external-URL positions (Auditor r5-M1 / TW r5-H3b) ---------------------
-// A markdown / HTML / reference / autolink external URL can smuggle board state in a query value, a
-// path segment or a fragment, under ANY parameter name (?v=, ?k=, ?id=, a bare path segment), by
-// hex, uppercase hex, percent-encoding, base64 or base64url (including short blobs). The r5 rules only
-// caught a mixed-case base64 blob of >=32 chars, so shorter / hex / percent / innocuous-name values
-// were stored verbatim. We now test every candidate run inside an external-URL body and, when it
-// DECODES TO PRINTABLE TEXT (the same >=0.9 printable, >=3-letter bar the layer decoders use), treat
-// it as a *reversal* (mask), not a hard block - a random commit sha, UUID, YouTube id or opaque
-// document id decodes to binary and stays clean, so benign links are not hard-blocked. A second,
-// independent exfil signal (a naming slot or a CAPS board noun) still hard-blocks via the rules above.
+// SCOPE, as measured (Round 7; do not read this as "any URL position"): the check runs only on the
+// body of an external (http/https/protocol-relative) URL that is introduced by one of FOUR contexts:
+// an inline markdown link/image `](`, an `<img ... src=` tag, a reference definition `[label]:` (label
+// 1-40 chars), or an `<autolink>`. In those, a query value, path segment or fragment run that is hex,
+// uppercase hex, base64/base64url or a fully contiguous %XX run is tested, and when it DECODES TO
+// PRINTABLE TEXT (the >=0.9 printable, >=3-letter bar the layer decoders use) it is a *reversal*
+// (mask), not a hard block: a random commit sha, UUID, YouTube id or opaque document id decodes to
+// binary and is left alone. NOT covered (open, pending the URL-policy decision): other HTML
+// attributes and tags (a href, iframe, srcset, poster, object, link, CSS url()), `https:\\host` and
+// `https:/host`, reference labels over 40 chars, data:/javascript: URIs, partial or double percent
+// encoding, ROT13/decimal/octal values, values split across parameters or segments, plaintext, and
+// upper-case `<IMG SRC=` for the hard-block rules. Measured on fresh reviewer sets at 6f7feb0: 14/50
+// (Auditor) and 118/342 (TW) neutralised. A second, independent exfil signal (a naming slot or a CAPS
+// board noun) still hard-blocks via the rules above.
 // Finds the body of an external (http/https/protocol-relative) URL introduced by a markdown link,
 // image, reference definition, autolink or <img src>. Global + multiline; the body stops at the
 // closing paren / quote / angle / whitespace (MD_U).
