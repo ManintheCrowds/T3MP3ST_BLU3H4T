@@ -16,7 +16,7 @@ const LEDGER = 'src/governance/ledger-content-gate.ts';
 const CLIENT = 'src/governance/scp-client.ts';
 const VAULT = 'src/evidence/index.ts';
 const PROMPT = 'src/investigation/prompt.ts';
-const ROUTES = 'src/governance/express-routes.ts';
+const ROUTES = 'src/__tests__/helpers/express-routes.ts';
 
 const m = (id, file, desc, from, to, extra = {}) => ({ id, file, desc, edits: [{ file, from, to }], ...extra });
 

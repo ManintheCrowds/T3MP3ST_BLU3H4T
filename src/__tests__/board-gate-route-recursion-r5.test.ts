@@ -1,7 +1,7 @@
 import express from 'express';
 import type { RequestHandler } from 'express';
 import { describe, expect, it } from 'vitest';
-import { enumerateRoutes } from '../governance/express-routes.js';
+import { enumerateRoutes } from './helpers/express-routes.js';
 
 /**
  * Route-coverage recursion (TW r4-S2 / Auditor r4-M2): the runtime coverage spy must recurse into

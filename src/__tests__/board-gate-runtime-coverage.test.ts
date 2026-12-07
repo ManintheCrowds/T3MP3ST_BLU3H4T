@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { app } from '../server.js';
 import { ledgerContentGate } from '../governance/ledger-content-gate.js';
 import { EXEMPT_ROUTES, ROUTE_COVERAGE } from '../governance/board-coverage.js';
-import { enumerateRoutes } from '../governance/express-routes.js';
+import { enumerateRoutes } from './helpers/express-routes.js';
 
 /**
  * Runtime coverage: prove the live Express router actually wires the SCP ledger
