@@ -180,7 +180,12 @@ export type BoardGateReason =
   | 'gate_error';
 
 export interface BoardGateEvent {
-  type: 'write_allowed' | 'write_neutralized' | 'write_blocked' | 'read_allowed' | 'read_filtered' | 'read_rejected';
+  /**
+   * `write_neutralized`: the stored text differs from the input (masked or sanitised).
+   * `write_allowed_unsanitised` (Round 8): the scanner tiered the text `reversal` and the sanitiser
+   * could not change it, so it is stored as written (hashes, hex/base64 examples, prose). `rules` names why.
+   */
+  type: 'write_allowed' | 'write_neutralized' | 'write_allowed_unsanitised' | 'write_blocked' | 'read_allowed' | 'read_filtered' | 'read_rejected';
   sink: 'state' | 'llm_context';
   reason?: BoardGateReason;
   kind?: string;
@@ -315,7 +320,7 @@ export class ScpBoardGate implements BoardContentGate {
         const screened = await this.withTimeout(this.screenString(value, 'state', deadline, false), deadline);
         if (screened.text !== value) throw new GateRejection('bad_field', [name]);
       }
-      this.emit({ type: text.neutralized ? 'write_neutralized' : 'write_allowed', sink: 'state', kind: snap.kind, contentHash: this.hash(snap.text), length: snap.text.length, rules: text.rules, latencyMs: this.clock() - started });
+      this.emit({ type: text.neutralized ? 'write_neutralized' : text.unsanitised ? 'write_allowed_unsanitised' : 'write_allowed', sink: 'state', kind: snap.kind, contentHash: this.hash(snap.text), length: snap.text.length, rules: text.rules, latencyMs: this.clock() - started });
       return { action: 'allow', text: text.text };
     } catch (err) {
       return this.rejectWrite(err, snap, started);
@@ -356,7 +361,7 @@ export class ScpBoardGate implements BoardContentGate {
    * Runs one string through the verdict table. `mask` applies secret masking
    * (free text only). Returns the text to store, or throws a GateRejection.
    */
-  private async screenString(raw: string, sink: 'state' | 'llm_context', deadline: number, mask: boolean): Promise<{ text: string; neutralized: boolean; rules: string[] }> {
+  private async screenString(raw: string, sink: 'state' | 'llm_context', deadline: number, mask: boolean): Promise<{ text: string; neutralized: boolean; unsanitised: boolean; rules: string[] }> {
     if (raw.trim() === '') throw new GateRejection('empty');
     if (raw.length > this.maxText) throw new GateRejection('too_long');
     if (raw.includes('\u0000') || hasLoneSurrogate(raw)) throw new GateRejection('invalid_text');
@@ -370,7 +375,7 @@ export class ScpBoardGate implements BoardContentGate {
       if (result.tier === 'injection') throw new GateRejection('blocked', [...rules]);
       if (SAFE_TIERS.has(result.tier)) {
         await this.runJudge(text);
-        return { text, neutralized, rules: [...rules] };
+        return { text, neutralized, unsanitised: false, rules: [...rules] };
       }
       // reversal: sanitize and inspect again until nothing changes.
       const sanitized = sanitizeText(text);
@@ -380,7 +385,9 @@ export class ScpBoardGate implements BoardContentGate {
         // text: the masker missed it. Never store it verbatim under a "neutralised" label.
         if (result.rules.some((r) => MASK_EXPECTED_RULES.has(r))) throw new GateRejection('blocked', [...rules, 'reversal_not_neutralized']);
         await this.runJudge(text);
-        return { text, neutralized: true, rules: [...rules] };
+        // `neutralized` stays what it says (the stored text differs from the input); a reversal-tier text
+        // that nothing changed is reported as `unsanitised`, never as neutralised (TW r7 SHOULD-1).
+        return { text, neutralized, unsanitised: true, rules: [...rules] };
       }
       text = sanitized;
       neutralized = true;

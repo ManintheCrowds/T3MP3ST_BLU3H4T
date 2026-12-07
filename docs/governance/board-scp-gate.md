@@ -189,6 +189,11 @@ instruction (hard-blocked) from an **opaque encoded value** (masked):
   prose, mixed scripts) keep their allow-after-sanitise contract. This closed 13 of
   the 224 verbatim attacks TW measured (224 -> 211); it is detector-independent
   but does not widen what the detector recognises.
+- **Audit labels (Round 8).** `write_neutralized` means the stored text differs from
+  the input (masked or sanitised). A reversal-tier text the sanitiser cannot change
+  (hashes, hex or base64 examples, prose) is stored as written and now emits
+  `write_allowed_unsanitised` with the rule names, not `write_neutralized`
+  (TW r7 SHOULD-1: 116 such inputs had carried the neutralised label).
 
 ### What this does not cover (measured at 6f7feb0, re-checked after Round 7)
 
