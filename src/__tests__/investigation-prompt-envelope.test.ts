@@ -73,11 +73,23 @@ describe('L4 per-render nonce envelope (#9 handover)', () => {
     expect(() => renderBoardPrompt(badIntent, { instructions: INSTRUCTIONS })).toThrow(PromptRenderError);
   });
 
-  it('accepts every legitimate origin/taint pair', () => {
+  it('accepts every legitimate origin/taint pair on a kind that may carry it (Auditor r2-L3)', () => {
+    // The hint node (an operator kind) may carry any origin/taint; a fact may
+    // only carry worker provenance. operator_human / trusted on a fact is a
+    // forged view and is rejected (see investigation-prompt-provenance.test.ts).
+    const onHint = (origin: string, taint: string): BoardView => ({
+      missionId: 'mission-1', generatedAt: '2026-12-06T12:00:00.000Z', contentGate: 'configured',
+      nodes: [{ id: 'n0', kind: 'hint', label: 'operator hint', origin, taint }],
+      edges: [], anchors: [], intents: [],
+    }) as unknown as BoardView;
     for (const origin of ['operator_human', 'llm_worker', 'tool', 'system']) {
       for (const taint of ['trusted', 'tainted']) {
-        expect(() => renderBoardPrompt(view(['hint', 'fact'], { origin, taint }), { instructions: INSTRUCTIONS })).not.toThrow();
+        expect(() => renderBoardPrompt(onHint(origin, taint), { instructions: INSTRUCTIONS })).not.toThrow();
       }
+    }
+    // Worker provenance on a fact is accepted too.
+    for (const origin of ['llm_worker', 'tool', 'system']) {
+      expect(() => renderBoardPrompt(view(['hint', 'fact'], { origin, taint: 'tainted' }), { instructions: INSTRUCTIONS })).not.toThrow();
     }
   });
 

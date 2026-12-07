@@ -70,6 +70,11 @@ function assertViewShape(view: BoardView): void {
     const t = (node as { taint?: unknown }).taint;
     if (o !== undefined && (typeof o !== 'string' || !NODE_ORIGINS.has(o))) bad();
     if (t !== undefined && (typeof t !== 'string' || !NODE_TAINTS.has(t))) bad();
+    // A caller-built view may not claim operator provenance for a non-operator
+    // node: only goals and hints carry an operator_human origin or a trusted
+    // taint. A fact (or any other kind) that claims either is forged; the board
+    // sets these labels itself (Auditor r2-L3).
+    if (!OPERATOR_KINDS.has(node.kind) && (o === 'operator_human' || t === 'trusted')) bad();
   }
   for (const i of view.intents) {
     if (!i || typeof i.id !== 'string' || !ID_SHAPE.test(i.id) || !INTENT_STATUS.has(i.status)) bad();
