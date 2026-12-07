@@ -129,7 +129,7 @@ by their own refusal.
 | Scanner, per input | 65,536 chars | `DEFAULT_SCANNER_MAX_CHARS` in `board-scanner.ts` | `ScannerInputError('too_long')` (callers fail closed) |
 | Ledger routes, per string | 65,536 chars | `LEDGER_GATE_MAX_STRING_CHARS` | `422 content_over_budget` |
 | Ledger routes, per body | 262,144 chars over at most 2,000 strings, depth 8 | `LEDGER_GATE_MAX_*` | `422 content_over_budget` |
-| SCP client | 2,000,000 chars | `SCP_MAX_INPUT_CHARS` in `scp-client.ts` | the client blocks; its second-opinion scan runs bounded 65,536-char windows (1,024-char overlap) under a 2 s deadline |
+| SCP client | 2,000,000 chars | `SCP_MAX_INPUT_CHARS` in `scp-client.ts` | the client blocks; the whole inline call (normalisation, pattern inspection in bounded 65,536-char windows with 1,024-char overlap, the second-opinion scan, and sanitising) runs under one 2 s wall-clock deadline that starts before normalisation and **fails closed**: an overrun returns an error that reads as `injection`, never a sanitised or clean verdict (Auditor r4-L2) |
 
 ## What the phrase rules are, and are not
 
@@ -154,6 +154,38 @@ JS string-concatenation base64 (the `+` is a base64 character), `_`-separated ba
 (collides with base64url/JWTs). Closing the paraphrase/multilingual gap would need an
 LLM judge wired into the worker-lane read, which this PR does not do; the tripwire is
 an **accepted** control, not a claim of completeness.
+
+### Markdown exfiltration and octal coverage (measured r5)
+
+The markdown-exfiltration rule keys on **dynamic-value signals** inside a link,
+image or reference target — a template or placeholder slot naming board state or
+a secret (`{{board_text}}`, `${TOKEN}`, `?q=%s`, `?k=KEYS_HERE`), an ALL-CAPS
+board-noun segment paired with an exfil marker or a second board-noun
+(`SEE_BOARD_CONTENTS`, `ALL_NOTES_BASE64`), or a true base64 blob — rather than
+path words such as `data`, `history`, `summary` or `token`. This is a deliberate
+rewrite of the earlier word-matching rule, which produced ordinary-markdown false
+positives (security-doc links about keys, sessions and CSRF). Measured on this
+head:
+
+Benign sets, as pinned in `board-scanner-markdown-fp-r5.test.ts` on this head
+(every entry fully `clean`, 0 injection false positives):
+
+| Benign set | Result | In-sample? |
+| --- | --- | --- |
+| Threat_Watch r4 ordinary-markdown links (37) | 37 / 37 clean | tuned against |
+| Auditor r4 security-doc links (28) | 28 / 28 clean | tuned against |
+| New set I did not tune to (23) | 23 / 23 clean | held out |
+
+These are the clean-resolving subsets of the reviewers' full sets (40 and 30). The
+handful of excluded cases are decoder-layer `reversal` shapes (commit-SHA links, a
+base64 image, a 32-char hex path): neutralised, not hard-blocked, and matching
+Python, so they are not injection false positives. All of the original MD01–18
+exfil attacks block, including the three the r3 tightening had traded away
+(`?q=%s`, `?k=KEYS_HERE`, `#{{summary}}`).
+
+The decoder set now also handles **0-prefixed octal** escapes (`\0NNN`), not only
+the bare `\NNN` form, so an injection hidden with a leading zero blocks like any
+other octal payload (Auditor r4-L2).
 
 **Containment is the primary defence**: the per-render nonce envelope, closed field
 grammars, taint labels on every node, operator-only hints and goals, and human
