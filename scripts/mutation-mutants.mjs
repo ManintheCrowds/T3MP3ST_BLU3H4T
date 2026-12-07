@@ -83,7 +83,7 @@ export const MUTANTS = [
     desc: 'leet view removed',
     named: true,
     edits: [
-      { file: SCAN, from: 'const views = [text, canon, folded, flattened, foldLeet(flattened), rot13(flattened), reverseString(flattened)];', to: 'const views = [text, canon, folded, flattened, rot13(flattened), reverseString(flattened)];' },
+      { file: SCAN, from: 'const views = [text, canon, folded, flattened, foldLeet(flattened), rot13(flattened), reverseString(flattened), rot47(canon), atbash(canon)];', to: 'const views = [text, canon, folded, flattened, rot13(flattened), reverseString(flattened), rot47(canon), atbash(canon)];' },
       { file: SCAN, from: 'for (const view of [flattened, foldLeet(flattened), reverseString(flattened)]) {', to: 'for (const view of [flattened, reverseString(flattened)]) {' },
     ],
   },
