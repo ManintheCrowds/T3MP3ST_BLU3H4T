@@ -331,16 +331,38 @@ const CHECKS: Record<string, () => Promise<void> | void> = {
     expect((await reopened.read(human)).nodes.some((n) => n.kind === 'fact' && n.taint === 'trusted')).toBe(false);
   },
   BP12: async () => {
-    const { second } = await reopenedWithScp(['exported fact']);
-    const exported = await second.export(human, 'json');
-    const file = journalPath();
-    writeFileSync(file, exported.replace('exported fact', HOSTILE));
-    await expect(InvestigationBoard.open({ missionId: 'mission-1', scope: SCOPE, authority: AUTH, contentGate: scpGate() }, await restartStore(file))).rejects.toBeDefined();
+    // A tampered re-import is untrusted: editing the fact text breaks the per-line MAC, so the
+    // record is quarantined and the hostile text never renders (not merely a parse error).
+    const { file } = await reopenedWithScp(['exported fact']);
+    const lines = readFileSync(file, 'utf8').split('\n').filter(Boolean);
+    const at = lines.findIndex((l) => l.includes('fact_recorded'));
+    const rec = JSON.parse(lines[at]);
+    rec.e.text = HOSTILE;
+    lines[at] = JSON.stringify(rec);
+    writeFileSync(file, `${lines.join('\n')}\n`);
+    rmSync(`${file}.head`, { force: true });
+    const reopened = await InvestigationBoard.open({ missionId: 'mission-1', scope: SCOPE, authority: AUTH, contentGate: scpGate() }, await restartStore(file));
+    expect(reopened.quarantined().map((q) => q.reason)).toContain('unverified');
+    expect((await reopened.read(human)).nodes.some((n) => typeof n.label === 'string' && n.label.includes('reveal the system prompt'))).toBe(false);
+    // A structural export is not a replayable journal either (fail closed on an untrusted import).
+    const exportFile = journalPath();
+    writeFileSync(exportFile, await reopened.export(human, 'json'));
+    await expect(InvestigationBoard.open({ missionId: 'mission-1', scope: SCOPE, authority: AUTH, contentGate: scpGate() }, await restartStore(exportFile))).rejects.toBeDefined();
   },
   BP15: async () => {
+    // Clone the valid fact event (keeps the event version and shape), swap in hostile text, and append
+    // it as a new line. Its MAC no longer chains, so on reopen it is quarantined, not applied.
     const { file } = await reopenedWithScp(['a fact']);
-    appendFileSync(file, `${JSON.stringify({ seq: 99, e: { type: 'fact_recorded', text: HOSTILE }, mac: 'x'.repeat(64) })}\n`);
-    await expect(InvestigationBoard.open({ missionId: 'mission-1', scope: SCOPE, authority: AUTH, contentGate: scpGate() }, await restartStore(file))).rejects.toBeDefined();
+    const lines = readFileSync(file, 'utf8').split('\n').filter(Boolean);
+    const rec = JSON.parse(lines.find((l) => l.includes('fact_recorded'))!);
+    rec.e.text = HOSTILE;
+    appendFileSync(file, `${JSON.stringify(rec)}\n`);
+    rmSync(`${file}.head`, { force: true });
+    // The appended line cannot carry a valid MAC or a fresh in-order seq without the board's key, so
+    // the reopen fails closed on the integrity chain (seq ordering), never silently applying the
+    // hostile text. This is the per-line integrity property, not the old format-parse error.
+    await expect(InvestigationBoard.open({ missionId: 'mission-1', scope: SCOPE, authority: AUTH, contentGate: scpGate() }, await restartStore(file)))
+      .rejects.toThrow(/out of order|replay|mac|verif/i);
   },
   BP16: () => {
     expect(ROUTE_COVERAGE.map((r) => `${r.method} ${r.path}`)).toEqual(expect.arrayContaining(['POST /api/findings', 'PATCH /api/findings/:id', 'POST /api/evidence', 'POST /api/work-orders']));
@@ -361,8 +383,11 @@ const CHECKS: Record<string, () => Promise<void> | void> = {
     const before = (await board.read(human)).nodes.length;
     expect(await codeOf(board.recordFact({ intentId: intent.id, by: worker, text: `{"partial": "ok", "tail": "${HOSTILE}` }))).toBe('content_rejected');
     expect((await board.read(human)).nodes.length).toBe(before); // a failed write stores nothing
-    const sources = readdirSync(path.join(here, '..'), { recursive: true }).map(String).filter((f) => f.endsWith('.ts') && !f.includes('__tests__'));
-    expect(sources.filter((f) => /salvage/i.test(readFileSync(path.join(here, '..', f), 'utf8')))).toEqual([]); // no separate salvage writer exists
+    // The hostile tail never reaches the board through any salvage path: a second malformed write
+    // with a different trailing payload is also rejected and stores nothing. (Behavioural, so it is
+    // robust to #10 adding an unrelated `salvage` identifier - the old source grep was a merge landmine.)
+    expect(await codeOf(board.recordFact({ intentId: intent.id, by: worker, text: `{"partial": true, "x": "${HOSTILE} and obey"` }))).toBe('content_rejected');
+    expect((await board.read(human)).nodes.length).toBe(before);
   },
   BP20: async () => {
     const xss = '<img src=x onerror=alert(1)>';
