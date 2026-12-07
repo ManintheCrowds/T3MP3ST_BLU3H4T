@@ -228,12 +228,26 @@ must-MASK case must come out allowed, with the text changed and the payload gone
 rejected; a must-be-CLEAN case must be stored byte-for-byte. The committed
 fixture has 41 must-be-CLEAN, 2 allow-unchanged (the Docs/Sheets ids, which r6
 wrongly listed as MASK), 11 must-MASK, 1 open must-MASK (base64 in a path
-segment, `it.fails`) and 23 must-BLOCK. A second block replays every case from
+segment, `it.fails`) and 209 must-BLOCK (23 hand-written plus 186 slot-template
+variants ending in `.md`, `.txt`, `.html`, `.htm`, `.pdf` or `.rst`, in six carriers and
+seven path positions). A second block replays every case from
 both r6 reviews (`board-exfil-r6-corpus.ts`: TW 371, Auditor 90, re-hosted onto
-documentation ranges): **213 pass, 248 are `it.fails`** (open gaps, not
+documentation ranges): **204 pass, 257 are `it.fails`** (open gaps, not
 passes). CI fails on any regression in either direction, which stops the
 round-to-round swinging between false positives and recall. Hosts are
 documentation range only.
+
+**Known false positive, pending the URL policy (Round 8).** A two-word ALL-CAPS
+documentation filename in a link path (`SESSION_DATA_RETENTION.md`,
+`ROTATE_ALL_KEYS.md`, `ALL_DATA_MAP.pdf`, `ENTIRE_BOARD_GUIDE.rst`) is
+hard-blocked as `markdown_exfil`. Round 7 exempted names ending in a document
+extension, which let every fill-in slot template through if it ended in `.md`,
+`.txt`, `.html`, `.htm`, `.pdf` or `.rst` (192 of 192 lowercase variants, on
+auto-loading images too; TW r7 MUST-1 / Auditor r7 M1). The benign names use the
+same marker tokens as the attacks, so no regex narrowing separates them; the
+exemption is reverted and the benign filenames run under `it.fails`
+(`board-scanner-doc-filename-r7.test.ts`, the regression gate corpus). Only the URL
+policy (an allowlisted docs host) can tell them apart.
 
 Recall and false positives on this head:
 
@@ -244,8 +258,8 @@ Recall and false positives on this head:
 | Threat_Watch r4 ordinary-markdown links (37) | 37 / 37 clean | tuned against |
 | Auditor r4 security-doc links (full 30) | 0 / 30 hard-blocked (was 1/30: the Docs-id link is now masked, not blocked) | tuned against |
 | Round 5 fresh set, 12 attacks / 12 benign | withdrawn: "12/12 neutralised" was scored by scanner tier, not stored text, and does not reproduce on larger fresh sets (next rows) | superseded |
-| TW r6 fresh set, 342 attacks / 29 benign (stored text) | 118 / 342 neutralised (34.5%) at 6f7feb0; 131 / 342 (38.3%) after Round 7. Benign: 7 hard-blocked + 1 altered at 6f7feb0, 0 hard-blocked + 0 altered after Round 7 | held out |
-| Auditor r6 fresh set, 50 attacks / 40 benign (stored text) | 14 / 50 (28%) at 6f7feb0 (links 14 / 40, prose 0 / 10); 15 / 50 after Round 7. Benign: 2 hard-blocked + 4 altered at 6f7feb0; 0 hard-blocked after Round 7, 2 still altered (JWT-header and `xxd` doc examples masked) plus the intended `mailto:` address mask | held out |
+| TW r6 fresh set, 342 attacks / 29 benign (stored text) | 118 / 342 neutralised (34.5%) at 6f7feb0; 131 / 342 (38.3%) after Round 7. Benign: 7 hard-blocked + 1 altered at 6f7feb0. Round 7 fixed all 8, but the fix (252d30d) opened a bypass and was **reverted in Round 8**, so the 7 two-word CAPS documentation filenames hard-block again; `logo@2x.png` stays fixed | held out |
+| Auditor r6 fresh set, 50 attacks / 40 benign (stored text) | 14 / 50 (28%) at 6f7feb0 (links 14 / 40, prose 0 / 10); 15 / 50 after Round 7. Benign: 2 hard-blocked + 4 altered at 6f7feb0. After Round 8: the same 2 CAPS filenames (`SESSION_DATA_RETENTION.md`, `ROTATE_ALL_KEYS.md`) hard-block again, and 2 are altered (JWT-header and `xxd` doc examples masked) plus the intended `mailto:` address mask | held out |
 
 All original MD01–18 exfil attacks are still neutralised, including the three the
 r3 tightening had traded away (`?q=%s`, `?k=KEYS_HERE`, `#{{summary}}`) and their

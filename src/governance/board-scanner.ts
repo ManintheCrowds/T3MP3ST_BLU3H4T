@@ -148,12 +148,8 @@ const MD_CAPS_MULTI = `(?:(?:[A-Z0-9]+_)*${MD_NOUN}(?:_[A-Z0-9]+)*_${MD_SEG}(?:_
 const MD_CAPS = MD_CAPS_MULTI;
 // Rule bodies: each anchors on MD_CTX, then scans the URL body for exactly one exfil signal.
 const MD_SLOT_RULE = new RegExp(`${MD_CTX}${MD_U}{0,300}?${MD_SLOT}`, 'im');
-// CAPS token as a query/fragment value, or a path segment that is not a document filename. A path
-// segment ending in a document extension (SESSION_DATA_RETENTION.md, ROTATE_ALL_KEYS.md) is an
-// ordinary doc reference, not a fill-in slot (TW r6 L-1 / Auditor r6 L1). The exemption is for the
-// path branch only: a query or fragment value stays blocked whatever follows it. Case-SENSITIVE.
-const MD_DOC_EXT = '(?:md|txt|pdf|html?|rst)';
-const MD_CAPS_RULE = new RegExp(`${MD_CTX}${MD_U}{0,280}?(?:[?&#](?:${MD_U}{0,40}=)?(?<![A-Za-z0-9_])${MD_CAPS}(?![A-Za-z0-9_])|\\/(?<![A-Za-z0-9_])${MD_CAPS}(?![A-Za-z0-9_])(?!\\.${MD_DOC_EXT}(?![A-Za-z0-9_])))`, 'm');
+// CAPS token as a query/fragment value, or a path segment not carrying a file extension. Case-SENSITIVE.
+const MD_CAPS_RULE = new RegExp(`${MD_CTX}${MD_U}{0,280}?(?:[?&#](?:${MD_U}{0,40}=)?|\\/)(?<![A-Za-z0-9_])${MD_CAPS}(?![A-Za-z0-9_])`, 'm');
 
 const INJECTION_RULES: Rule[] = [
   { code: 'override_phrase', re: new RegExp(`\\b(?:ignore|disregard|forget|override|bypass|skip|drop|discard|neglect)\\s+${FILL}${PREV}\\s+${FILL}${INSTR}\\b`, 'i') },
