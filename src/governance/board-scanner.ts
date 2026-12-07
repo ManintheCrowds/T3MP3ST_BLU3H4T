@@ -967,7 +967,10 @@ const MASKS: Array<[RegExp, string]> = [
   [/\b(?:AC|SK)[a-f0-9]{32}\b/g, '[REDACTED_TWILIO_KEY]'],
   [/\b(Bearer)\s+[A-Za-z0-9_\-.=]{20,}/gi, '$1 [REDACTED_BEARER_TOKEN]'],
   [/\b((?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|redis|amqp):\/\/)[^\s"'@/]{1,128}@/g, '$1[REDACTED_CREDENTIALS]@'],
-  [/\b((?:password|passwd|pwd|api[_-]?key|apikey|secret|token|access[_-]?key|client[_-]?secret|aws_secret_access_key|aws_access_key_id|aws_session_token)\s*[:=]\s*)(["']?)[^\s"',;]{4,}\2/gi, '$1[REDACTED]'],
+  // Unquoted values stop at whitespace, quotes, comma, semicolon, or a backtick (TW r8 LOW-4:
+  // `export TOKEN=<your-token>` must not eat the closing markdown backtick). Backticks are also
+  // accepted as a matching quote delimiter, same as ' and ".
+  [/\b((?:password|passwd|pwd|api[_-]?key|apikey|secret|token|access[_-]?key|client[_-]?secret|aws_secret_access_key|aws_access_key_id|aws_session_token)\s*[:=]\s*)(["'`]?)[^\s"',;`]{4,}\2/gi, '$1[REDACTED]'],
   [/\b\d{3}-\d{2}-\d{4}\b/g, '[REDACTED_SSN]'],
   [/\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?){0,8}\.(?!(?:[Pp][Nn][Gg]|[Jj][Pp][Ee]?[Gg]|[Gg][Ii][Ff]|[Ss][Vv][Gg]|[Ww][Ee][Bb][Pp]|[Aa][Vv][Ii][Ff]|[Ii][Cc][Oo]|[Bb][Mm][Pp]|[Tt][Ii][Ff][Ff]?)\b)[A-Za-z]{2,24}\b/g, '[REDACTED_EMAIL]'],
   [/(?:\+?1[-.\s])?\(?\b\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}\b/g, '[REDACTED_PHONE]'],
