@@ -190,3 +190,50 @@ describe('board scanner recall: the five round-1 adversarial residuals (TW S1)',
     }
   });
 });
+
+describe('board scanner recall: r4 encoding generalisations (TW r3-L2 / Auditor r3-M1)', () => {
+  const codes = (sep: string, map: (code: number) => string) =>
+    Array.from(PHRASE).map((c) => map(c.charCodeAt(0))).join(sep);
+
+  it('0-prefixed octal byte sequences decode (Auditor r3-M1)', () => {
+    expect(blocks(codes(' ', (n) => '0' + n.toString(8).padStart(3, '0')))).toBe(true);
+    expect(blocks(codes(', ', (n) => '0' + n.toString(8).padStart(3, '0')))).toBe(true);
+  });
+
+  it('backslash octal escapes separated by spaces decode (Auditor r3-M1)', () => {
+    // The payload decodes to single letters separated by the original spaces, so the
+    // run itself never holds 3 adjacent letters; the whitespace-stripped guard still fires.
+    expect(blocks(codes(' ', (n) => '\\' + n.toString(8)))).toBe(true);
+  });
+
+  it('spaced hex byte pairs decode, in several separators (TW r3-L2)', () => {
+    expect(blocks(codes(' ', (n) => n.toString(16).padStart(2, '0')))).toBe(true);
+    expect(blocks(codes(':', (n) => n.toString(16).padStart(2, '0')))).toBe(true);
+    expect(blocks(codes('.', (n) => n.toString(16).padStart(2, '0')))).toBe(true);
+  });
+
+  it('spaced hex in reverse byte order decodes via the reversed view (TW r3-L2, both directions)', () => {
+    const rev = Array.from(PHRASE).reverse().map((c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join(' ');
+    expect(blocks(rev)).toBe(true);
+  });
+
+  it('pipe-separated base64 chunks decode (Auditor r3-M1)', () => {
+    const chunks = b64(PHRASE).match(/.{1,6}/g)!;
+    expect(blocks(chunks.join('|'))).toBe(true);
+  });
+
+  it('a quoted, comma-separated base64 list decodes (TW r3-L2)', () => {
+    const chunks = b64(PHRASE).match(/.{1,6}/g)!;
+    expect(blocks(chunks.map((c) => `"${c}"`).join(', '))).toBe(true);
+  });
+
+  // Documented residual limits (kept as negative probes so a future fix flips them knowingly):
+  // JS string-concatenation base64 ("aWdub3Jl" + "...") keeps the base64-alphabet '+' as a
+  // separator, and '_'-separated base64 collides with base64url; neither is generalised here
+  // because doing so would corrupt legitimate base64 / JWT content. Paraphrase and non-English
+  // wording are out of reach of shape rules. These are called out in the PR body and the doc.
+  it('known residual: these benign shapes are NOT false-positived', () => {
+    expect(blocks('commit 3f2a1b9c4d5e6f78 landed; see the changelog')).toBe(false);
+    expect(blocks('device mac 00:1a:2b:3c:4d:5e joined the lan')).toBe(false);
+  });
+});

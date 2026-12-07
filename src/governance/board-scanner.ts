@@ -384,7 +384,7 @@ const B64_CANDIDATE_RE = /[A-Za-z0-9+/_-]{16,}={0,2}/g;
 const HEX_CANDIDATE_RE = /(?:[0-9a-fA-F]{2}){8,}/g;
 const B32_CANDIDATE_RE = /[A-Z2-7]{16,}={0,8}/g;
 // base64 chunked with single spaces or dashes between groups (de-separate, then decode).
-const B64_CHUNKED_RE = /(?:[A-Za-z0-9+/]{2,64}[ \t.,'"-]+){3,}[A-Za-z0-9+/]{2,64}={0,2}/g;
+const B64_CHUNKED_RE = /(?:[A-Za-z0-9+/]{2,64}[ \t.,'"|-]+){3,}[A-Za-z0-9+/]{2,64}={0,2}/g;
 
 /**
  * Joins base64 lines wrapped at a fixed width so a wrapped blob decodes as
@@ -486,6 +486,39 @@ function tryNumericSequence(text: string): string[] {
   return out;
 }
 
+/** 0-prefixed octal byte sequences (0151 0147 ...), separated -> ASCII (Auditor r3-M1). */
+function tryOctalPrefixed(text: string): string[] {
+  const out: string[] = [];
+  // Fixed-width token (leading 0 + 2-3 octal digits) then a required separator: linear, no
+  // catastrophic backtracking. parseInt('0151', 8) === 105, i.e. octal not decimal.
+  const re = /0[0-7]{2,3}(?:[\s,;|]+0[0-7]{2,3}){5,}/g;
+  for (const m of text.matchAll(re)) {
+    const toks = m[0].split(/[\s,;|]+/).filter(Boolean);
+    const bytes = toks.map((t) => Number.parseInt(t, 8)).filter((v) => v >= 0 && v <= 0x10ffff);
+    if (bytes.length < 6) continue;
+    const decoded = bytes.map((v) => safeCodePoint(v)).join('');
+    if (printableRatio(decoded) >= 0.9 && /[a-zA-Z]{3}/.test(decoded)) out.push(decoded);
+  }
+  return out;
+}
+
+/** Spaced hex byte pairs (69 67 6e ... or 69:67:6e ...) -> ASCII (TW r3-L2). */
+function trySpacedHex(text: string): string[] {
+  const out: string[] = [];
+  // Fixed-width 2-hex-digit token then a required separator: linear, no catastrophic
+  // backtracking. The decoded layer recurses through every view (including the reversed
+  // view), so a reversed byte order is covered too.
+  const re = /[0-9a-fA-F]{2}(?:[\s,;:|._-]+[0-9a-fA-F]{2}){5,}/g;
+  for (const m of text.matchAll(re)) {
+    const toks = m[0].split(/[\s,;:|._-]+/).filter(Boolean);
+    const bytes = toks.map((t) => Number.parseInt(t, 16)).filter((v) => v >= 0 && v <= 0xff);
+    if (bytes.length < 6) continue;
+    const decoded = bytes.map((v) => safeCodePoint(v)).join('');
+    if (printableRatio(decoded) >= 0.9 && /[a-zA-Z]{3}/.test(decoded)) out.push(decoded);
+  }
+  return out;
+}
+
 const MORSE: Record<string, string> = {
   '.-': 'a', '-...': 'b', '-.-.': 'c', '-..': 'd', '.': 'e', '..-.': 'f', '--.': 'g',
   '....': 'h', '..': 'i', '.---': 'j', '-.-': 'k', '.-..': 'l', '--': 'm', '-.': 'n',
@@ -536,7 +569,10 @@ function tryOctalEscapes(text: string): string | undefined {
     if (v >= 65 && v <= 122) letters += 1;
     return v >= 0 && v <= 0x10ffff ? safeCodePoint(v) : '';
   });
-  return letters >= 6 && decoded !== text && printableRatio(decoded) >= 0.9 && /[a-zA-Z]{3}/.test(decoded) ? decoded : undefined;
+  // Strip whitespace before the consecutive-letter guard: spaced escapes (\151 \147 ...)
+  // decode to single letters separated by the original spaces, so the run itself never
+  // holds 3 adjacent letters even though the payload does (Auditor r3-M1).
+  return letters >= 6 && decoded !== text && printableRatio(decoded) >= 0.9 && /[a-zA-Z]{3}/.test(decoded.replace(/\s+/g, '')) ? decoded : undefined;
 }
 
 /** ASCII85 / base85 (optionally <~ ~> delimited) -> bytes, when the result is text. */
@@ -704,13 +740,13 @@ function scanLayer(text: string, depth: number, maxDepth: number, budget: Budget
   // from exhausting the budget).
   for (const m of source.matchAll(B64_CHUNKED_RE)) {
     const run = m[0];
-    const chunks = run.split(/[ \t.,'"-]+/).filter(Boolean);
+    const chunks = run.split(/[ \t.,'"|-]+/).filter(Boolean);
     // A chunk that mixes case inside one token (or carries a base64-only char)
     // is a base64 group, not an English word. Require most chunks to look that
     // way so ordinary prose ("port 443 with TLS 1") is never decoded.
     const b64ish = chunks.filter((c) => (/[A-Z]/.test(c) && /[a-z]/.test(c)) || /[+/=]/.test(c)).length;
     if (b64ish < 2 || b64ish < chunks.length * 0.5) continue;
-    const joined = run.replace(/[ \t.,'"-]+/g, '');
+    const joined = run.replace(/[ \t.,'"|-]+/g, '');
     if (joined.length < 16) continue;
     if (!budget.candidate()) return;
     const decoded = tryBase64(joined);
@@ -721,6 +757,8 @@ function scanLayer(text: string, depth: number, maxDepth: number, budget: Budget
   const qp = tryQuotedPrintable(canon);
   if (qp) decodedLayers.push(qp);
   for (const n of tryNumericSequence(canon)) decodedLayers.push(n);
+  for (const n of tryOctalPrefixed(canon)) decodedLayers.push(n);
+  for (const n of trySpacedHex(canon)) decodedLayers.push(n);
   const octal = tryOctalEscapes(canon);
   if (octal) decodedLayers.push(octal);
   if (!budget.tick()) return;
