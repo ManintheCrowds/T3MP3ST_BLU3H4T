@@ -201,11 +201,14 @@ instruction (hard-blocked) from an **opaque encoded value** (masked):
   because the scan reads a folded view and the masker the raw text. An upper-case
   `<IMG SRC="...">` example (TW r7 BN56) is no longer in that class: the masker's tag
   match is case-insensitive since Round 8, so it is masked like the lower-case form.
-- **Audit labels (Round 8).** `write_neutralized` means the stored text differs from
-  the input (masked or sanitised). A reversal-tier text the sanitiser cannot change
-  (hashes, hex or base64 examples, prose) is stored as written and now emits
-  `write_allowed_unsanitised` with the rule names, not `write_neutralized`
-  (TW r7 SHOULD-1: 116 such inputs had carried the neutralised label).
+- **Audit labels (Round 8, tightened in Round 9).** `write_allowed_unsanitised` is
+  preferred whenever a reversal-tier remainder the sanitiser cannot change is stored
+  as written (hashes, hex or base64 examples, mixed-script hosts, prose), even if a
+  secret in the same write was also masked. `write_neutralized` means the stored text
+  differs from the input *and* no such remainder was left. A byte-for-byte
+  reversal-tier store also emits `write_allowed_unsanitised` (TW r7 SHOULD-1; TW r8
+  LOW-1 / Auditor r8 L1: a mixed secret-plus-blob write had been labelled
+  `write_neutralized` while the blob stayed verbatim).
 
 ### What this does not cover (measured at 6f7feb0, re-checked after Round 8)
 

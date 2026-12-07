@@ -181,9 +181,12 @@ export type BoardGateReason =
 
 export interface BoardGateEvent {
   /**
-   * `write_neutralized`: the stored text differs from the input (masked or sanitised).
-   * `write_allowed_unsanitised` (Round 8): the scanner tiered the text `reversal` and the sanitiser
-   * could not change it, so it is stored as written (hashes, hex/base64 examples, prose). `rules` names why.
+   * `write_neutralized`: the stored text differs from the input (masked or sanitised) and no
+   * unsanitisable reversal remainder was left in it.
+   * `write_allowed_unsanitised` (Round 8/9): the scanner tiered the (possibly already-masked) text
+   * `reversal` and the sanitiser could not change that remainder, so some of what is stored is as
+   * written (hashes, hex/base64 examples, mixed-script hosts, prose). Preferred over
+   * `write_neutralized` when both apply (a secret was masked AND a blob remains). `rules` names why.
    */
   type: 'write_allowed' | 'write_neutralized' | 'write_allowed_unsanitised' | 'write_blocked' | 'read_allowed' | 'read_filtered' | 'read_rejected';
   sink: 'state' | 'llm_context';
@@ -320,7 +323,7 @@ export class ScpBoardGate implements BoardContentGate {
         const screened = await this.withTimeout(this.screenString(value, 'state', deadline, false), deadline);
         if (screened.text !== value) throw new GateRejection('bad_field', [name]);
       }
-      this.emit({ type: text.neutralized ? 'write_neutralized' : text.unsanitised ? 'write_allowed_unsanitised' : 'write_allowed', sink: 'state', kind: snap.kind, contentHash: this.hash(snap.text), length: snap.text.length, rules: text.rules, latencyMs: this.clock() - started });
+      this.emit({ type: text.unsanitised ? 'write_allowed_unsanitised' : text.neutralized ? 'write_neutralized' : 'write_allowed', sink: 'state', kind: snap.kind, contentHash: this.hash(snap.text), length: snap.text.length, rules: text.rules, latencyMs: this.clock() - started });
       return { action: 'allow', text: text.text };
     } catch (err) {
       return this.rejectWrite(err, snap, started);
@@ -385,8 +388,9 @@ export class ScpBoardGate implements BoardContentGate {
         // text: the masker missed it. Never store it verbatim under a "neutralised" label.
         if (result.rules.some((r) => MASK_EXPECTED_RULES.has(r))) throw new GateRejection('blocked', [...rules, 'reversal_not_neutralized']);
         await this.runJudge(text);
-        // `neutralized` stays what it says (the stored text differs from the input); a reversal-tier text
-        // that nothing changed is reported as `unsanitised`, never as neutralised (TW r7 SHOULD-1).
+        // `neutralized` stays what it says (the stored text differs from the input). A reversal-tier
+        // remainder the sanitiser cannot change is reported as `unsanitised` even if a secret was also
+        // masked (TW r7 SHOULD-1 / TW r8 LOW-1 / Auditor r8 L1). The write path prefers that label.
         return { text, neutralized, unsanitised: true, rules: [...rules] };
       }
       text = sanitized;

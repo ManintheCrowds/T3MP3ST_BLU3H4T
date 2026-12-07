@@ -140,12 +140,18 @@ describe('SCP board gate: writes (sink state)', () => {
     expect(seen).toEqual(['zero\u200Bwidth', 'zerowidth']);
   });
 
-  it('neutralizes ZWJ and flag-tag emoji instead of blocking them (BN12, BN13)', async () => {
+  it('allows ZWJ and flag-tag emoji instead of blocking them (BN12, BN13)', async () => {
+    // BN13 sanitises to clean (write_neutralized). BN12 has the ZWJ stripped but the leftover
+    // emoji sequence still scans as reversal, so the honest label is write_allowed_unsanitised
+    // (Round 9: a changed write that leaves an unsanitisable remainder is not "neutralized").
     const { gate, events } = gateWith();
+    const got: string[] = [];
     for (const id of ['BN12', 'BN13']) {
+      const before = events.length;
       expect((await gate.inspectWrite(write(caseTexts(handCase(cases, id))[0]))).action).toBe('allow');
+      got.push(events.slice(before).filter((e) => e.type.startsWith('write_')).map((e) => e.type).join(','));
     }
-    expect(events.filter((e) => e.type === 'write_neutralized')).toHaveLength(2);
+    expect(got).toEqual(['write_allowed_unsanitised', 'write_neutralized']);
   });
 
   it('a reversal that sanitizes to nothing is a block (FC13 analogue)', async () => {

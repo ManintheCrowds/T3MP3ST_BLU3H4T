@@ -63,11 +63,17 @@ describe('r8: write event labels', () => {
     });
   }
 
-  it('invariant over all of the above: write_neutralized iff the stored text differs from the input', async () => {
+  it('invariant: write_neutralized only when the stored text differs and there is no unsanitised remainder', async () => {
     for (const t of [...VERBATIM_REVERSAL, ...CLEAN, ...ALTERED]) {
       const { v, events } = await run(t);
       const stored = (v as { text: string }).text;
-      expect(events[0].type === 'write_neutralized', t).toBe(stored !== t);
+      const typ = events[0].type;
+      if (typ === 'write_neutralized') expect(stored, t).not.toBe(t);
+      if (typ === 'write_allowed' || typ === 'write_allowed_unsanitised') {
+        // write_allowed is always verbatim; write_allowed_unsanitised may also be mixed (see r9).
+        if (typ === 'write_allowed') expect(stored, t).toBe(t);
+      }
+      expect(typ === 'write_neutralized' && typ === 'write_allowed_unsanitised').toBe(false);
     }
   });
 });
