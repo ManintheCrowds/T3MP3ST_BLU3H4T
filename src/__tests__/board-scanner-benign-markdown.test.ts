@@ -10,7 +10,7 @@ import { BoardAuthority } from '../investigation/principals.js';
  * `[A-Z][A-Z0-9_]{3,}`, so with case-folding it matched any 4+ letter word, and
  * the length catch-alls matched ordinary multi-param query values. 6 of these
  * 20 fresh benign cases were blocked. The ALL-CAPS alternatives are now
- * case-sensitive via (?-i:...) and the catch-alls require a single opaque token
+ * case-sensitive (uppercase-only placeholder, no case-insensitive flag) and the catch-alls require a single opaque token
  * >=16 chars (not spanning & or =), so a real `?data=<blob>` or `${SECRET}`
  * exfil is still caught (see board-scanner-views / adversarial set) while these
  * pass.
