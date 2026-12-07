@@ -1,4 +1,5 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { InvestigationBoard } from '../investigation/board.js';
@@ -47,37 +48,77 @@ describe('Auditor r3-L5: UNSAFE_NO_CONTENT_GATE warns loudly and is unreachable 
     expect(calls).toHaveLength(0);
   });
 
-  // Static guard: the only non-test source files that may name the opt-out are its definition
-  // (content-gate.ts) and the board guard that detects/warns on it (board.ts). No entrypoint may
-  // reference it, and nothing may select it from process.env.
-  const SRC = join(__dirname, '..');
-  const ALLOWED = new Set(['investigation/content-gate.ts', 'investigation/board.ts']);
-  function walk(dir: string, rel = ''): string[] {
+  // Static reachability guard (Auditor r4-M3): the opt-out must be unreachable from ANY shipped or
+  // operational code path, not just src/. That means the production source tree AND the scripts/
+  // tree (the CLI and swarm entry points live in scripts/, e.g. scripts/cli-swarm.mjs). The only
+  // files that may name it are its definition (content-gate.ts) and the board guard that warns on it.
+  const ROOT = join(__dirname, '..', '..');
+  const SRC = join(ROOT, 'src');
+  const SCRIPTS = join(ROOT, 'scripts');
+  const ALLOWED = new Set(['src/investigation/content-gate.ts', 'src/investigation/board.ts']);
+  const OPT_OUT_RE = /UNSAFE_NO_CONTENT_GATE|isUnsafeNoContentGate/;
+  const CODE_EXT = ['.ts', '.mjs', '.cjs', '.js'];
+
+  function walkCode(dir: string, rel: string): string[] {
     const out: string[] = [];
-    for (const name of readdirSync(dir)) {
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return out;
+    }
+    for (const name of entries) {
       const full = join(dir, name);
       const r = rel ? `${rel}/${name}` : name;
       if (statSync(full).isDirectory()) {
         if (name === '__tests__' || name === 'node_modules') continue;
-        out.push(...walk(full, r));
-      } else if (name.endsWith('.ts')) {
+        out.push(...walkCode(full, r));
+      } else if (CODE_EXT.some((e) => name.endsWith(e))) {
         out.push(r);
       }
     }
     return out;
   }
-  const files = walk(SRC);
+
+  // Scan a root for files that name the opt-out, excluding an allow-list (relative-to-ROOT keys).
+  function offendersIn(root: string, relBase: string, allowed: Set<string>): string[] {
+    return walkCode(root, relBase).filter(
+      (f) => !allowed.has(f) && OPT_OUT_RE.test(readFileSync(join(ROOT, f), 'utf8')),
+    );
+  }
 
   it('no production source outside its definition and the board guard references the opt-out', () => {
-    const offenders = files.filter((f) => !ALLOWED.has(f) && /UNSAFE_NO_CONTENT_GATE|isUnsafeNoContentGate/.test(readFileSync(join(SRC, f), 'utf8')));
-    expect(offenders).toEqual([]);
+    expect(offendersIn(SRC, 'src', ALLOWED)).toEqual([]);
+  });
+
+  it('no script, CLI or swarm entry point references the opt-out (Auditor r4-M3)', () => {
+    // scripts/ holds cli-swarm.mjs, cli-hunt.mjs and the other operational entry points.
+    expect(offendersIn(SCRIPTS, 'scripts', ALLOWED)).toEqual([]);
+  });
+
+  it('the reachability scan catches the opt-out planted in a scripts-style entry point', () => {
+    // Prove the scan would fail if a swarm/CLI entry point selected the opt-out. Done in a temp dir
+    // so nothing is written into the repo tree.
+    const tmp = mkdtempSync(join(tmpdir(), 'reach-'));
+    try {
+      const scriptsDir = join(tmp, 'scripts');
+      mkdirSync(scriptsDir, { recursive: true });
+      writeFileSync(join(scriptsDir, 'cli-swarm.mjs'), 'import { UNSAFE_NO_CONTENT_GATE } from "../src/investigation/content-gate.js";\n');
+      writeFileSync(join(scriptsDir, 'benign.mjs'), 'export const ok = 1;\n');
+      const offenders = walkCode(scriptsDir, 'scripts').filter((f) =>
+        OPT_OUT_RE.test(readFileSync(join(scriptsDir, f.replace(/^scripts\//, '')), 'utf8')),
+      );
+      expect(offenders).toContain('scripts/cli-swarm.mjs');
+      expect(offenders).not.toContain('scripts/benign.mjs');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it('no source selects the opt-out from env or config', () => {
-    // No file reads process.env near the opt-out, nor assigns UNSAFE_NO_CONTENT_GATE conditionally.
-    const offenders = files.filter((f) => {
-      const src = readFileSync(join(SRC, f), 'utf8');
-      return /UNSAFE_NO_CONTENT_GATE/.test(src) && /process\.env/.test(src);
+    const offenders = walkCode(SRC, 'src').filter((f) => {
+      const src = readFileSync(join(ROOT, f), 'utf8');
+      return OPT_OUT_RE.test(src) && /process\.env/.test(src);
     });
     expect(offenders).toEqual([]);
   });
