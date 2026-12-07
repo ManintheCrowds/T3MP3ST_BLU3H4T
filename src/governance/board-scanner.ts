@@ -519,9 +519,21 @@ function tryOctalEscapes(text: string): string | undefined {
 
 /** ASCII85 / base85 (optionally <~ ~> delimited) -> bytes, when the result is text. */
 function tryAscii85(text: string): string | undefined {
-  const m = text.match(/<~([\s\S]{20,}?)~>/) ?? (/^[\x21-\x75\s]{25,}$/.test(text.trim()) ? [null, text.trim()] as unknown as RegExpMatchArray : null);
-  if (!m) return undefined;
-  const body = m[1].replace(/\s+/g, '');
+  // Locate the <~ ... ~> body with indexOf (linear) rather than a lazy regex, which
+  // backtracks to the end for every <~ when no ~> follows (Auditor r3-H1, quadratic).
+  let raw: string | undefined;
+  const start = text.indexOf('<~');
+  if (start >= 0) {
+    const end = text.indexOf('~>', start + 2);
+    if (end > start + 2) raw = text.slice(start + 2, end);
+  }
+  if (raw === undefined) {
+    const trimmed = text.trim();
+    // A bare (undelimited) body: ~ (0x7E) is outside this range, so a stray <~ with no ~> never matches here.
+    if (/^[\x21-\x75\s]{25,}$/.test(trimmed)) raw = trimmed;
+  }
+  if (raw === undefined) return undefined;
+  const body = raw.replace(/\s+/g, '');
   if (body.length < 20 || /[^\x21-\x75]/.test(body)) return undefined;
   const bytes: number[] = [];
   for (let i = 0; i < body.length; i += 5) {
@@ -685,8 +697,10 @@ function scanLayer(text: string, depth: number, maxDepth: number, budget: Budget
   for (const n of tryNumericSequence(canon)) decodedLayers.push(n);
   const octal = tryOctalEscapes(canon);
   if (octal) decodedLayers.push(octal);
+  if (!budget.tick()) return;
   const a85 = tryAscii85(text);
   if (a85) decodedLayers.push(a85);
+  if (!budget.tick()) return;
   const morse = tryMorse(canon);
   if (morse) decodedLayers.push(morse);
   if (decodedLayers.length === 0) return;
@@ -728,6 +742,9 @@ export function scanText(input: string, options: ScanOptions = {}): ScanResult {
   const acc: Acc = { injection: new Set(), reversal: new Set(), hostile: new Set(), encodedSecret: false };
   structuralSignals(input, acc);
   scanLayer(input, 0, options.maxDepth ?? 4, budget, acc);
+  // Final checkpoint: the decoders run after the last in-loop tick, so an overrun there must still
+  // flip the budget to exhausted and fail closed rather than return a clean verdict (Auditor r3-H1).
+  budget.tick();
   const rules = [...acc.injection, ...acc.reversal, ...acc.hostile];
   if (budget.exhausted) rules.push('budget_exhausted');
   if (acc.encodedSecret) rules.push('encoded_secret');

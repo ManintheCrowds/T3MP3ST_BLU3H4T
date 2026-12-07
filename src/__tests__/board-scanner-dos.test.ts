@@ -8,7 +8,7 @@ import { DEFAULT_SCANNER_MAX_CHARS, ScannerInputError, scanText } from '../gover
  * deadline. The join is now linear and the boundary runs are bounded.
  */
 describe('board scanner: linear-time under adversarial runs', () => {
-  const CHARS = ['A', '=', '-', '#', '*', '_', '/', '0', 'x', 'a1', 'ab', '/-', 'A=', '\u0301', '\u{E0041}', '\n', ' \t\n', '\n\n[', ']: '];
+  const CHARS = ['A', '=', '-', '#', '*', '_', '/', '0', 'x', 'a1', 'ab', '/-', 'A=', '\u0301', '\u{E0041}', '\n', ' \t\n', '\n\n[', ']: ', '<~', '<~ ', '[', '![', '![a](http://x', 'DAN '];
   for (const unit of CHARS) {
     it(`256 KB of ${JSON.stringify(unit)} is bounded by the deadline, not quadratic`, () => {
       const s = unit.repeat(Math.ceil(262_144 / unit.length));
