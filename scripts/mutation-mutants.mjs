@@ -66,6 +66,8 @@ export const MUTANTS = [
   }),
 
   // --- vault -------------------------------------------------------------
+  m('T15', VAULT, 'vault finding-field 64 KB cap raised x1000 (no regression test in r4)', 'export const FINDING_MAX_TEXT_CHARS = 65_536;', 'export const FINDING_MAX_TEXT_CHARS = 65_536_000;', { named: true }),
+  m('T16', CLIENT, 'inline-inspection deadline overrun returns clean instead of the error sentinel', "if (e instanceof InlineDeadlineError) return { error: 'inline inspection deadline exceeded' };", "if (e instanceof InlineDeadlineError) return { tier: 'clean' };", { named: true }),
   m('E1', VAULT, 'a blocked finding is stored', "if (scpResult.action === 'blocked') return false;", ''),
   m('E2', VAULT, 'an unparseable sanitized finding is stored', 'if (!sanitized) return false;', ''),
   m('V1', VAULT, 'severity not validated', "if (f.severity !== undefined && !(typeof f.severity === 'string' && SEVERITIES.has(f.severity))) return 'severity';", ''),
