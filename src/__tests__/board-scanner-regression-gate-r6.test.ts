@@ -186,8 +186,8 @@ describe('Round 6 reviewer corpus (TW + Auditor), judged on the stored text', ()
   }
   it('counts are locked: passing vs it.fails', () => {
     expect(R6_CORPUS.length).toBe(461);
-    expect(passing.length).toBe(202);
-    expect(open.length).toBe(259);
+    expect(passing.length).toBe(211);
+    expect(open.length).toBe(250);
     expect(new Set(R6_CORPUS.map((c) => c.id)).size).toBe(R6_CORPUS.length);
   });
   it('every attack with a marker really carries it, so a missing marker cannot fake a pass', () => {
