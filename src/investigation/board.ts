@@ -30,6 +30,7 @@ import {
   type IntentState,
   type ReasonLockState,
 } from './content-gate.js';
+import { brandBoardView } from './view-brand.js';
 import { BOARD_EVENT_VERSION, type BoardEvent, type BoardEventBody, type PrincipalRef } from './events.js';
 import { exportBoard, type BoardExportFormat } from './export.js';
 import { ContentGateFailure, DEFAULT_CONTENT_GATE_TIMEOUT_MS, callGate, checkReadVerdictShape, checkReadView, checkWriteVerdict, deepFreeze } from './gate-call.js';
@@ -742,7 +743,7 @@ export class InvestigationBoard {
     const view = this.#budgeted(this.#snapshot());
     const cacheKey = this.#verdictCacheKey(by, view);
     const cached = cacheKey ? this.#verdictCache.get(cacheKey) : undefined;
-    if (cached) return deepFreeze({ ...structuredClone(cached), generatedAt: view.generatedAt });
+    if (cached) return brandBoardView(deepFreeze({ ...structuredClone(cached), generatedAt: view.generatedAt }));
     // The gate gets its own copy; its verdict is checked against `view`.
     const offered = structuredClone(view);
     const verdict = await this.#gated(async () => {
@@ -756,7 +757,7 @@ export class InvestigationBoard {
       if (this.#verdictCache.size >= VERDICT_CACHE_SIZE) this.#verdictCache.delete(this.#verdictCache.keys().next().value as string);
       this.#verdictCache.set(cacheKey, verdict.view);
     }
-    return verdict.view;
+    return brandBoardView(verdict.view);
   }
 
   /** Exports the graph as `by` may see it. Goes through read(), so the content gate applies. */

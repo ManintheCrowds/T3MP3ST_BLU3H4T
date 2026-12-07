@@ -1,10 +1,11 @@
 /** Auditor r2-L3: a caller-built view may not forge operator provenance on a non-operator node. */
 import { describe, expect, it } from 'vitest';
 import type { BoardView } from '../investigation/content-gate.js';
+import { brandBoardView } from '../investigation/view-brand.js';
 import { PromptRenderError, renderBoardPrompt } from '../investigation/prompt.js';
 
 const view = (nodes: Array<Record<string, unknown>>): BoardView =>
-  ({ missionId: 'mission-1', generatedAt: '2026-12-06T12:00:00.000Z', contentGate: 'configured', nodes, edges: [], anchors: [], intents: [] }) as unknown as BoardView;
+  brandBoardView(({ missionId: 'mission-1', generatedAt: '2026-12-06T12:00:00.000Z', contentGate: 'configured', nodes, edges: [], anchors: [], intents: [] }) as unknown as BoardView);
 
 describe('view provenance consistency (Auditor r2-L3)', () => {
   it('rejects a fact that claims a trusted operator_human origin', () => {

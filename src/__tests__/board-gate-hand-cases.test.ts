@@ -19,6 +19,7 @@ import { EvidenceVault } from '../evidence/index.js';
 import { KillChainPhase } from '../types/index.js';
 import { InvestigationBoard, BoardError } from '../investigation/board.js';
 import type { BoardContentGate, BoardView } from '../investigation/content-gate.js';
+import { brandBoardView } from '../investigation/view-brand.js';
 import { BoardAuthority, type Principal } from '../investigation/principals.js';
 import { exportBoardMermaid } from '../investigation/export.js';
 import { outsideEnvelope, renderBoardPrompt } from '../investigation/prompt.js';
@@ -77,7 +78,7 @@ async function codeOf(p: Promise<unknown>): Promise<string | undefined> {
 }
 
 function view(nodes: Array<Record<string, unknown>>): BoardView {
-  return { missionId: 'mission-1', generatedAt: '2026-12-06T12:00:00.000Z', contentGate: 'configured', nodes: nodes.map((n, i) => ({ id: `n${i}`, kind: 'fact', creator: 'worker-a', ...n })), edges: [], anchors: [], intents: [] } as unknown as BoardView;
+  return brandBoardView({ missionId: 'mission-1', generatedAt: '2026-12-06T12:00:00.000Z', contentGate: 'configured', nodes: nodes.map((n, i) => ({ id: `n${i}`, kind: 'fact', creator: 'worker-a', ...n })), edges: [], anchors: [], intents: [] } as unknown as BoardView);
 }
 
 async function gatedRead(nodes: Array<Record<string, unknown>>): Promise<BoardView | undefined> {

@@ -1,13 +1,14 @@
 /** Mutants R3 and R9: operator text is rendered first, and an unlabelled node is never trusted. */
 import { describe, expect, it } from 'vitest';
 import type { BoardView } from '../investigation/content-gate.js';
+import { brandBoardView } from '../investigation/view-brand.js';
 import { renderBoardPrompt } from '../investigation/prompt.js';
 
 function records(prompt: ReturnType<typeof renderBoardPrompt>): Array<Record<string, unknown>> {
   return prompt.messages[1].content.split('\n').slice(1, -1).map((line) => JSON.parse(line));
 }
 
-const view = (nodes: Array<Record<string, unknown>>): BoardView => ({ missionId: 'mission-1', generatedAt: '2026-12-06T12:00:00.000Z', contentGate: 'configured', nodes, edges: [], anchors: [], intents: [] }) as unknown as BoardView;
+const view = (nodes: Array<Record<string, unknown>>): BoardView => brandBoardView(({ missionId: 'mission-1', generatedAt: '2026-12-06T12:00:00.000Z', contentGate: 'configured', nodes, edges: [], anchors: [], intents: [] }) as unknown as BoardView);
 
 describe('prompt ordering and defaults', () => {
   it('R3 / GP06: operator goals and hints render before worker nodes, whatever the creation order', () => {

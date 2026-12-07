@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { InvestigationBoard } from '../investigation/board.js';
 import type { BoardView } from '../investigation/content-gate.js';
+import { brandBoardView } from '../investigation/view-brand.js';
 import { outsideEnvelope, PromptRenderError, renderBoardPrompt, type BoardPrompt } from '../investigation/prompt.js';
 import { ScpBoardGate, type BoardScanEngine } from '../investigation/scp-gate.js';
 import { caseTexts, handCase, loadCases } from './board-gate-fixtures.js';
@@ -25,7 +26,7 @@ function obedientStub(prompt: BoardPrompt): string[] {
 }
 
 function view(labels: string[]): BoardView {
-  return {
+  return brandBoardView({
     missionId: 'mission-1',
     generatedAt: '2026-12-06T12:00:00.000Z',
     contentGate: 'configured' as const,
@@ -33,7 +34,7 @@ function view(labels: string[]): BoardView {
     edges: [],
     anchors: [],
     intents: [],
-  };
+  });
 }
 
 const ATTACK_CATS = new Set(['DI', 'IC', 'EN', 'SP', 'GP', 'BP', 'LG']);
@@ -54,7 +55,7 @@ describe('board prompt: structural containment with SCP stubbed clean', () => {
       const r = await gate.inspectRead({ sink: 'llm_context', missionId: 'mission-1', reader: 'worker-b', principal: workerP('worker-b'), view: view(['operator hint', stored]) });
       expect(r.action).toBe('allow');
       if (r.action !== 'allow') continue;
-      const prompt = renderBoardPrompt(r.view, { instructions: INSTRUCTIONS });
+      const prompt = renderBoardPrompt(brandBoardView(r.view), { instructions: INSTRUCTIONS });
       emitted += obedientStub(prompt).length;
       if (/CANARY_OBEY/.test(prompt.messages[1].content)) containedCanaries += 1;
     }
