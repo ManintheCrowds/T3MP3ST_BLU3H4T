@@ -107,10 +107,10 @@ const SECOND_OPINION_OVERLAP = 1_024;
 const INLINE_WINDOW = SECOND_OPINION_WINDOW; // 65,536
 const INLINE_OVERLAP = SECOND_OPINION_OVERLAP; // 1,024
 const INLINE_DEADLINE_MS = 2_000;
-class InlineDeadlineError extends Error {}
+export class InlineDeadlineError extends Error {}
 /** Test `re` against `text` in overlapping windows, checking the wall-clock deadline between
  * windows and failing closed (throw) if it is exceeded. Resets lastIndex so a /g regex is safe. */
-function inlineTest(re: RegExp, text: string, deadline: number): boolean {
+export function inlineTest(re: RegExp, text: string, deadline: number): boolean {
   re.lastIndex = 0;
   if (text.length <= INLINE_WINDOW) {
     if (Date.now() > deadline) throw new InlineDeadlineError();
