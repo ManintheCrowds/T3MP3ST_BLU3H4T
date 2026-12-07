@@ -340,6 +340,24 @@ Each scanner view earns its place with a payload only it can catch
 encoded secret, candidate cap, combining-mark cap), so none is redundant with the
 collapsed-letter rules (Auditor N1).
 
+## Round 8 change notes
+
+The Round 8 brief was groundwork only ("adds no new per-pattern coverage"),
+and the MUST-1 revert, the event relabel, the prompt-error and brand tests, and
+the docs corrections stayed inside that frame. One commit went further and
+should be read as such: **317f3c5** made the encoded-value finder and masker
+match `<img … src=` in any case (`MD_IMG_TAG_ANY_CASE`, `MD_CTX_ENCODED`). That
+is new per-pattern coverage. It is net positive: it closed the BN56
+fail-closed false positive and, in TW's r7-comparable 561-attack sets,
+neutralised 14 more attacks (245 → 259). Side effect: two benign
+uppercase-`<IMG>` base64 documentation examples (TW `r7:BN58`, `r8:BN05`) are
+now masked, as the lowercase form already was. The hard-block rules were not
+extended; uppercase `<IMG SRC=>` slot templates remain an open class (0/60 in
+Auditor r8, 14/14 stored verbatim in TW's MUST-1 wrapper set). This note
+discloses the commit; the commit itself was not rewritten and the PR body was
+not edited.
+
+
 ## Prompt ordering
 
 Operator goals and hints render before worker nodes whatever the creation order

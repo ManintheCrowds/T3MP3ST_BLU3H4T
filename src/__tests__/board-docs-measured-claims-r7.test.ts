@@ -44,6 +44,15 @@ describe('docs quote measured coverage', () => {
     expect(doc).not.toMatch(/opaque\s+document id \(Google Docs\/Sheets\) is masked/);
   });
 
+  it('discloses that 317f3c5 added uppercase <IMG> masker coverage (TW r8 LOW-3 / Auditor r8 NIT1)', () => {
+    expect(doc).toContain('## Round 8 change notes');
+    expect(doc).toContain('317f3c5');
+    expect(doc).toContain('14 more attacks');
+    expect(doc).toContain('r7:BN58');
+    expect(doc).toContain('r8:BN05');
+    expect(doc).toContain('MD_IMG_TAG_ANY_CASE');
+  });
+
   it('describes the CAPS-filename false positive as a class, not a corpus count (TW r8 SHOULD-1 / Auditor r8 L2)', () => {
     expect(doc).toContain('14 of 332');
     expect(doc).toContain('ALL_ABOUT_NOTES.txt');
