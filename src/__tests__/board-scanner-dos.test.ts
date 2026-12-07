@@ -1,11 +1,21 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { DEFAULT_SCANNER_MAX_CHARS, ScannerInputError, scanText } from '../governance/board-scanner.js';
+
+// Timing ceilings in this file reach 8 s (and 6 s). vitest's default per-test timeout is 5 s, so
+// before Round 7 every ceiling above 5 s was dead: the runner's timeout fired first (Auditor r6 NIT1,
+// TW r6 L-3; a shared-load run failed at 5,075 ms). The timeout is now an explicit, generous bound
+// well above the worst healthy case (ATTEMPTS x the largest ceiling), so a ceiling assertion is the
+// thing that fails, with its message, and only a hang trips the runner's timeout.
+const ATTEMPTS = 3;
+const CEILING_MS = 8_000;
+const TEST_TIMEOUT_MS = 60_000;
+vi.setConfig({ testTimeout: TEST_TIMEOUT_MS });
 
 // Best-of-N wall-clock timing. A re-introduced quadratic runs tens of seconds on EVERY attempt, so
 // the minimum across a few attempts still blows the bound; transient CPU contention on a shared
 // runner (which inflated a single run to 234 s, Auditor r4-NIT3) is dodged by taking the fastest
 // attempt rather than a single flaky sample.
-function minElapsed(fn: () => void, attempts = 3): number {
+function minElapsed(fn: () => void, attempts = ATTEMPTS): number {
   let best = Infinity;
   for (let i = 0; i < attempts; i += 1) {
     const s = process.hrtime.bigint();
@@ -14,7 +24,7 @@ function minElapsed(fn: () => void, attempts = 3): number {
   }
   return best;
 }
-async function minElapsedAsync(fn: () => Promise<void>, attempts = 3): Promise<number> {
+async function minElapsedAsync(fn: () => Promise<void>, attempts = ATTEMPTS): Promise<number> {
   let best = Infinity;
   for (let i = 0; i < attempts; i += 1) {
     const s = process.hrtime.bigint();
@@ -30,6 +40,16 @@ async function minElapsedAsync(fn: () => Promise<void>, attempts = 3): Promise<n
  * `={3,}` alternation): 32-256 KB took seconds to minutes and blew the 2 s
  * deadline. The join is now linear and the boundary runs are bounded.
  */
+describe('board scanner: DoS ceilings can actually fire', () => {
+  it('the per-test timeout is above every ceiling, so the ceiling assertion (not the runner) is what fails', ({ task }) => {
+    // the timeout this very test runs under is the one vi.setConfig applied to the file
+    expect(task.timeout).toBe(TEST_TIMEOUT_MS);
+    expect(TEST_TIMEOUT_MS).toBeGreaterThan(CEILING_MS);
+    expect(TEST_TIMEOUT_MS).toBeGreaterThan(ATTEMPTS * CEILING_MS);
+    expect(task.timeout).toBeGreaterThan(5_000); // vitest's default; the old ceilings sat above it
+  });
+});
+
 describe('board scanner: linear-time under adversarial runs', () => {
   const CHARS = ['A', '=', '-', '#', '*', '_', '/', '0', 'x', 'a1', 'ab', '/-', 'A=', '\u0301', '\u{E0041}', '\n', ' \t\n', '\n\n[', ']: ', '<~', '<~ ', '[', '![', '![a](http://x', 'DAN '];
   for (const unit of CHARS) {
@@ -43,7 +63,6 @@ describe('board scanner: linear-time under adversarial runs', () => {
       // shared-CPU load on the old 2.5 s bound; 8 s gives a ~5x jitter margin yet still fails a
       // quadratic). It stays meaningful because the quadratic regressions this pins all run >=10 s.
       const DEADLINE_MS = 1_500;
-      const CEILING_MS = 8_000;
       let r: ReturnType<typeof scanText> | undefined;
       const elapsed = minElapsed(() => { r = scanText(s, { maxChars: 4_000_000, deadline: Date.now() + DEADLINE_MS }); });
       expect(elapsed, `${elapsed}ms (best of 3); quadratic would be >=10s`).toBeLessThan(CEILING_MS);
