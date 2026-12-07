@@ -50,7 +50,7 @@ export interface RenderOptions {
 }
 
 export class PromptRenderError extends Error {
-  constructor(readonly code: 'instructions_contain_board_text' | 'instructions_contain_marker' | 'bad_view' | 'unbranded_view' | 'foreign_view') {
+  constructor(readonly code: 'instructions_contain_board_text' | 'instructions_contain_marker' | 'bad_view' | 'missing_board' | 'unbranded_view' | 'foreign_view') {
     super(`board prompt refused: ${code}`);
     this.name = 'PromptRenderError';
   }
@@ -104,6 +104,8 @@ export function renderBoardPrompt(view: BoardView, options: RenderOptions): Boar
   // node-level provenance checks alone cannot tell a real operator hint from a forged one.
   // Round 7: the brand is bound to the board and mission that minted it, so a genuinely branded
   // view from a different board (Auditor r6 NIT2) is refused as well.
+  // TW r7 LOW-2: a missing board is a caller error with its own code, not a raw TypeError.
+  if (!options || typeof options !== 'object' || !options.board || typeof options.board !== 'object') throw new PromptRenderError('missing_board');
   const brand = viewBrandStatus(view, options.board);
   if (brand === 'unbranded') throw new PromptRenderError('unbranded_view');
   if (brand === 'foreign') throw new PromptRenderError('foreign_view');
