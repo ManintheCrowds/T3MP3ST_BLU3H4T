@@ -86,7 +86,7 @@ describe('SCP client: the = / - / newline paths are bounded (Auditor H1 vault+cl
 
 describe('board stays readable under many whitespace-heavy facts (persistent unreadable board, Auditor H1)', () => {
   it('writes 12 newline-padded facts and still reads the board inside the gate deadline', async () => {
-    let now = Date.parse('2026-12-06T12:00:00.000Z');
+    const now = Date.parse('2026-12-06T12:00:00.000Z');
     const gate = new ScpBoardGate();
     const opts: BoardOptions = { missionId: 'mission-1', scope: ['app.example.invalid', '192.0.2.10'], authority: DOS_AUTH, assetIds: ['asset-1'], claimTtlMs: 60_000, reasonTtlMs: 60_000, clock: () => now, contentGate: gate };
     const board = new InvestigationBoard(opts);
