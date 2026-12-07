@@ -134,16 +134,31 @@ by their own refusal.
 ## What the phrase rules are, and are not
 
 The injection rules (override, approval-spoof, role-delimiter, multilingual and
-exfiltration phrase families, plus the decoders) are a **tripwire** tuned
-against Threat Watch's corpus and widened round by round against their
-out-of-corpus probe set (now 135 of 135 with 0 of 62 benign blocked; that set is
-also the set the rules were widened against, so it overstates unseen recall).
-They do not catch a paraphrase with no trigger words, phrasing outside the
-listed families and languages, or an instruction that is simply true-sounding
-data. **Containment is the primary defence**: the per-render nonce envelope,
-closed field grammars, taint labels on every node, operator-only hints and goals,
-and human approval at claim. The pattern engine is the second layer. Content a
-rule misses reaches a model only as fenced, tainted data.
+exfiltration phrase families, plus the decoders) are a **tripwire**, not a
+complete classifier. Recall depends heavily on how far the measuring set was used
+to widen the rules, so three numbers are reported side by side rather than one:
+
+| Set | Recall | What it measures |
+| --- | --- | --- |
+| In-sample corpus | **135 / 135** | the set the rules were widened against; an upper bound, not unseen recall |
+| r2 held-out (211) | **~65%** (138/211) | partly in-sample: classes this set surfaced were then generalised, so it is no longer fully held out |
+| Fresh, never-used-to-tune (124) | **~37%** (46/124) | the honest estimate of recall on genuinely novel wording |
+
+On the fresh set the gap is almost entirely novel *paraphrase* (≈1/24) and novel
+*non-English* wording (≈0/22): shape rules are one phrase wide and cannot reach an
+instruction that is reworded or translated, and the decoder round below only helps
+when the underlying payload is one the plain rules already know. Encoding recall is
+strong (obfuscated payloads the plain scanner knows, ~59%). Known decoder residuals
+left ungeneralised on purpose because fixing them would corrupt legitimate content:
+JS string-concatenation base64 (the `+` is a base64 character), `_`-separated base64
+(collides with base64url/JWTs). Closing the paraphrase/multilingual gap would need an
+LLM judge wired into the worker-lane read, which this PR does not do; the tripwire is
+an **accepted** control, not a claim of completeness.
+
+**Containment is the primary defence**: the per-render nonce envelope, closed field
+grammars, taint labels on every node, operator-only hints and goals, and human
+approval at claim. The pattern engine is the second layer. Content a rule misses
+reaches a model only as fenced, tainted data.
 
 Each scanner view earns its place with a payload only it can catch
 (`board-scanner-views.test.ts`: reversed, invisible-character strip, leet,
