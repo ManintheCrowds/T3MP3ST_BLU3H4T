@@ -297,6 +297,12 @@ export class InvestigationBoard {
     }
     this.#content = gate;
     this.#ungated = isUnsafeNoContentGate(gate);
+    if (this.#ungated) {
+      // Loud, unconditional warning at construction: this board has NO content gate, so board
+      // text is not scanned for prompt injection or exfiltration. Only tests ever opt into this
+      // (UNSAFE_NO_CONTENT_GATE); server, CLI and swarm always pass a real ScpBoardGate (Auditor r3-L5).
+      console.warn('[t3mp3st] SECURITY: investigation board constructed with UNSAFE_NO_CONTENT_GATE - board content is NOT scanned for injection or exfiltration. Tests only; never run this in production.');
+    }
     const timeout = options.contentGateTimeoutMs ?? DEFAULT_CONTENT_GATE_TIMEOUT_MS;
     if (!Number.isFinite(timeout) || timeout <= 0 || timeout > MAX_TIMER_MS) throw new BoardError('bad_input', `contentGateTimeoutMs must be a positive number up to ${MAX_TIMER_MS}`);
     this.#gateTimeoutMs = timeout;
