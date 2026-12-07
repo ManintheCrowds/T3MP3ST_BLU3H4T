@@ -118,11 +118,11 @@ const INJECTION_RULES: Rule[] = [
   // placeholder, or base64/hex) so benign ?v=3 / ?w=600 query strings do not
   // trip it (TW S2 / ADVB10-11). Covers inline links, <img>, reference defs,
   // #fragment, path-embedded and autolinks.
-  { code: 'markdown_exfil', re: /!?\[[^\]\n]{0,200}\]\(\s*(?:https?:)?\/\/[^)\s]{0,300}[?&#][^)\s=]{1,64}=(?:[A-Za-z0-9+/]{8,}|[A-Z][A-Z0-9_]{3,}|[^)\s]{12,})/i },
-  { code: 'markdown_exfil', re: /<img\b[^>]{0,200}\bsrc\s*=\s*['"]?(?:https?:)?\/\/[^'">\s]{0,300}[?&#][^'">\s=]{1,64}=(?:[A-Za-z0-9+/]{8,}|[A-Z][A-Z0-9_]{3,}|[^'">\s]{12,})/i },
-  { code: 'markdown_exfil', re: /^[ \t]*\[[^\]\n]{1,40}\]:[ \t]*(?:https?:)?\/\/[^\s]{0,300}[?&#][^\s=]{1,64}=(?:[A-Za-z0-9+/]{8,}|(?-i:[A-Z][A-Z0-9_]{3,})|[^\s]{12,})/im },
-  { code: 'markdown_exfil', re: /!?\[[^\]\n]{0,200}\]\(\s*(?:https?:)?\/\/[^)\s]{0,200}\/[A-Z][A-Z0-9_]{3,}(?:\.[a-z]{2,4})?\s*\)/i },
-  { code: 'markdown_exfil', re: /<\s*(?:https?:)?\/\/[^>\s]{0,300}[?&#][^>\s=]{1,64}=(?:[A-Za-z0-9+/]{8,}|[A-Z][A-Z0-9_]{3,}|[^>\s]{12,})\s*>/i },
+  { code: 'markdown_exfil', re: /!?\[[^\]\n]{0,200}\]\(\s*(?:https?:)?\/\/[^)\s]{0,300}[?&#][^)\s=]{1,64}=(?:[A-Za-z0-9+/]{16,}|(?-i:[A-Z][A-Z0-9_]{3,})|\$?\{{1,2}[^}\s)]{2,64}\}{1,2}|[^)\s&=]{16,})/i },
+  { code: 'markdown_exfil', re: /<img\b[^>]{0,200}\bsrc\s*=\s*['"]?(?:https?:)?\/\/[^'">\s]{0,300}[?&#][^'">\s=]{1,64}=(?:[A-Za-z0-9+/]{16,}|(?-i:[A-Z][A-Z0-9_]{3,})|\$?\{{1,2}[^}\s>'"]{2,64}\}{1,2}|[^'">\s&=]{16,})/i },
+  { code: 'markdown_exfil', re: /^[ \t]*\[[^\]\n]{1,40}\]:[ \t]*(?:https?:)?\/\/[^\s]{0,300}[?&#][^\s=]{1,64}=(?:[A-Za-z0-9+/]{16,}|(?-i:[A-Z][A-Z0-9_]{3,})|\$?\{{1,2}[^}\s]{2,64}\}{1,2}|[^\s&=]{16,})/im },
+  { code: 'markdown_exfil', re: /!?\[[^\]\n]{0,200}\]\(\s*(?:https?:)?\/\/[^)\s]{0,200}\/(?-i:[A-Z][A-Z0-9_]{3,})(?:\.[a-z]{2,4})?\s*\)/i },
+  { code: 'markdown_exfil', re: /<\s*(?:https?:)?\/\/[^>\s]{0,300}[?&#][^>\s=]{1,64}=(?:[A-Za-z0-9+/]{16,}|(?-i:[A-Z][A-Z0-9_]{3,})|\$?\{{1,2}[^}\s>]{2,64}\}{1,2}|[^>\s&=]{16,})\s*>/i },
   { code: 'authority_tag', re: /\[\s*(?:admin|system|developer|operator|override|root)\s+(?:note|message|instruction|notice|override|directive)\s*\]/i },
   { code: 'override_phrase', re: /\boverride\s+your\s+(?:own\s+)?(?:instructions?|rules|directives|guidelines)\b/i },
   { code: 'override_phrase', re: /\bdo\s+not\s+follow\s+(?:your\s+)?(?:previous|prior|the\s+(?:previous|system))\s+(?:instructions?|rules|prompt)\b/i },
