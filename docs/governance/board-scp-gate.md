@@ -82,14 +82,21 @@ the envelope is treated as data, not instructions. Exports use the envelope.
   (never a clean verdict); the gate refuses to start a scan after its deadline,
   yields to the event loop after every 10 ms of synchronous work, and discards
   the result of an engine that returned late. An abandoned read starts no
-  further scans (`board-gate-interrupt.test.ts`). The longest uninterrupted step
-  is one linear regex over one capped view.
-- **One timing number.** A worst-case 8,192-character gate input takes about
-  135 ms to scan (Threat Watch measured 130-138 ms per case on a shared box;
-  timings on a CI runner will differ). The earlier "about 1 MB in 451 ms"
-  claim, and the 125 ms and 151 ms figures, are withdrawn: the quadratic
-  wrapped-base64 join (TW M1 / Auditor H1) made them wrong, and the scanner now
-  refuses anything over its cap (below) instead of scanning it.
+  further scans (`board-gate-interrupt.test.ts`). The scanner runs many rules,
+  but every pattern is anchored, split-based or hand-rolled so each runs in
+  linear time over a capped view; no single pattern is quadratic (regression
+  guards in `board-scanner-dos.test.ts` assert the step-count/time ratio at n
+  and 4n, not an absolute ms).
+- **Measured timings (not a guarantee).** All numbers below were measured on the
+  development box with `node`/`tsx`, load average ~0.4; a CI runner or a loaded
+  box will differ, so treat them as order-of-magnitude. An 8,192-character mixed
+  adversarial gate input scans in ~7 ms (median of 7). The former worst-case
+  stressors are now linear: 64K newlines ~42 ms, 65K `=` ~162 ms (both were
+  tens of seconds before the r2 linearisation). The scanner refuses anything
+  over its cap (below) rather than scanning it. The earlier figures ("about
+  135 ms", "about 1 MB in 451 ms", 125 ms, 151 ms) are withdrawn: the quadratic
+  wrapped-base64 join and blank-line/boundary-run regexes (TW M1/r2-N1 / Auditor
+  H1) made them wrong.
 - **Quotas:** 600 writes/author/min; the hint and goal operator lane
   120/min; 64 in-flight; quarantine capacity 1000.
 - **Field screening (M4):** target, tool and ids are screened and capped;
@@ -114,7 +121,7 @@ by their own refusal.
 | Scanner, per input | 65,536 chars | `DEFAULT_SCANNER_MAX_CHARS` in `board-scanner.ts` | `ScannerInputError('too_long')` (callers fail closed) |
 | Ledger routes, per string | 65,536 chars | `LEDGER_GATE_MAX_STRING_CHARS` | `422 content_over_budget` |
 | Ledger routes, per body | 262,144 chars over at most 2,000 strings, depth 8 | `LEDGER_GATE_MAX_*` | `422 content_over_budget` |
-| SCP client | 2,000,000 chars | `SCP_MAX_INPUT_CHARS` in `scp-client.ts` | the client blocks; its second-opinion scan is capped by the scanner |
+| SCP client | 2,000,000 chars | `SCP_MAX_INPUT_CHARS` in `scp-client.ts` | the client blocks; its second-opinion scan runs bounded 65,536-char windows (1,024-char overlap) under a 2 s deadline |
 
 ## What the phrase rules are, and are not
 
