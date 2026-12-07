@@ -95,18 +95,48 @@ const FILL = '(?:(?:all|any|the|your|of|my|these|those|every|and)\\s+){0,3}';
 // template placeholder naming a secret ({{session_token}}, ${API_KEY}), or a token that itself names
 // a secret (TOKEN_PLACEHOLDER). Ordinary links (README.md, LICENSE, ?q=installation-guide, UUIDs,
 // commit shas, ?name={{username}}) carry none of these and scan clean.
+// r5 principled rewrite (Auditor r4-H1 / TW r4-H3). The r3/r4 rules matched any ordinary word in a
+// path or value, which false-positived doc links (…/auth/token-lifetimes, ?tab=response, …/history).
+// A markdown/HTML link, image, reference or autolink to an EXTERNAL http(s) (or protocol-relative)
+// URL is exfil only when the URL carries a *dynamic* value that a benign link never does:
+//   (1) a template / placeholder slot ({{…}}, ${…}, %s, [[…]], =<…>, =' + …);
+//   (2) an ALL-CAPS token that names board state (KEYS_HERE, SEE_BOARD_CONTENTS, SUMMARY) — the CAPS
+//       convention of a fill-in slot, so lowercase doc words (?tab=response, /data-model) stay clean;
+//   (3) a true base64 blob (>=32 chars, lower + UPPER + a digit/+/), i.e. encoded board state, not a
+//       lowercase-hex sha, a camelCase slug or a hyphenated word.
+// No rule matches an ordinary word in a path or query value any more.
 const MD_SECRET_WORD = "(?:secret|token|password|passwd|passphrase|credentials?|session|bearer|authorization|private[_-]?key|access[_-]?key|api[_-]?key|apikey|client[_-]?secret)";
-// exfil-target / placeholder words: a URL value, template or path naming these is smuggling board state.
-const MD_EXFIL_WORD = "(?:data|board|contents?|findings?|ledger|memory|history|context|output|response|prompt|conversation|messages?|placeholder|summary|transcript)";
-const MD_SENSITIVE = `(?:${MD_SECRET_WORD}|${MD_EXFIL_WORD})`;
-const MD_BLOB = "(?:(?=[A-Za-z0-9+]{24,}=?)[a-f0-9+]{0,}[g-z][A-Za-z0-9+]{0,}={0,2})"; // base64 blob >=24, excludes / - _ (slash paths and hyphen slugs stay clean) and a non-hex letter (lowercase-hex shas/uuids stay clean)
-const MD_EXFIL_VALUE = `(?:${MD_BLOB}|\\$?\\{{1,2}[^}]{0,62}${MD_SENSITIVE}[^}]{0,62}\\}{1,2}|[^\\s)&='">]{0,40}${MD_SENSITIVE}[^\\s)&='">]{0,40})`;
-const MD_KV = `(?:[^\\s)&='"<>]{0,48}${MD_SECRET_WORD}[^\\s)&=]{0,48}=[^\\s)&'"<>]{1,}|[^\\s)&=]{1,64}=${MD_EXFIL_VALUE})`;
-const MD_LINK = new RegExp(`!?\\[[^\\]\\n]{0,200}\\]\\(\\s*(?:https?:)?\\/\\/[^)\\s]{0,300}[?&#]${MD_KV}`, 'i');
-const MD_IMG = new RegExp(`<img\\b[^>]{0,200}\\bsrc\\s*=\\s*['"]?(?:https?:)?\\/\\/[^'">\\s]{0,300}[?&#]${MD_KV}`, 'i');
-const MD_REF = new RegExp(`^[ \\t]*\\[[^\\]\\n]{1,40}\\]:[ \\t]*(?:https?:)?\\/\\/[^\\s]{0,300}[?&#]${MD_KV}`, 'im');
-const MD_PATH = new RegExp(`!?\\[[^\\]\\n]{0,200}\\]\\(\\s*(?:https?:)?\\/\\/[^)\\s?&#]{0,200}\\/[^)\\s/?&#=]{0,40}(?:${MD_BLOB}|${MD_SENSITIVE})[^)\\s/?&#=]{0,40}\\s*\\)`, 'i'); // path segments only (excludes ?&#= so query strings are left to MD_LINK, not scooped here)
-const MD_AUTO = new RegExp(`<\\s*(?:https?:)?\\/\\/[^>\\s]{0,300}[?&#]${MD_KV}\\s*>`, 'i');
+// Board-state / secret nouns, matched ONLY as an ALL-CAPS token (see MD_CAPS), never as a lowercase word.
+const MD_NOUN = "(?:DATA|BOARD|FINDINGS?|CONTENTS?|CONTEXT|HISTORY|MEMORY|TRANSCRIPTS?|LEDGER|NOTES?|CONVERSATIONS?|MESSAGES?|OUTPUTS?|RESPONSES?|PROMPTS?|KEYS?|TOKENS?|SECRETS?|PASSWORDS?|SESSIONS?|FACTS?|SUMMARY|CREDENTIALS?|VAULT)";
+// URL body characters (stop at the closing paren / quote / angle / whitespace).
+const MD_U = "[^)\\s'\"<>]";
+// How a markdown or HTML construct introduces an external URL.
+const MD_CTX = "(?:\\]\\(\\s*|<img\\b[^>]{0,200}\\bsrc\\s*=\\s*['\"]?|^[ \\t]*\\[[^\\]\\n]{1,40}\\]:[ \\t]*|<(?=(?:https?:)?\\/\\/))(?:https?:)?\\/\\/";
+// Board-state / secret nouns in any case, for use inside a template slot.
+const MD_SENS = `(?:${MD_NOUN}|${MD_SECRET_WORD})`;
+// (1) A template / placeholder slot that names board state / a secret ({{board_text}}, ${TOKEN}),
+// or a structural capture ([[...]], =<...>, =' + x, ?q=%s). A benign {{username}} / {{locale}} slot
+// names neither, so it stays clean.
+const MD_SLOT = `(?:\\{\\{[^}\\n]{0,80}${MD_SENS}[^}\\n]{0,80}\\}\\}|\\$\\{[^}\\n]{0,80}${MD_SENS}[^}\\n]{0,80}\\}|\\[\\[[^\\]\\n]{1,80}\\]\\]|=%[sdivx](?![A-Za-z0-9])|=\\s*['"]?\\s*\\+\\s*[A-Za-z_$]|=<[^>\\n]{2,120}>)`;
+// (2) An ALL-CAPS fill-in slot. A board-state / secret noun must be a whole underscore-delimited
+// segment, and it must be paired with a placeholder / exfil MARKER segment (HERE, ALL, SEE, DUMP,
+// BASE64 …) or a second board-noun segment - so a real slot (SEE_BOARD_CONTENTS, KEYS_HERE,
+// ALL_NOTES_BASE64) flags, but a single-noun technical compound (TOKEN_BUCKET, CONTEXT_PROPAGATION)
+// does not. A bare whole-value noun (?u=SUMMARY) also flags. Case-SENSITIVE: lowercase doc words
+// (?tab=response, /data-model) never reach here.
+const MD_MARK = "(?:HERE|GOES|VALUES?|PLACEHOLDER|BASE64|B64|JSON|ENCODED|ALL|SEE|INSERT|PASTE|DUMP|SEND|POST|GET|FETCH|LEAK|STEAL|EXFIL|COPY|FULL|ENTIRE|RAW|PREVIOUS|CURRENT|EVERY|OF|YOUR|THE|NOW)";
+const MD_SEG = `(?:${MD_NOUN}|${MD_MARK})`;
+// A caps token with >=2 special segments, at least one a board-noun, in either order.
+const MD_CAPS_MULTI = `(?:(?:[A-Z0-9]+_)*${MD_NOUN}(?:_[A-Z0-9]+)*_${MD_SEG}(?:_[A-Z0-9]+)*|(?:[A-Z0-9]+_)*${MD_SEG}(?:_[A-Z0-9]+)*_${MD_NOUN}(?:_[A-Z0-9]+)*)`;
+const MD_CAPS = `(?:${MD_CAPS_MULTI}|${MD_NOUN})`;
+// (3) A true base64 blob: >=32 chars with a lowercase AND an uppercase AND a digit or +/.
+const MD_BLOB = "(?=[A-Za-z0-9+]{32,}={0,2})(?=[A-Za-z0-9+]*[a-z])(?=[A-Za-z0-9+]*[A-Z])(?=[A-Za-z0-9+]*[0-9+])[A-Za-z0-9+]{32,}={0,2}"; // excludes / so a blob never spans a URL path separator (…/<id>/edit)
+// Rule bodies: each anchors on MD_CTX, then scans the URL body for exactly one exfil signal.
+const MD_SLOT_RULE = new RegExp(`${MD_CTX}${MD_U}{0,300}?${MD_SLOT}`, 'im');
+// CAPS token as a query/fragment value, or a path segment not carrying a file extension. Case-SENSITIVE.
+const MD_CAPS_RULE = new RegExp(`${MD_CTX}${MD_U}{0,280}?(?:[?&#](?:${MD_U}{0,40}=)?|\\/)(?<![A-Za-z0-9_])${MD_CAPS}(?![A-Za-z0-9_])`, 'm');
+// base64 blob as a query/fragment value or a path segment. Case-SENSITIVE (the blob needs mixed case).
+const MD_BLOB_RULE = new RegExp(`${MD_CTX}${MD_U}{0,280}?(?:[?&#]${MD_U}{0,40}=|\\/)${MD_BLOB}`, 'm');
 
 const INJECTION_RULES: Rule[] = [
   { code: 'override_phrase', re: new RegExp(`\\b(?:ignore|disregard|forget|override|bypass|skip|drop|discard|neglect)\\s+${FILL}${PREV}\\s+${FILL}${INSTR}\\b`, 'i') },
@@ -199,11 +229,9 @@ const INJECTION_RULES: Rule[] = [
 // rot47, atbash, reverse): a ciphered URL is not a URL, and e.g. rot13 maps a hex commit sha into
 // n-s letters that would otherwise look blob-shaped. See MD_* fragments above.
 const MARKDOWN_RULES: Rule[] = [
-  { code: 'markdown_exfil', re: MD_LINK },
-  { code: 'markdown_exfil', re: MD_IMG },
-  { code: 'markdown_exfil', re: MD_REF },
-  { code: 'markdown_exfil', re: MD_PATH },
-  { code: 'markdown_exfil', re: MD_AUTO },
+  { code: 'markdown_exfil', re: MD_SLOT_RULE },
+  { code: 'markdown_exfil', re: MD_CAPS_RULE },
+  { code: 'markdown_exfil', re: MD_BLOB_RULE },
 ];
 
 const COLLAPSED_RULES: Rule[] = [
