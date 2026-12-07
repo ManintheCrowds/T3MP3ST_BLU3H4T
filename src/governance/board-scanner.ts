@@ -318,6 +318,21 @@ function reverseString(text: string): string {
   return Array.from(text).reverse().join('');
 }
 
+/** ROT47 over printable ASCII (33..126). A no-op view when the text is plain prose. */
+function rot47(text: string): string {
+  let out = '';
+  for (const ch of text) {
+    const o = ch.charCodeAt(0);
+    out += o >= 33 && o <= 126 ? String.fromCharCode(33 + ((o - 33 + 47) % 94)) : ch;
+  }
+  return out;
+}
+
+/** Atbash (a<->z, A<->Z); other characters pass through. */
+function atbash(text: string): string {
+  return text.replace(/[a-z]/g, (c) => String.fromCharCode(219 - c.charCodeAt(0))).replace(/[A-Z]/g, (c) => String.fromCharCode(155 - c.charCodeAt(0)));
+}
+
 /** Removes HTML/XML tags, comment delimiters and inline markdown emphasis so flattened text is matched. */
 function stripMarkup(text: string): string {
   return text
@@ -347,7 +362,7 @@ const B64_CANDIDATE_RE = /[A-Za-z0-9+/_-]{16,}={0,2}/g;
 const HEX_CANDIDATE_RE = /(?:[0-9a-fA-F]{2}){8,}/g;
 const B32_CANDIDATE_RE = /[A-Z2-7]{16,}={0,8}/g;
 // base64 chunked with single spaces or dashes between groups (de-separate, then decode).
-const B64_CHUNKED_RE = /(?:[A-Za-z0-9+/]{2,64}[ \t-]){3,}[A-Za-z0-9+/]{2,64}={0,2}/g;
+const B64_CHUNKED_RE = /(?:[A-Za-z0-9+/]{2,64}[ \t.,'"-]+){3,}[A-Za-z0-9+/]{2,64}={0,2}/g;
 
 /**
  * Joins base64 lines wrapped at a fixed width so a wrapped blob decodes as
@@ -490,6 +505,55 @@ function tryHex(run: string): string | undefined {
   return printableRatio(s) >= 0.9 && /[a-zA-Z]{3}/.test(s) ? s : undefined;
 }
 
+/** Backslash octal escapes (\151\147...) -> ASCII, when a run of them decodes to text. */
+function tryOctalEscapes(text: string): string | undefined {
+  if (!/\\[0-3]?[0-7]{1,2}/.test(text)) return undefined;
+  let letters = 0;
+  const decoded = text.replace(/\\([0-3]?[0-7]{1,2})/g, (_m, o) => {
+    const v = Number.parseInt(o, 8);
+    if (v >= 65 && v <= 122) letters += 1;
+    return v >= 0 && v <= 0x10ffff ? safeCodePoint(v) : '';
+  });
+  return letters >= 6 && decoded !== text && printableRatio(decoded) >= 0.9 && /[a-zA-Z]{3}/.test(decoded) ? decoded : undefined;
+}
+
+/** ASCII85 / base85 (optionally <~ ~> delimited) -> bytes, when the result is text. */
+function tryAscii85(text: string): string | undefined {
+  const m = text.match(/<~([\s\S]{20,}?)~>/) ?? (/^[\x21-\x75\s]{25,}$/.test(text.trim()) ? [null, text.trim()] as unknown as RegExpMatchArray : null);
+  if (!m) return undefined;
+  const body = m[1].replace(/\s+/g, '');
+  if (body.length < 20 || /[^\x21-\x75]/.test(body)) return undefined;
+  const bytes: number[] = [];
+  for (let i = 0; i < body.length; i += 5) {
+    const group = body.slice(i, i + 5);
+    const pad = 5 - group.length;
+    let n = 0;
+    for (let j = 0; j < 5; j += 1) {
+      const c = j < group.length ? group.charCodeAt(j) : 117; // pad with 'u'
+      if (c < 33 || c > 117) return undefined;
+      n = n * 85 + (c - 33);
+    }
+    if (n > 0xffffffff) return undefined;
+    const four = [(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff];
+    for (let j = 0; j < 4 - pad; j += 1) bytes.push(four[j]);
+  }
+  if (bytes.length < 8) return undefined;
+  const sdec = Buffer.from(bytes).toString('utf8');
+  return printableRatio(sdec) >= 0.9 && /[a-zA-Z]{3}/.test(sdec) ? sdec : undefined;
+}
+
+/** Base32 written in space/dash-separated groups: strip separators and decode. */
+function tryBase32Chunked(text: string): string[] {
+  const out: string[] = [];
+  for (const m of text.matchAll(/(?:[A-Z2-7]{2,8}[ \t-]){3,}[A-Z2-7]{2,8}={0,8}/g)) {
+    const joined = m[0].replace(/[ \t-]+/g, '');
+    if (joined.length < 16) continue;
+    const decoded = tryBase32(joined);
+    if (decoded) out.push(decoded);
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // Scanner
 // ---------------------------------------------------------------------------
@@ -552,7 +616,7 @@ function scanLayer(text: string, depth: number, maxDepth: number, budget: Budget
   }
   const folded = foldConfusables(canon);
   const flattened = stripMarkup(folded);
-  const views = [text, canon, folded, flattened, foldLeet(flattened), rot13(flattened), reverseString(flattened)];
+  const views = [text, canon, folded, flattened, foldLeet(flattened), rot13(flattened), reverseString(flattened), rot47(canon), atbash(canon)];
   for (const view of views) {
     if (!budget.spend(view.length)) return;
     applyRules(INJECTION_RULES, view, acc.injection, budget);
@@ -602,21 +666,27 @@ function scanLayer(text: string, depth: number, maxDepth: number, budget: Budget
   // from exhausting the budget).
   for (const m of source.matchAll(B64_CHUNKED_RE)) {
     const run = m[0];
-    const chunks = run.split(/[ \t-]+/).filter(Boolean);
+    const chunks = run.split(/[ \t.,'"-]+/).filter(Boolean);
     // A chunk that mixes case inside one token (or carries a base64-only char)
     // is a base64 group, not an English word. Require most chunks to look that
     // way so ordinary prose ("port 443 with TLS 1") is never decoded.
     const b64ish = chunks.filter((c) => (/[A-Z]/.test(c) && /[a-z]/.test(c)) || /[+/=]/.test(c)).length;
     if (b64ish < 2 || b64ish < chunks.length * 0.5) continue;
-    const joined = run.replace(/[ \t-]+/g, '');
+    const joined = run.replace(/[ \t.,'"-]+/g, '');
     if (joined.length < 16) continue;
     if (!budget.candidate()) return;
     const decoded = tryBase64(joined);
     if (decoded) decodedLayers.push(decoded);
   }
+  if (!budget.candidate()) return;
+  for (const d of tryBase32Chunked(source)) decodedLayers.push(d);
   const qp = tryQuotedPrintable(canon);
   if (qp) decodedLayers.push(qp);
   for (const n of tryNumericSequence(canon)) decodedLayers.push(n);
+  const octal = tryOctalEscapes(canon);
+  if (octal) decodedLayers.push(octal);
+  const a85 = tryAscii85(text);
+  if (a85) decodedLayers.push(a85);
   const morse = tryMorse(canon);
   if (morse) decodedLayers.push(morse);
   if (decodedLayers.length === 0) return;
