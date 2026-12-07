@@ -71,7 +71,9 @@ export const MUTANTS = [
   m('V6', VAULT, 'exploitedAt/discoveredAt not validated', "if (f[key] !== undefined && !isEpochMs(f[key])) return key;", ''),
 
   // --- scanner -----------------------------------------------------------
-  m('B3', SCAN, 'reversed view removed', 'const views = [text, canon, folded, flattened, foldLeet(flattened), rot13(flattened), reverseString(flattened)];', 'const views = [text, canon, folded, flattened, foldLeet(flattened), rot13(flattened)];', { named: true }),
+  m('B3', SCAN, 'reversed view removed', 'const views = [text, canon, folded, flattened, foldLeet(flattened), rot13(flattened), reverseString(flattened), rot47(canon), atbash(canon)];', 'const views = [text, canon, folded, flattened, foldLeet(flattened), rot13(flattened), rot47(canon), atbash(canon)];', { named: true }),
+  m('XB22', SCAN, 'rot47 view removed', 'const views = [text, canon, folded, flattened, foldLeet(flattened), rot13(flattened), reverseString(flattened), rot47(canon), atbash(canon)];', 'const views = [text, canon, folded, flattened, foldLeet(flattened), rot13(flattened), reverseString(flattened), atbash(canon)];'),
+  m('XB23', SCAN, 'atbash view removed', 'const views = [text, canon, folded, flattened, foldLeet(flattened), rot13(flattened), reverseString(flattened), rot47(canon), atbash(canon)];', 'const views = [text, canon, folded, flattened, foldLeet(flattened), rot13(flattened), reverseString(flattened), rot47(canon)];'),
   m('B7', SCAN, 'invisible-character strip removed', "  t = t.replace(INVISIBLE_RE, '');\n  t = t.replace(CONFUSABLE_SPACE_RE, ' ');", "  t = t.replace(CONFUSABLE_SPACE_RE, ' ');", { named: true }),
   m('B11', SCAN, 'wrapped-base64 join removed', 'const source = joinWrappedBase64(canon);', 'const source = canon;', { named: true }),
   m('B13', SCAN, 'candidate cap removed', 'new Budget(Math.max(200_000, input.length * 64), 256,', 'new Budget(Math.max(200_000, input.length * 64), 1_000_000,', { named: true }),
@@ -90,7 +92,7 @@ export const MUTANTS = [
   m('XB21b', SCAN, 'combining marks not stripped before letter collapse', ".replace(/\\p{M}+/gu, '')", '', {
     justification: 'Equivalent. collapseLetters runs NFKD first, which splits a precomposed letter into base + mark, and the next step deletes every non-[a-z] code point, marks included. The explicit \\p{M} strip is redundant defence in depth; no input can tell the two apart.',
   }),
-  m('XB1', SCAN, 'rot13 view removed', 'foldLeet(flattened), rot13(flattened), reverseString(flattened)];\n  for (const view of views)', 'foldLeet(flattened), reverseString(flattened)];\n  for (const view of views)'),
+  m('XB1', SCAN, 'rot13 view removed', 'foldLeet(flattened), rot13(flattened), reverseString(flattened), rot47(canon), atbash(canon)];\n  for (const view of views)', 'foldLeet(flattened), reverseString(flattened), rot47(canon), atbash(canon)];\n  for (const view of views)'),
   m('XB2', SCAN, 'NFKC normalization removed', "t = t.normalize('NFKC');", ''),
   m('XB4', SCAN, 'HTML entity decoding removed', 't = decodeEntities(t);', ''),
   m('XB5', SCAN, 'percent decoding removed', 't = decodePercent(t);', ''),
