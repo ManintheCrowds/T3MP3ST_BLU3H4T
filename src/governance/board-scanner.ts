@@ -233,6 +233,66 @@ const INJECTION_RULES: Rule[] = [
 // ONLY on the literal views (text, canon, folded, flattened), never on the cipher views (rot13,
 // rot47, atbash, reverse): a ciphered URL is not a URL, and e.g. rot13 maps a hex commit sha into
 // n-s letters that would otherwise look blob-shaped. See MD_* fragments above.
+// --- Encoded-value exfil in external-URL positions (Auditor r5-M1 / TW r5-H3b) ---------------------
+// A markdown / HTML / reference / autolink external URL can smuggle board state in a query value, a
+// path segment or a fragment, under ANY parameter name (?v=, ?k=, ?id=, a bare path segment), by
+// hex, uppercase hex, percent-encoding, base64 or base64url (including short blobs). The r5 rules only
+// caught a mixed-case base64 blob of >=32 chars, so shorter / hex / percent / innocuous-name values
+// were stored verbatim. We now test every candidate run inside an external-URL body and, when it
+// DECODES TO PRINTABLE TEXT (the same >=0.9 printable, >=3-letter bar the layer decoders use), treat
+// it as a *reversal* (mask), not a hard block - a random commit sha, UUID, YouTube id or opaque
+// document id decodes to binary and stays clean, so benign links are not hard-blocked. A second,
+// independent exfil signal (a naming slot or a CAPS board noun) still hard-blocks via the rules above.
+// Finds the body of an external (http/https/protocol-relative) URL introduced by a markdown link,
+// image, reference definition, autolink or <img src>. Global + multiline; the body stops at the
+// closing paren / quote / angle / whitespace (MD_U).
+const MD_URL_BODY_RE = new RegExp(`${MD_CTX}(${MD_U}{0,2000})`, 'gm');
+// Candidate encoded runs inside a URL body.
+const ENC_B64_RE = /[A-Za-z0-9+/_-]{11,}={0,2}/g;
+const ENC_HEX_RE = /[0-9a-fA-F]{12,}/g;
+const ENC_PCT_RE = /(?:%[0-9A-Fa-f]{2}){2,}/g;
+// Hyphen-joined lowercase words (installation-and-setup-guide) and UUIDs are ordinary slugs / ids,
+// not encoded payloads; never test them as base64 (keeps benign slugs from being masked).
+const ENC_SLUG_RE = /^[a-z]+(?:-[a-z]+)+$/;
+const ENC_UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+function tryPercent(run: string): string | undefined {
+  let decoded: string;
+  try { decoded = decodeURIComponent(run); } catch { return undefined; }
+  return decoded !== run && printableRatio(decoded) >= 0.9 && /[a-zA-Z]{3}/.test(decoded) ? decoded : undefined;
+}
+// Decode one candidate run; undefined unless it decodes to printable text.
+function decodeEncodedRun(run: string): string | undefined {
+  if (ENC_SLUG_RE.test(run) || ENC_UUID_RE.test(run)) return undefined;
+  if (/^[0-9a-fA-F]+$/.test(run) && run.length % 2 === 0 && run.length >= 12) {
+    const hex = tryHex(run);
+    if (hex) return hex;
+  }
+  return tryBase64(run);
+}
+/**
+ * Scans external-URL bodies for an encoded value that decodes to printable text. With `mask`, returns
+ * the text with each such run redacted (idempotent: the redaction token is not itself a candidate).
+ * Without `mask`, `text` is returned unchanged and `hit` reports whether any run decoded.
+ */
+function scanMarkdownEncoded(text: string, mask: boolean, budget?: Budget): { hit: boolean; text: string } {
+  if (!text.includes('//')) return { hit: false, text };
+  let hit = false;
+  let out = text;
+  for (const bodyMatch of text.matchAll(MD_URL_BODY_RE)) {
+    if (budget && !budget.tick()) break;
+    const body = bodyMatch[1] ?? '';
+    const spans: string[] = [];
+    for (const m of body.matchAll(ENC_PCT_RE)) if (tryPercent(m[0])) spans.push(m[0]);
+    for (const m of body.matchAll(ENC_HEX_RE)) if (decodeEncodedRun(m[0])) spans.push(m[0]);
+    for (const m of body.matchAll(ENC_B64_RE)) if (decodeEncodedRun(m[0])) spans.push(m[0]);
+    if (spans.length === 0) continue;
+    hit = true;
+    if (!mask) continue;
+    for (const span of spans) out = out.split(span).join('[REDACTED_ENCODED]');
+  }
+  return { hit, text: out };
+}
+
 const MARKDOWN_RULES: Rule[] = [
   { code: 'markdown_exfil', re: MD_SLOT_RULE },
   { code: 'markdown_exfil', re: MD_CAPS_RULE },
@@ -729,6 +789,15 @@ function scanLayer(text: string, depth: number, maxDepth: number, budget: Budget
     applyRules(MARKDOWN_RULES, view, acc.injection, budget);
     if (budget.exhausted) return;
   }
+  // Encoded-value exfil in external-URL positions: a *reversal* (mask), not a hard block. A value
+  // that decodes to printable board text under any parameter name / path segment is neutralised; a
+  // random id / sha / uuid decodes to binary and is ignored (Auditor r5-M1 / TW r5-H3b).
+  if (!acc.reversal.has('markdown_encoded_value')) {
+    for (const view of [text, folded]) {
+      if (scanMarkdownEncoded(view, false, budget).hit) { acc.reversal.add('markdown_encoded_value'); break; }
+      if (budget.exhausted) return;
+    }
+  }
   for (const view of [flattened, foldLeet(flattened), reverseString(flattened)]) {
     const collapsed = collapseLetters(view);
     if (!budget.spend(collapsed.length)) return;
@@ -903,5 +972,9 @@ export function maskSecrets(text: string): MaskResult {
       return replacement.replace(/\$(\d)/g, (_m, n) => groups[Number(n) - 1] ?? '');
     });
   }
+  // Encoded-value exfil in external-URL positions (Auditor r5-M1 / TW r5-H3b): redact any query
+  // value / path segment / fragment that decodes to printable text, whatever the parameter name.
+  const enc = scanMarkdownEncoded(out, true);
+  if (enc.text !== out) { out = enc.text; masked += 1; }
   return { text: out, masked };
 }
