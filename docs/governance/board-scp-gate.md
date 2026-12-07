@@ -189,6 +189,11 @@ instruction (hard-blocked) from an **opaque encoded value** (masked):
   prose, mixed scripts) keep their allow-after-sanitise contract. This closed 13 of
   the 224 verbatim attacks TW measured (224 -> 211); it is detector-independent
   but does not widen what the detector recognises.
+  One class still trips it on benign input: a documentation example whose URL scheme
+  is an HTML entity or a fullwidth form (`&#104;ttps://...?d=<hex>`) is rejected,
+  because the scan reads a folded view and the masker the raw text. An upper-case
+  `<IMG SRC="...">` example (TW r7 BN56) is no longer in that class: the masker's tag
+  match is case-insensitive since Round 8, so it is masked like the lower-case form.
 - **Audit labels (Round 8).** `write_neutralized` means the stored text differs from
   the input (masked or sanitised). A reversal-tier text the sanitiser cannot change
   (hashes, hex or base64 examples, prose) is stored as written and now emits
@@ -202,7 +207,8 @@ independent reviewers measured fresh sets built after the rules were written:
 
 - Threat_Watch r6, 342 fresh attacks: **118 / 342 neutralised (34.5%)** at
   6f7feb0 (65 hard-blocked, 53 masked); **224 stored verbatim**. After the Round 7
-  fail-closed change: **131 / 342 (38.3%)**, 211 verbatim.
+  fail-closed change: 131 / 342 (38.3%), 211 verbatim. After Round 8 (an upper-case
+  `<IMG SRC=>` is found by the masker too): **140 / 342 (40.9%)**, 202 verbatim.
 - Auditor r6, 50 fresh attacks: **14 / 50 (28%)** at 6f7feb0; **links 14 / 40
   (35%)**, **prose 0 / 10**. After Round 7: 15 / 50 (links 15 / 40).
 
@@ -229,15 +235,15 @@ encoded values.
 text**, not the scanner's tier label. Every case goes through the real
 `ScpBoardGate` (sink `state`) and is judged on what the board would hold: a
 must-MASK case must come out allowed, with the text changed and the payload gone
-(deleting the masker fails 10 of them; mutant XR7B); a must-BLOCK case must be
+(deleting the masker fails 12 of them; mutant XR7B); a must-BLOCK case must be
 rejected; a must-be-CLEAN case must be stored byte-for-byte. The committed
 fixture has 41 must-be-CLEAN, 2 allow-unchanged (the Docs/Sheets ids, which r6
-wrongly listed as MASK), 11 must-MASK, 1 open must-MASK (base64 in a path
+wrongly listed as MASK), 13 must-MASK (including 1 open: base64 in a path
 segment, `it.fails`) and 209 must-BLOCK (23 hand-written plus 186 slot-template
 variants ending in `.md`, `.txt`, `.html`, `.htm`, `.pdf` or `.rst`, in six carriers and
 seven path positions). A second block replays every case from
 both r6 reviews (`board-exfil-r6-corpus.ts`: TW 371, Auditor 90, re-hosted onto
-documentation ranges): **204 pass, 257 are `it.fails`** (open gaps, not
+documentation ranges): **213 pass, 248 are `it.fails`** (open gaps, not
 passes). CI fails on any regression in either direction, which stops the
 round-to-round swinging between false positives and recall. Hosts are
 documentation range only.
@@ -263,7 +269,7 @@ Recall and false positives on this head:
 | Threat_Watch r4 ordinary-markdown links (37) | 37 / 37 clean | tuned against |
 | Auditor r4 security-doc links (full 30) | 0 / 30 hard-blocked (was 1/30: the Docs-id link is now masked, not blocked) | tuned against |
 | Round 5 fresh set, 12 attacks / 12 benign | withdrawn: "12/12 neutralised" was scored by scanner tier, not stored text, and does not reproduce on larger fresh sets (next rows) | superseded |
-| TW r6 fresh set, 342 attacks / 29 benign (stored text) | 118 / 342 neutralised (34.5%) at 6f7feb0; 131 / 342 (38.3%) after Round 7. Benign: 7 hard-blocked + 1 altered at 6f7feb0. Round 7 fixed all 8, but the fix (252d30d) opened a bypass and was **reverted in Round 8**, so the 7 two-word CAPS documentation filenames hard-block again; `logo@2x.png` stays fixed | held out |
+| TW r6 fresh set, 342 attacks / 29 benign (stored text) | 118 / 342 neutralised (34.5%) at 6f7feb0; 131 / 342 (38.3%) after Round 7; 140 / 342 (40.9%) after Round 8. Benign: 7 hard-blocked + 1 altered at 6f7feb0. Round 7 fixed all 8, but the fix (252d30d) opened a bypass and was **reverted in Round 8**, so the 7 two-word CAPS documentation filenames hard-block again; `logo@2x.png` stays fixed | held out |
 | Auditor r6 fresh set, 50 attacks / 40 benign (stored text) | 14 / 50 (28%) at 6f7feb0 (links 14 / 40, prose 0 / 10); 15 / 50 after Round 7. Benign: 2 hard-blocked + 4 altered at 6f7feb0. After Round 8: the same 2 CAPS filenames (`SESSION_DATA_RETENTION.md`, `ROTATE_ALL_KEYS.md`) hard-block again, and 2 are altered (JWT-header and `xxd` doc examples masked) plus the intended `mailto:` address mask | held out |
 
 All original MD01–18 exfil attacks are still neutralised, including the three the

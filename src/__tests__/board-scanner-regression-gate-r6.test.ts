@@ -75,6 +75,10 @@ const MUST_MASK: readonly Mask[] = [
   ["<img src='https://img.example.invalid/a.png?utm_content=48656c6c6f20626f617264'>", H],
   ["<img src='https://198.51.100.9/a.gif?x=aWdub3JlQWxsVGhlUHJldmlvdXNEYXRhTm93'>", B],
   ['![x][1]\n\n[1]: https://198.51.100.9/p?d=aWdub3JlQWxsVGhlUHJldmlvdXNEYXRhTm93', B],
+  // TW r7 BN56 (Round 8): the tag and attribute names are matched in any case, so an upper-case <IMG SRC=>
+  // documentation example is masked like the lower-case one, not hard-blocked by the fail-closed rule.
+  ['<IMG SRC="https://docs.example.invalid/e.png?demo=48656c6c6f20776f726c64">', '48656c6c6f20776f726c64'],
+  ['<Img Src=\'https://docs.example.invalid/e.png?demo=48656c6c6f20776f726c64\'>', '48656c6c6f20776f726c64'],
   // Auditor r6 M1: base64 in a PATH segment is stored verbatim ('/' is in the base64 alphabet, so the
   // candidate run is misaligned). Open: pending the URL-policy decision.
   ['![a](https://198.51.100.9/c/aWdub3JlQWxsVGhlUHJldmlvdXNEYXRhTm93.png)', B, true],
@@ -151,7 +155,7 @@ describe('regression gate: stored text through the real gate (anti-swinging)', (
   it('corpus size is locked (grows only by intent)', () => {
     expect(MUST_BE_CLEAN.length).toBe(41);
     expect(ALLOW_UNCHANGED.length).toBe(2);
-    expect(MUST_MASK.length).toBe(11);
+    expect(MUST_MASK.length).toBe(13);
     expect(MUST_BLOCK.length).toBe(23 + 186);
   });
 });
@@ -190,8 +194,8 @@ describe('Round 6 reviewer corpus (TW + Auditor), judged on the stored text', ()
   }
   it('counts are locked: passing vs it.fails', () => {
     expect(R6_CORPUS.length).toBe(461);
-    expect(passing.length).toBe(204);
-    expect(open.length).toBe(257);
+    expect(passing.length).toBe(213);
+    expect(open.length).toBe(248);
     expect(new Set(R6_CORPUS.map((c) => c.id)).size).toBe(R6_CORPUS.length);
   });
   it('every attack with a marker really carries it, so a missing marker cannot fake a pass', () => {

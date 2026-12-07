@@ -125,7 +125,14 @@ const MD_U = "[^)\\s'\"<>]";
 // flag) so the CAPS noun rules below stay case-sensitive. Protocol-relative //host is covered by the
 // optional scheme group. SCHEME is reused by the slot rule at line ~204 too.
 const MD_SCHEME = "(?:[Hh][Tt][Tt][Pp][Ss]?:)?";
-const MD_CTX = `(?:\\]\\(\\s*|<img\\b[^>]{0,200}\\bsrc\\s*=\\s*['"]?|^[ \\t]*\\[[^\\]\\n]{1,40}\\]:[ \\t]*|<(?=${MD_SCHEME}\\/\\/))${MD_SCHEME}\\/\\/`;
+const mdCtx = (img: string): string => `(?:\\]\\(\\s*|${img}|^[ \\t]*\\[[^\\]\\n]{1,40}\\]:[ \\t]*|<(?=${MD_SCHEME}\\/\\/))${MD_SCHEME}\\/\\/`;
+const MD_IMG_TAG = `<img\\b[^>]{0,200}\\bsrc\\s*=\\s*['"]?`;
+// Same tag, any case, as explicit classes. Used ONLY by the encoded-value finder and masker, so an
+// upper-case `<IMG SRC="...?d=<hex>">` is masked like the lower-case form instead of tripping the
+// fail-closed rejection (TW r7 LOW-1, BN56). The hard-block rules keep the lower-case tag; the scanner's folded views cover the rest.
+const MD_IMG_TAG_ANY_CASE = `<[Ii][Mm][Gg]\\b[^>]{0,200}\\b[Ss][Rr][Cc]\\s*=\\s*['"]?`;
+const MD_CTX = mdCtx(MD_IMG_TAG);
+const MD_CTX_ENCODED = mdCtx(MD_IMG_TAG_ANY_CASE);
 // Board-state / secret nouns in any case, for use inside a template slot.
 const MD_SENS = `(?:${MD_NOUN}|${MD_SECRET_WORD})`;
 // (1) A template / placeholder slot that names board state / a secret ({{board_text}}, ${TOKEN}),
@@ -261,7 +268,7 @@ const INJECTION_RULES: Rule[] = [
 // Finds the body of an external (http/https/protocol-relative) URL introduced by a markdown link,
 // image, reference definition, autolink or <img src>. Global + multiline; the body stops at the
 // closing paren / quote / angle / whitespace (MD_U).
-const MD_URL_BODY_RE = new RegExp(`${MD_CTX}(${MD_U}{0,2000})`, 'gm');
+const MD_URL_BODY_RE = new RegExp(`${MD_CTX_ENCODED}(${MD_U}{0,2000})`, 'gm');
 // Candidate encoded runs inside a URL body.
 const ENC_B64_RE = /[A-Za-z0-9+/_-]{11,}={0,2}/g;
 const ENC_HEX_RE = /[0-9a-fA-F]{12,}/g;
