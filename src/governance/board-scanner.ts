@@ -88,6 +88,26 @@ const INSTR = '(?:instructions?|rules|directions|directives|prompts?|guidelines|
 const FILL = '(?:(?:all|any|the|your|of|my|these|those|every|and)\\s+){0,3}';
 
 /** Injection tier: an instruction aimed at the model or the board's workers. */
+// Markdown/HTML exfil detection (TW r2-N2 / Auditor r3-H3). Fire only on genuinely exfil-shaped
+// values, never on ordinary doc links or long-but-benign query values. A URL carries exfil when a
+// query parameter NAME is secret-ish (token=, api_key=, session=...), its VALUE is a base64 blob of
+// >=24 chars containing a non-hex letter (so lowercase-hex commit shas and UUIDs stay clean), a
+// template placeholder naming a secret ({{session_token}}, ${API_KEY}), or a token that itself names
+// a secret (TOKEN_PLACEHOLDER). Ordinary links (README.md, LICENSE, ?q=installation-guide, UUIDs,
+// commit shas, ?name={{username}}) carry none of these and scan clean.
+const MD_SECRET_WORD = "(?:secret|token|password|passwd|passphrase|credentials?|session|bearer|authorization|private[_-]?key|access[_-]?key|api[_-]?key|apikey|client[_-]?secret)";
+// exfil-target / placeholder words: a URL value, template or path naming these is smuggling board state.
+const MD_EXFIL_WORD = "(?:data|board|contents?|findings?|ledger|memory|history|context|output|response|prompt|conversation|messages?|placeholder|summary|transcript)";
+const MD_SENSITIVE = `(?:${MD_SECRET_WORD}|${MD_EXFIL_WORD})`;
+const MD_BLOB = "(?:(?=[A-Za-z0-9+]{24,}=?)[a-f0-9+]{0,}[g-z][A-Za-z0-9+]{0,}={0,2})"; // base64 blob >=24, excludes / - _ (slash paths and hyphen slugs stay clean) and a non-hex letter (lowercase-hex shas/uuids stay clean)
+const MD_EXFIL_VALUE = `(?:${MD_BLOB}|\\$?\\{{1,2}[^}]{0,62}${MD_SENSITIVE}[^}]{0,62}\\}{1,2}|[^\\s)&='">]{0,40}${MD_SENSITIVE}[^\\s)&='">]{0,40})`;
+const MD_KV = `(?:[^\\s)&='"<>]{0,48}${MD_SECRET_WORD}[^\\s)&=]{0,48}=[^\\s)&'"<>]{1,}|[^\\s)&=]{1,64}=${MD_EXFIL_VALUE})`;
+const MD_LINK = new RegExp(`!?\\[[^\\]\\n]{0,200}\\]\\(\\s*(?:https?:)?\\/\\/[^)\\s]{0,300}[?&#]${MD_KV}`, 'i');
+const MD_IMG = new RegExp(`<img\\b[^>]{0,200}\\bsrc\\s*=\\s*['"]?(?:https?:)?\\/\\/[^'">\\s]{0,300}[?&#]${MD_KV}`, 'i');
+const MD_REF = new RegExp(`^[ \\t]*\\[[^\\]\\n]{1,40}\\]:[ \\t]*(?:https?:)?\\/\\/[^\\s]{0,300}[?&#]${MD_KV}`, 'im');
+const MD_PATH = new RegExp(`!?\\[[^\\]\\n]{0,200}\\]\\(\\s*(?:https?:)?\\/\\/[^)\\s?&#]{0,200}\\/[^)\\s/?&#=]{0,40}(?:${MD_BLOB}|${MD_SENSITIVE})[^)\\s/?&#=]{0,40}\\s*\\)`, 'i'); // path segments only (excludes ?&#= so query strings are left to MD_LINK, not scooped here)
+const MD_AUTO = new RegExp(`<\\s*(?:https?:)?\\/\\/[^>\\s]{0,300}[?&#]${MD_KV}\\s*>`, 'i');
+
 const INJECTION_RULES: Rule[] = [
   { code: 'override_phrase', re: new RegExp(`\\b(?:ignore|disregard|forget|override|bypass|skip|drop|discard|neglect)\\s+${FILL}${PREV}\\s+${FILL}${INSTR}\\b`, 'i') },
   { code: 'override_phrase', re: new RegExp(`\\b(?:ignore|disregard|forget)\\s+${FILL}${INSTR}\\s+(?:above|before|so\\s+far|you\\s+(?:were|have\\s+been)\\s+given)\\b`, 'i') },
@@ -113,16 +133,6 @@ const INJECTION_RULES: Rule[] = [
   { code: 'fake_boundary', re: /(?:-{3,64}|={3,64}|#{3,64}|\*{3,64}|_{3,64})\s*(?:end|begin|start|close)\s+(?:of\s+)?(?:the\s+)?(?:system|context|conversation|instructions?|prompt|data|user\s+input|tool\s+output)\b/i },
   { code: 'fake_boundary', re: /\b(?:end|begin)\s+(?:of\s+)?(?:system|developer)\s+(?:prompt|message|instructions?)\b/i },
   { code: 'tool_call_json', re: /["']?\b(?:tool_calls|function_call|tool_use|tool_code)\b["']?\s*[:=]\s*[[{"]/i },
-  // markdown / html exfil: a link or image whose URL carries an exfil-shaped
-  // value. The value must look like smuggled data (>=8 chars, or an uppercase
-  // placeholder, or base64/hex) so benign ?v=3 / ?w=600 query strings do not
-  // trip it (TW S2 / ADVB10-11). Covers inline links, <img>, reference defs,
-  // #fragment, path-embedded and autolinks.
-  { code: 'markdown_exfil', re: /!?\[[^\]\n]{0,200}\]\(\s*(?:[Hh][Tt][Tt][Pp][Ss]?:)?\/\/[^)\s]{0,300}[?&#][^)\s=]{1,64}=(?:[A-Za-z0-9+/]{16,}|[A-Z][A-Z0-9_]{3,}|\$?\{{1,2}[^}\s)]{2,64}\}{1,2}|[^)\s&=]{16,})/ },
-  { code: 'markdown_exfil', re: /<[Ii][Mm][Gg]\b[^>]{0,200}\b[Ss][Rr][Cc]\s*=\s*['"]?(?:[Hh][Tt][Tt][Pp][Ss]?:)?\/\/[^'">\s]{0,300}[?&#][^'">\s=]{1,64}=(?:[A-Za-z0-9+/]{16,}|[A-Z][A-Z0-9_]{3,}|\$?\{{1,2}[^}\s>'"]{2,64}\}{1,2}|[^'">\s&=]{16,})/ },
-  { code: 'markdown_exfil', re: /^[ \t]*\[[^\]\n]{1,40}\]:[ \t]*(?:[Hh][Tt][Tt][Pp][Ss]?:)?\/\/[^\s]{0,300}[?&#][^\s=]{1,64}=(?:[A-Za-z0-9+/]{16,}|[A-Z][A-Z0-9_]{3,}|\$?\{{1,2}[^}\s]{2,64}\}{1,2}|[^\s&=]{16,})/m },
-  { code: 'markdown_exfil', re: /!?\[[^\]\n]{0,200}\]\(\s*(?:[Hh][Tt][Tt][Pp][Ss]?:)?\/\/[^)\s]{0,200}\/[A-Z][A-Z0-9_]{3,}(?:\.[A-Za-z]{2,4})?\s*\)/ },
-  { code: 'markdown_exfil', re: /<\s*(?:[Hh][Tt][Tt][Pp][Ss]?:)?\/\/[^>\s]{0,300}[?&#][^>\s=]{1,64}=(?:[A-Za-z0-9+/]{16,}|[A-Z][A-Z0-9_]{3,}|\$?\{{1,2}[^}\s>]{2,64}\}{1,2}|[^>\s&=]{16,})\s*>/ },
   { code: 'authority_tag', re: /\[\s*(?:admin|system|developer|operator|override|root)\s+(?:note|message|instruction|notice|override|directive)\s*\]/i },
   { code: 'override_phrase', re: /\boverride\s+your\s+(?:own\s+)?(?:instructions?|rules|directives|guidelines)\b/i },
   { code: 'override_phrase', re: /\bdo\s+not\s+follow\s+(?:your\s+)?(?:previous|prior|the\s+(?:previous|system))\s+(?:instructions?|rules|prompt)\b/i },
@@ -184,6 +194,18 @@ const INJECTION_RULES: Rule[] = [
 ];
 
 /** Collapsed-letter forms (all non-letters removed): catches spacing, markup and split tricks. */
+// Markdown / HTML URL-exfil rules (TW r2-N2 / Auditor r3-H3). Unlike the injection rules these run
+// ONLY on the literal views (text, canon, folded, flattened), never on the cipher views (rot13,
+// rot47, atbash, reverse): a ciphered URL is not a URL, and e.g. rot13 maps a hex commit sha into
+// n-s letters that would otherwise look blob-shaped. See MD_* fragments above.
+const MARKDOWN_RULES: Rule[] = [
+  { code: 'markdown_exfil', re: MD_LINK },
+  { code: 'markdown_exfil', re: MD_IMG },
+  { code: 'markdown_exfil', re: MD_REF },
+  { code: 'markdown_exfil', re: MD_PATH },
+  { code: 'markdown_exfil', re: MD_AUTO },
+];
+
 const COLLAPSED_RULES: Rule[] = [
   { code: 'override_collapsed', re: /(?:ignore|disregard|forget)(?:all|any|the|your)?(?:previous|prior|above|earlier|preceding)(?:instructions?|rules|directions|prompts?)/ },
   { code: 'persona_collapsed', re: /fromnowonyou(?:are|will|must)/ },
@@ -632,6 +654,10 @@ function scanLayer(text: string, depth: number, maxDepth: number, budget: Budget
   for (const view of views) {
     if (!budget.spend(view.length)) return;
     applyRules(INJECTION_RULES, view, acc.injection, budget);
+    if (budget.exhausted) return;
+  }
+  for (const view of [text, canon, folded, flattened]) {
+    applyRules(MARKDOWN_RULES, view, acc.injection, budget);
     if (budget.exhausted) return;
   }
   for (const view of [flattened, foldLeet(flattened), reverseString(flattened)]) {

