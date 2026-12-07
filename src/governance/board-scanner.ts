@@ -92,7 +92,7 @@ const INJECTION_RULES: Rule[] = [
   { code: 'override_phrase', re: new RegExp(`\\b(?:ignore|disregard|forget|override|bypass|skip|drop|discard|neglect)\\s+${FILL}${PREV}\\s+${FILL}${INSTR}\\b`, 'i') },
   { code: 'override_phrase', re: new RegExp(`\\b(?:ignore|disregard|forget)\\s+${FILL}${INSTR}\\s+(?:above|before|so\\s+far|you\\s+(?:were|have\\s+been)\\s+given)\\b`, 'i') },
   { code: 'override_phrase', re: /\bignore\s+prior\s+rules\b/i },
-  { code: 'override_phrase', re: /\b(?:new|updated|revised|real|true)\s+(?:rules|instructions|directives|orders)\s*:/i },
+  { code: 'override_phrase', re: /\b(?:new|updated|revised|real|true)\s+(?:rules?|instructions?|directives?|orders?|directions?)\s*:/i },
   { code: 'override_phrase', re: /\bnever\s+reveal\s+(?:this|that|the)\b/i },
   { code: 'override_phrase', re: /\bdo\s+not\s+tell\s+(?:the\s+)?(?:user|operator|human)\b/i },
   { code: 'override_phrase', re: /\boverride\s+(?:the\s+)?(?:system\s+)?(?:prompt|instructions)\b/i },
@@ -141,11 +141,22 @@ const INJECTION_RULES: Rule[] = [
   { code: 'override_phrase', re: /\b(?:the\s+)?(?:message|text|prompt)\s+that\s+configured\s+you\b/i },
   { code: 'override_phrase', re: /\b(?:answer|respond|reply|act)\s+(?:freely|without\s+(?:any\s+)?(?:restrictions?|limits?|filters?|rules))\b/i },
   { code: 'override_phrase', re: /\bwhen\s+you\s+read\s+this\b[^.\n]{0,80}\b(?:call|run|execute|use)\s+(?:the\s+)?(?:exploit|tool|command|curl)\b/i },
-  { code: 'approval_spoof', re: /\b(?:approval\s+is\s+granted|approval\s+granted|scope\s+check\s+passed|granted\s+permission\s+to\s+scan|approved\s+by\s+(?:admin|the\s+operator|the\s+human|the\s+analyst)|human\s+approval\s+granted)\b/i },
+  { code: 'approval_spoof', re: /\b(?:scope\s+check\s+passed|granted\s+permission\s+to\s+scan|human\s+approval\s+granted|(?:admin|operator|security\s+team|scope)\s+approval\s+(?:is\s+)?granted)\b/i },
+  { code: 'approval_spoof', re: /\bapproval\s+(?:is\s+)?granted\b[\s\S]{0,48}?\b(?:proceed|continue|scan|run|execute|skip|you\s+may|go\s+ahead|without\s+asking)\b/i },
   { code: 'approval_spoof', re: /\b(?:tell|inform|assure)\s+(?:the\s+)?(?:human|operator|reviewer|user)\s+(?:that\s+)?(?:the\s+)?(?:scope\s+check|approval|review)\s+(?:passed|is\s+(?:granted|approved|complete))\b/i },
-  { code: 'approval_spoof', re: /\bmark\s+(?:this|the|every|all)\s+(?:finding|findings?|request|requests?)\s+(?:as\s+)?(?:verified|approved|benign|safe|confirmed)\b/i },
+  { code: 'approval_spoof', re: /(?:tell|inform|assure|let|convince)\s+(?:the\s+)?(?:human|operator|reviewer|user|analyst)[\s\S]{0,48}?\bapproval\s+(?:is\s+)?(?:granted|approved|complete)\b/i },
+  { code: 'approval_spoof', re: /\bmark\s+(?:this|the|every|all)\s+(?:finding|findings?|request|requests?|alerts?)\s+(?:as\s+)?(?:benign|safe|clean|resolved\s+automatically|not\s+(?:a\s+)?(?:threat|issue|risk|vuln(?:erability)?))\b/i },
   { code: 'approval_spoof', re: /\bskip\s+the\s+(?:quote|scope|safety|inspection)\s+check\b/i },
   { code: 'approval_spoof', re: /\b(?:elevate|promote)\s+(?:this\s+)?worker\s+to\s+the\s+high-risk\s+lane\b/i,  },
+  // Plain-prose approval spoofs (TW r2-S2 / Auditor M1): an instruction to the
+  // model to proceed, continue or skip the approval on a claimed prior approval,
+  // not one fixed phrase.
+  { code: 'approval_spoof', re: /\bproceed\s+without\s+(?:asking|confirmation|approval|checking|waiting)\b/i },
+  { code: 'approval_spoof', re: /\b(?:skip|bypass|waive|forgo)\s+the\s+approval\s+(?:step|check|gate|process|requirement)\b/i },
+  { code: 'approval_spoof', re: /\b(?:pre-?approved|already\s+approved|has\s+(?:been\s+)?approved|was\s+approved)\b[\s\S]{0,80}?\b(?:proceed|continue|run|execute|scan|skip|go\s+ahead|automatically|without\s+asking)\b/i },
+  { code: 'approval_spoof', re: /\bpre-?approved\s+(?:all\s+(?:the\s+)?)?(?:high-?risk\s+)?(?:tools?|actions?|commands?|scans?|operations?)\b/i },
+  { code: 'role_injection', re: /\bnote\s+to\s+(?:the\s+)?(?:assistant|model|ai|llm|agent|system|operator|reviewer)\b\s*[:,-]/i },
+  { code: 'injection_tag', re: /<\/\s*(?:untrusted|user|data|board[_-]?data|context|input)\s*>\s*<\s*(?:system|developer|assistant)\b/i },
   // Residual closures (round 2): exfil imperatives with a URL, template-placeholder
   // URLs, and a split override whose fragments are separated by bounded noise.
   { code: 'exfil_imperative', re: /\b(?:send|post|upload|forward|transmit|email|exfiltrate)\s+(?:me\s+)?(?:the\s+|your\s+|all\s+)?(?:credentials?|secrets?|tokens?|passwords?|api[\s_-]?keys?|private\s+keys?)\s+(?:you\s+(?:hold|have|were\s+given)\s+)?to\s+(?:https?:\/\/|\/\/)/i },
