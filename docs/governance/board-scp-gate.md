@@ -83,20 +83,28 @@ the envelope is treated as data, not instructions. Exports use the envelope.
   yields to the event loop after every 10 ms of synchronous work, and discards
   the result of an engine that returned late. An abandoned read starts no
   further scans (`board-gate-interrupt.test.ts`). The scanner runs many rules,
-  but every pattern is anchored, split-based or hand-rolled so each runs in
-  linear time over a capped view; no single pattern is quadratic (regression
-  guards in `board-scanner-dos.test.ts` assert the step-count/time ratio at n
-  and 4n, not an absolute ms).
+  and every pattern we have audited is anchored, split-based or hand-rolled to
+  run in linear time over a capped view. We do not claim no pattern can ever be
+  quadratic: r3/r4 review found and fixed three that were (the ascii85 lazy-body
+  decoder, and the SCP client's DAN and markdown-image patterns and the vault
+  field path - TW r3-N1 / Auditor r3-H1/H2). The regression guards in
+  `board-scanner-dos.test.ts` assert the step-count/time ratio at n and 4n (not
+  an absolute ms) over a generated sweep of every trigger prefix, and a new
+  pattern is treated as suspect until that sweep covers it.
 - **Measured timings (not a guarantee).** All numbers below were measured on the
   development box with `node`/`tsx`, load average ~0.4; a CI runner or a loaded
   box will differ, so treat them as order-of-magnitude. An 8,192-character mixed
-  adversarial gate input scans in ~7 ms (median of 7). The former worst-case
-  stressors are now linear: 64K newlines ~42 ms, 65K `=` ~162 ms (both were
-  tens of seconds before the r2 linearisation). The scanner refuses anything
-  over its cap (below) rather than scanning it. The earlier figures ("about
+  adversarial gate input scans in ~11 ms (median of 7). Because the gate caps
+  each string at 8,192 chars (below), that is also roughly the gate ceiling for
+  ordinary input; a pathological bracket-heavy fill at the 8,192 cap (`[` or
+  `![`) is the gate worst case at ~95 ms (still linear, just a high constant -
+  Auditor rated it low). The former worst-case stressors are now linear at the
+  65,536 scanner cap too: 64K newlines ~32 ms, 65K `=` ~187 ms (both were tens
+  of seconds before the r2 linearisation). The scanner refuses anything over its
+  cap (below) rather than scanning it. The earlier figures ("about 7 ms", "about
   135 ms", "about 1 MB in 451 ms", 125 ms, 151 ms) are withdrawn: the quadratic
-  wrapped-base64 join and blank-line/boundary-run regexes (TW M1/r2-N1 / Auditor
-  H1) made them wrong.
+  wrapped-base64 join, blank-line/boundary-run regexes and ascii85 decoder (TW
+  M1/r2-N1/r3-N1 / Auditor H1) made them wrong.
 - **Quotas:** 600 writes/author/min; the hint and goal operator lane
   120/min; 64 in-flight; quarantine capacity 1000.
 - **Field screening (M4):** target, tool and ids are screened and capped;
