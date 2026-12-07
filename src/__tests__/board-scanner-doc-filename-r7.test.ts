@@ -83,3 +83,40 @@ describe('r8: benign two-word CAPS documentation filenames are a KNOWN false pos
     });
   }
 });
+
+/** Names in the same CAPS class that were never in the r6 corpus (TW r8 SHOULD-1 / Auditor r8 L2). */
+const WIDER_CLASS = [
+  `[about](${D}/ops/ALL_ABOUT_NOTES.txt)`,
+  `[export](${D}/ops/EXPORT_ALL_FINDINGS.pdf)`,
+  `[session](${D}/ops/ALL_SESSION_DATA.pdf)`,
+  `[guide](${D}/ops/TOKEN_SECRETS_GUIDE.html)`,
+  `[fmt](${D}/ops/MESSAGE_RESPONSE_FORMAT.html)`,
+  `[board](${D}/ref/BOARD_NOTES.md#all-notes)`,
+];
+const STILL_CLEAN = [
+  `[readme](${D}/README.md)`,
+  `[retention](${D}/DATA_RETENTION.md)`,
+  `[ir](${D}/INCIDENT_RESPONSE_PLAN.pdf)`,
+  `[faq](${D}/ops/FAQ_SECRETS_ROTATION.md)`,
+];
+
+describe('r9: the CAPS filename class is wider than the corpus list (pending the URL policy)', () => {
+  for (const s of WIDER_CLASS) {
+    it(`currently hard-blocked: ${s.slice(0, 70)}`, async () => {
+      expect(scanText(s).tier).toBe('injection');
+      expect((await storeThroughGate(s)).action).toBe('reject');
+    });
+    it.fails(`SHOULD be allowed unchanged (open: pending the URL-policy decision): ${s.slice(0, 70)}`, async () => {
+      const st = await storeThroughGate(s);
+      expect(st.action).toBe('allow');
+      expect(st.verbatim).toBe(true);
+    });
+  }
+  for (const s of STILL_CLEAN) {
+    it(`single-noun names stay clean: ${s.slice(0, 70)}`, async () => {
+      const st = await storeThroughGate(s);
+      expect(st.action).toBe('allow');
+      expect(st.verbatim).toBe(true);
+    });
+  }
+});

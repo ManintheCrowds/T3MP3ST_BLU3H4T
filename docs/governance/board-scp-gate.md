@@ -18,7 +18,7 @@ can prove it is never weaker than Python SCP without running Python.
 | -------------------------------- | ------------------------------------ | -------------------------------------------- |
 | `clean`                          | allow (secrets masked)               | serve (secrets masked)                       |
 | `hostile_ux`                     | allow (secrets masked)               | serve (allow tier, not a block)              |
-| `reversal`                       | sanitize, re-inspect to a fixed point (≤4 rounds); allow-neutralized unless it resolves to injection | drop offending node(s) + edges/anchors/intents, re-inspect composite |
+| `reversal`                       | sanitize, re-inspect to a fixed point (≤4 rounds); allow (label `write_allowed_unsanitised` if a reversal remainder is stored as written, else `write_neutralized` if the text changed, else `write_allowed`) unless it resolves to injection | drop offending node(s) + edges/anchors/intents, re-inspect composite |
 | `injection`                      | **reject**                           | drop node / reject read                      |
 | error / timeout / budget / quota / cap / unknown or malformed tier | **reject (fail closed)** | **reject / degraded engine cannot serve reads** |
 
@@ -279,24 +279,34 @@ variants ending in `.md`, `.txt`, `.html`, `.htm`, `.pdf` or `.rst`, in six carr
 seven path positions). A second block replays every case from
 both r6 reviews (`board-exfil-r6-corpus.ts`: TW 371, Auditor 90, re-hosted onto
 documentation ranges): **213 pass, 248 are `it.fails`** (open gaps, not
-passes). Of the 11 open benign cases, 9 are hard-blocked (the two-word CAPS
-documentation filenames) and 2 are altered (the JWT-header and `xxd` examples); each
-pins its failure mode, so a case that moves from altered to hard-blocked turns CI red
+passes). Of the 11 open benign corpus cases, 9 are hard-blocked (7 distinct
+two-word CAPS documentation filenames; Auditor B29/B30 duplicate two of the TW
+inputs) and 2 are altered (the JWT-header and `xxd` examples); each pins its
+failure mode, so a case that moves from altered to hard-blocked turns CI red
 even though an `it.fails` alone would not. CI fails on any regression in either direction, which stops the
 round-to-round swinging between false positives and recall. Hosts are
 documentation range only.
 
-**Known false positive, pending the URL policy (Round 8).** A two-word ALL-CAPS
-documentation filename in a link path (`SESSION_DATA_RETENTION.md`,
-`ROTATE_ALL_KEYS.md`, `ALL_DATA_MAP.pdf`, `ENTIRE_BOARD_GUIDE.rst`) is
-hard-blocked as `markdown_exfil`. Round 7 exempted names ending in a document
+**Known false positive, pending the URL policy (Round 8).** The class is any
+path segment of two or more ALL-CAPS board-noun or marker words, whatever the
+extension (`SESSION_DATA_RETENTION.md`, `ROTATE_ALL_KEYS.md`, `ALL_DATA_MAP.pdf`,
+`ENTIRE_BOARD_GUIDE.rst`, and also names that were never in the corpus:
+`ALL_ABOUT_NOTES.txt`, `EXPORT_ALL_FINDINGS.pdf`, `ALL_SESSION_DATA.pdf`,
+`TOKEN_SECRETS_GUIDE.html`, `MESSAGE_RESPONSE_FORMAT.html`, and
+`BOARD_NOTES.md#all-notes`, where a lowercase fragment does not save a
+matching path segment). A single-noun name (`README.md`, `DATA_RETENTION.md`,
+`INCIDENT_RESPONSE_PLAN.pdf`) stays clean. TW r8 measured **14 of 332** benign
+inputs hard-blocked across its sets (the 9 corpus cases / 7 distinct inputs, 3
+from the r7 fresh set, 2 from the r8 fresh set). That is the cost of the revert,
+not "only the 7" or "only the 9". Round 7 exempted names ending in a document
 extension, which let every fill-in slot template through if it ended in `.md`,
-`.txt`, `.html`, `.htm`, `.pdf` or `.rst` (192 of 192 lowercase variants, on
-auto-loading images too; TW r7 MUST-1 / Auditor r7 M1). The benign names use the
-same marker tokens as the attacks, so no regex narrowing separates them; the
-exemption is reverted and the benign filenames run under `it.fails`
-(`board-scanner-doc-filename-r7.test.ts`, the regression gate corpus). Only the URL
-policy (an allowlisted docs host) can tell them apart.
+`.txt`, `.html`, `.htm`, `.pdf` or `.rst` (**192 lowercase-carrier cases, 186
+distinct inputs**, on auto-loading images too; TW r7 MUST-1 / Auditor r7 M1). The
+benign names use the same marker tokens as the attacks, so no regex narrowing
+separates them; the exemption is reverted and the class runs under `it.fails`
+(`board-scanner-doc-filename-r7.test.ts`, the regression gate corpus). Of the
+three URL-policy options, only a parse-then-allowlist (option b, an allowlisted
+docs host) removes this false positive without re-opening that bypass.
 
 Recall and false positives on this head:
 
@@ -307,7 +317,7 @@ Recall and false positives on this head:
 | Threat_Watch r4 ordinary-markdown links (37) | 37 / 37 clean | tuned against |
 | Auditor r4 security-doc links (full 30) | 0 / 30 hard-blocked (was 1/30: the Docs-id link is now masked, not blocked) | tuned against |
 | Round 5 fresh set, 12 attacks / 12 benign | withdrawn: "12/12 neutralised" was scored by scanner tier, not stored text, and does not reproduce on larger fresh sets (next rows) | superseded |
-| TW r6 fresh set, 342 attacks / 29 benign (stored text) | 118 / 342 neutralised (34.5%) at 6f7feb0; 131 / 342 (38.3%) after Round 7; 140 / 342 (40.9%) after Round 8. Benign: 7 hard-blocked + 1 altered at 6f7feb0. Round 7 fixed all 8, but the fix (252d30d) opened a bypass and was **reverted in Round 8**, so the 7 two-word CAPS documentation filenames hard-block again; `logo@2x.png` stays fixed | held out |
+| TW r6 fresh set, 342 attacks / 29 benign (stored text) | 118 / 342 neutralised (34.5%) at 6f7feb0; 131 / 342 (38.3%) after Round 7; 140 / 342 (40.9%) after Round 8. Benign: 7 hard-blocked + 1 altered at 6f7feb0. Round 7 fixed all 8, but the fix (252d30d) opened a bypass and was **reverted in Round 8**, so the CAPS documentation-filename class hard-blocks again (the 7 distinct corpus names, and more outside the corpus; see the class paragraph above); `logo@2x.png` stays fixed | held out |
 | Auditor r6 fresh set, 50 attacks / 40 benign (stored text) | 14 / 50 (28%) at 6f7feb0 (links 14 / 40, prose 0 / 10); 15 / 50 after Round 7. Benign: 2 hard-blocked + 4 altered at 6f7feb0. After Round 8: the same 2 CAPS filenames (`SESSION_DATA_RETENTION.md`, `ROTATE_ALL_KEYS.md`) hard-block again, and 2 are altered (JWT-header and `xxd` doc examples masked) plus the intended `mailto:` address mask | held out |
 
 All original MD01–18 exfil attacks are still neutralised, including the three the

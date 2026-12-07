@@ -44,6 +44,17 @@ describe('docs quote measured coverage', () => {
     expect(doc).not.toMatch(/opaque\s+document id \(Google Docs\/Sheets\) is masked/);
   });
 
+  it('describes the CAPS-filename false positive as a class, not a corpus count (TW r8 SHOULD-1 / Auditor r8 L2)', () => {
+    expect(doc).toContain('14 of 332');
+    expect(doc).toContain('ALL_ABOUT_NOTES.txt');
+    expect(doc).toContain('EXPORT_ALL_FINDINGS.pdf');
+    expect(doc).toContain('path segment of two or more ALL-CAPS board-noun or marker words');
+    expect(doc).toContain('192 lowercase-carrier cases, 186');
+    expect(doc).toContain('7 distinct');
+    expect(doc).not.toMatch(/allow-neutralized/);
+    expect(doc).not.toMatch(/so the 7 two-word CAPS documentation filenames hard-block again/);
+  });
+
   it('the scanner comment names the four contexts instead of claiming "any" external-URL position', () => {
     expect(scanner).not.toMatch(/in ANY external-URL position/);
     expect(scanner).toContain('FOUR contexts');
