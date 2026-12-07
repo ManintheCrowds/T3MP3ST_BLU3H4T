@@ -5770,7 +5770,7 @@ app.get('/api/memory/proposals', (req: Request, res: Response) => {
   });
 });
 
-app.post('/api/memory/proposals', (req: Request, res: Response) => {
+app.post('/api/memory/proposals', ledgerContentGate, (req: Request, res: Response) => {
   const body = req.body as Partial<MemoryProposal> & Record<string, unknown>;
   if (typeof body.content !== 'string' || !body.content.trim()) {
     res.status(400).json({ error: 'Memory proposal content required' });

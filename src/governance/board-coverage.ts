@@ -63,6 +63,7 @@ export const ROUTE_COVERAGE: Array<{ method: string; path: string; coverage: Cov
   { method: 'PATCH', path: '/api/findings/:id', coverage: GATED_WRITE },
   { method: 'POST', path: '/api/findings/:id/retest', coverage: GATED_WRITE },
   { method: 'PATCH', path: '/api/retests/:id', coverage: GATED_WRITE },
+  { method: 'POST', path: '/api/memory/proposals', coverage: GATED_WRITE },
 ];
 
 
@@ -119,10 +120,9 @@ export const EXEMPT_ROUTES: Array<{ method: string; path: string; reason: string
   { method: 'POST', path: '/api/operators/terminate', reason: 'operator lane: operator-authored config/commands, not target-derived board content (adjacent path)' },
   { method: 'POST', path: '/api/operators/:id/task', reason: 'operator lane: operator-authored config/commands, not target-derived board content (adjacent path)' },
   { method: 'POST', path: '/api/improvement/proposals', reason: 'operator lane: operator-authored config/commands, not target-derived board content (adjacent path)' },
-  { method: 'POST', path: '/api/memory/proposals', reason: 'internal subsystem store (system-generated, not operator/target free text toward the board prompt)' },
-  { method: 'POST', path: '/api/memory/proposals/:id/accept', reason: 'internal subsystem store (system-generated, not operator/target free text toward the board prompt)' },
-  { method: 'POST', path: '/api/memory/proposals/:id/reject', reason: 'internal subsystem store (system-generated, not operator/target free text toward the board prompt)' },
-  { method: 'POST', path: '/api/llm/chat', reason: 'direct LLM lane: gated at prompt render by renderBoardPrompt, not by the ledger write gate (adjacent path)' },
+  { method: 'POST', path: '/api/memory/proposals/:id/accept', reason: 'status transition only (accept/reject by id); stores no new caller free text - the proposal content was scanned by the ledger gate at POST /api/memory/proposals creation time' },
+  { method: 'POST', path: '/api/memory/proposals/:id/reject', reason: 'status transition only (accept/reject by id); stores no new caller free text - the proposal content was scanned by the ledger gate at POST /api/memory/proposals creation time' },
+  { method: 'POST', path: '/api/llm/chat', reason: 'ephemeral direct-LLM lane (operator message + optional systemPrompt -> llm.prompt -> operator response); nothing is written to the board ledger, so the ledger write gate does not apply. Drive-by is blocked by the loopback-only bind and the cross-origin / Host-header CSRF guard; the reply is returned to the local operator, not stored on the board or fed to renderBoardPrompt' },
   { method: 'POST', path: '/api/bounty/format', reason: 'bounty export/submit: renders already-gated findings outbound, adds no new ungated ledger text' },
   { method: 'POST', path: '/api/bounty/submit', reason: 'bounty export/submit: renders already-gated findings outbound, adds no new ungated ledger text' },
   { method: 'POST', path: '/api/agents/local/connect', reason: 'local-agent transport (connection lifecycle, no free-text ledger write)' },
@@ -146,12 +146,12 @@ export const SCRIPT_COVERAGE: Array<{ where: string; coverage: Coverage }> = [
  * owner and the date it was recorded, carried in the PR body.
  */
 export const ADJACENT_PATHS: Array<{ where: string; owner: string; recorded: string; note: string }> = [
-  { where: 'src/agent/agent-loop.ts AgentLoop output collector', owner: 'unassigned', recorded: '2026-12-06', note: 'raw worker stdout; board branch #9 owns taint/PV labelling' },
-  { where: 'src/operators/index.ts OperatorAgent.recordFinding', owner: 'unassigned', recorded: '2026-12-06', note: 'routes through EvidenceVault.addFinding which is gated; direct callers tracked by #9' },
-  { where: 'accumulatedKnowledge aggregation', owner: 'unassigned', recorded: '2026-12-06', note: 'knowledge-base rollup; not board-gate scoped' },
-  { where: 'white-box source ingestion', owner: 'unassigned', recorded: '2026-12-06', note: 'operator-supplied source, operator lane' },
-  { where: 'cli-swarm renderBoard', owner: 'unassigned', recorded: '2026-12-06', note: 'CLI rendering; use renderBoardPrompt envelope, tracked by #9 L4' },
-  { where: 'AssetGraph G15 edge labels', owner: 'unassigned', recorded: '2026-12-06', note: 'asset graph labels; not board-gate scoped' },
+  { where: 'src/agent/agent-loop.ts AgentLoop output collector', owner: 'ManintheCrowds (PR #9 board-taint)', recorded: '2026-12-06', note: 'raw worker stdout; board branch #9 owns taint/PV labelling' },
+  { where: 'src/operators/index.ts OperatorAgent.recordFinding', owner: 'ManintheCrowds (PR #9 board-taint)', recorded: '2026-12-06', note: 'routes through EvidenceVault.addFinding which is gated; direct callers tracked by #9' },
+  { where: 'accumulatedKnowledge aggregation', owner: 'ManintheCrowds', recorded: '2026-12-06', note: 'knowledge-base rollup; not board-gate scoped' },
+  { where: 'white-box source ingestion', owner: 'ManintheCrowds', recorded: '2026-12-06', note: 'operator-supplied source, operator lane' },
+  { where: 'cli-swarm renderBoard', owner: 'ManintheCrowds (PR #9 L4)', recorded: '2026-12-06', note: 'CLI rendering; use renderBoardPrompt envelope, tracked by #9 L4' },
+  { where: 'AssetGraph G15 edge labels', owner: 'ManintheCrowds', recorded: '2026-12-06', note: 'asset graph labels; not board-gate scoped' },
 ];
 
 /**

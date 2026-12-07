@@ -64,6 +64,20 @@ describe('board gate runtime coverage', () => {
     }
   });
 
+  it('every live write route is accounted for: gated (ROUTE_COVERAGE) or exempt (EXEMPT_ROUTES) (TW r3-S2)', () => {
+    // Enumerated from the live Express router (app._router.stack), not a source grep, so a write
+    // route added in ANY syntax (double-quote, app.route().post(), template-literal findingsLedger.set)
+    // is caught the moment it is registered and not classified.
+    const WRITE = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+    const declared = new Set(ROUTE_COVERAGE.map((r) => `${r.method} ${r.path}`));
+    const exempt = new Set(EXEMPT_ROUTES.map((r) => `${r.method} ${r.path}`));
+    const unaccounted = liveRoutes()
+      .map((r) => r.key)
+      .filter((key) => WRITE.has(key.split(' ')[0]))
+      .filter((key) => !declared.has(key) && !exempt.has(key));
+    expect(unaccounted, `live write routes not in ROUTE_COVERAGE or EXEMPT_ROUTES: ${unaccounted.join(', ')}`).toEqual([]);
+  });
+
   it('no exempt route and no undeclared route carries the gate (gated set is exactly the registry)', () => {
     const declared = new Set(ROUTE_COVERAGE.map((r) => `${r.method} ${r.path}`));
     const exempt = new Set(EXEMPT_ROUTES.map((r) => `${r.method} ${r.path}`));
