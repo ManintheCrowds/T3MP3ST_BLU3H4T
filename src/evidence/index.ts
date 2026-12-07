@@ -99,6 +99,8 @@ const TARGET_ID_RE = /^[A-Za-z0-9[][A-Za-z0-9._:/%[\]-]{0,254}$/;
 /** Operator ids: the same identity grammar the investigation board uses. */
 const OPERATOR_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
 const FINDING_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+/** Per-text-field cap, applied before any SCP scan so an oversized field cannot stall the client (TW r3-N1 / Auditor r3-H2). */
+export const FINDING_MAX_TEXT_CHARS = 65_536;
 const MAX_EPOCH_MS = 8.64e15;
 
 const isEpochMs = (v: unknown): boolean => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 && v <= MAX_EPOCH_MS;
@@ -122,6 +124,11 @@ export function invalidFindingField(f: Partial<Finding>): string | undefined {
   if (f.id !== undefined && !(typeof f.id === 'string' && FINDING_ID_RE.test(f.id))) return 'id';
   for (const key of ['title', 'description', 'remediation'] as const) {
     if (f[key] !== undefined && typeof f[key] !== 'string') return key;
+    if (typeof f[key] === 'string' && (f[key] as string).length > FINDING_MAX_TEXT_CHARS) return key;
+  }
+  for (const key of ['references', 'cve', 'cwe'] as const) {
+    const v = f[key];
+    if (Array.isArray(v) && v.some((x) => typeof x === 'string' && x.length > FINDING_MAX_TEXT_CHARS)) return key;
   }
   return undefined;
 }

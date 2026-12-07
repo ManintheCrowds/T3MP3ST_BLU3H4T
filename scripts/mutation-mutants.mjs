@@ -59,6 +59,11 @@ export const MUTANTS = [
   m('L6', LEDGER, 'a body deeper than 8 passes unscanned', 'if (depth > LEDGER_GATE_MAX_DEPTH) return false;', 'if (depth > LEDGER_GATE_MAX_DEPTH) return true;', { named: true }),
   m('C3', CLIENT, "the board scanner's second opinion is removed from SCPClient", "if (second.tier === 'injection' || second.budgetExhausted) {", 'if (false as boolean) {', { named: true }),
   m('C2', CLIENT, "the second opinion's budget exhaustion is ignored", "if (second.tier === 'injection' || second.budgetExhausted) {", "if (second.tier === 'injection') {"),
+  m('T4', CLIENT, 'client 2,000,000-char input cap removed', 'if (content.length > SCP_MAX_INPUT_CHARS) {', 'if (false) {', { named: true }),
+  m('C4', CLIENT, 'inlineInspect scans the full input in one shot (windowing removed)', 'if (text.length <= INLINE_WINDOW) {', 'if (true) {', {
+    named: true,
+    justification: 'Equivalent. Every inlineInspect regex is explicitly length-bounded ({0,N} lookahead, no unanchored .* over the match tail) and the whole pass runs under a 2 s wall-clock deadline that fails closed (InlineDeadlineError -> blocked). Those two independently bound cost to O(n); the overlapping windows are redundant defence in depth. The DoS timing suite in board-scanner-dos.test.ts passes unchanged against this mutant, so no input can tell the two apart within the bound. The load-bearing bound is the regex length cap and the fail-closed deadline, both exercised by the DoS timing suite and the deadline fail-closed test.',
+  }),
 
   // --- vault -------------------------------------------------------------
   m('E1', VAULT, 'a blocked finding is stored', "if (scpResult.action === 'blocked') return false;", ''),

@@ -20,9 +20,14 @@ describe('cap mutants (TW r2-S4)', () => {
   it('the SCP client blocks content over the 2,000,000-char cap, fail closed, and passes a shorter benign body', async () => {
     const client = new SCPClient({ enabled: true });
     const over = 'a'.repeat(SCP_MAX_INPUT_CHARS + 1);
+    const s = process.hrtime.bigint();
     const r = await client.runPipeline(over, 'tool_output');
+    const ms = Number(process.hrtime.bigint() - s) / 1e6;
     expect(r.action).toBe('blocked');
     expect(r.tier).toBe('injection');
+    // Refused by the cap before any scan, so it is effectively instant. If the cap were removed the
+    // 2 MB+ body would be scanned (and classified reversal/clean, not blocked) - this kills T4.
+    expect(ms, `over-cap took ${ms}ms`).toBeLessThan(1_000);
     const under = await client.runPipeline('a benign observation about the host', 'tool_output');
     expect(under.action).not.toBe('blocked');
   });
