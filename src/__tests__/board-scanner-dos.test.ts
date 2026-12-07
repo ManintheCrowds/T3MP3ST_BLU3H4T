@@ -35,16 +35,18 @@ describe('board scanner: linear-time under adversarial runs', () => {
   for (const unit of CHARS) {
     it(`256 KB of ${JSON.stringify(unit)} is bounded by the deadline, not quadratic`, () => {
       const s = unit.repeat(Math.ceil(262_144 / unit.length));
-      // The engine honours its deadline between work units; the DoS regression
-      // (quadratic base64 join / fake-boundary alternation) ignored it and ran
-      // tens of seconds. We set a 1.5 s deadline and require the whole scan to
-      // return within 2.5 s — deadline plus one work unit of overhead, with CI
-      // jitter margin. A quadratic blow-up would take 10-60 s and still fail;
-      // an earlier 1.9 s wall-clock bound sat *below* the 2 s deadline the
-      // engine actually guarantees, so it flaked on shared runners.
+      // The engine honours its deadline between work units, so a healthy scan returns at ~the
+      // deadline regardless of input size. A re-introduced quadratic (base64 join / fake-boundary
+      // alternation) IGNORES the deadline inside one work unit and runs 10-60 s. The check is
+      // therefore a GENEROUS absolute ceiling well above the deadline+overhead but far below any
+      // quadratic: a 1.5 s deadline with an 8 s best-of-3 ceiling (Auditor r5-NIT2 flaked 2/12 under
+      // shared-CPU load on the old 2.5 s bound; 8 s gives a ~5x jitter margin yet still fails a
+      // quadratic). It stays meaningful because the quadratic regressions this pins all run >=10 s.
+      const DEADLINE_MS = 1_500;
+      const CEILING_MS = 8_000;
       let r: ReturnType<typeof scanText> | undefined;
-      const elapsed = minElapsed(() => { r = scanText(s, { maxChars: 4_000_000, deadline: Date.now() + 1_500 }); });
-      expect(elapsed, `${elapsed}ms (best of 3)`).toBeLessThan(2_500);
+      const elapsed = minElapsed(() => { r = scanText(s, { maxChars: 4_000_000, deadline: Date.now() + DEADLINE_MS }); });
+      expect(elapsed, `${elapsed}ms (best of 3); quadratic would be >=10s`).toBeLessThan(CEILING_MS);
       expect(r).toBeDefined();
     });
   }

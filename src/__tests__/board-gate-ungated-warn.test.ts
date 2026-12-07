@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { InvestigationBoard } from '../investigation/board.js';
-import { UNSAFE_NO_CONTENT_GATE } from '../investigation/content-gate.js';
+import { UNSAFE_NO_CONTENT_GATE, isUnsafeNoContentGate } from '../investigation/content-gate.js';
 import { allowAllGate } from './helpers/board-gates.js';
 import { BoardAuthority } from '../investigation/principals.js';
 
@@ -56,7 +56,9 @@ describe('Auditor r3-L5: UNSAFE_NO_CONTENT_GATE warns loudly and is unreachable 
   const SRC = join(ROOT, 'src');
   const SCRIPTS = join(ROOT, 'scripts');
   const ALLOWED = new Set(['src/investigation/content-gate.ts', 'src/investigation/board.ts']);
-  const OPT_OUT_RE = /UNSAFE_NO_CONTENT_GATE|isUnsafeNoContentGate/;
+  // Harden against the evasions NIT 1 named: a split-string key ('UNSAFE_NO_'+'CONTENT_GATE') and a
+  // namespace import of content-gate (import * as cg from './content-gate.js'; cg[...]).
+  const OPT_OUT_RE = /UNSAFE_NO_CONTENT_GATE|isUnsafeNoContentGate|['"]UNSAFE_NO_['"]|['"]CONTENT_GATE['"]|import\s*\*\s*as\s+\w+\s+from\s+['"][^'"]*content-gate/;
   const CODE_EXT = ['.ts', '.mjs', '.cjs', '.js'];
 
   function walkCode(dir: string, rel: string): string[] {
@@ -113,6 +115,22 @@ describe('Auditor r3-L5: UNSAFE_NO_CONTENT_GATE warns loudly and is unreachable 
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  // Behaviour-based guard (NIT 1): rather than only grepping, prove the gate is actually ACTIVE when a
+  // board is built the production way - its view is stamped `configured`, not `none` - and that the
+  // opt-out predicate reflects the real gate identity. This holds regardless of how a caller imports.
+  it('a production-configured board gates content (view stamped configured, not none)', async () => {
+    const human = auth.human('operator-a');
+    const real = new InvestigationBoard({ ...baseOptions, contentGate: allowAllGate() });
+    expect(isUnsafeNoContentGate(allowAllGate())).toBe(false);
+    expect((await real.read(human)).contentGate).toBe('configured');
+
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let unsafe: InvestigationBoard;
+    try { unsafe = new InvestigationBoard({ ...baseOptions, contentGate: UNSAFE_NO_CONTENT_GATE }); } finally { warn.mockRestore(); }
+    expect(isUnsafeNoContentGate(UNSAFE_NO_CONTENT_GATE)).toBe(true);
+    expect((await unsafe.read(human)).contentGate).toBe('none');
   });
 
   it('no source selects the opt-out from env or config', () => {
