@@ -1,6 +1,29 @@
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_SCANNER_MAX_CHARS, ScannerInputError, scanText } from '../governance/board-scanner.js';
 
+// Best-of-N wall-clock timing. A re-introduced quadratic runs tens of seconds on EVERY attempt, so
+// the minimum across a few attempts still blows the bound; transient CPU contention on a shared
+// runner (which inflated a single run to 234 s, Auditor r4-NIT3) is dodged by taking the fastest
+// attempt rather than a single flaky sample.
+function minElapsed(fn: () => void, attempts = 3): number {
+  let best = Infinity;
+  for (let i = 0; i < attempts; i += 1) {
+    const s = process.hrtime.bigint();
+    fn();
+    best = Math.min(best, Number(process.hrtime.bigint() - s) / 1e6);
+  }
+  return best;
+}
+async function minElapsedAsync(fn: () => Promise<void>, attempts = 3): Promise<number> {
+  let best = Infinity;
+  for (let i = 0; i < attempts; i += 1) {
+    const s = process.hrtime.bigint();
+    await fn();
+    best = Math.min(best, Number(process.hrtime.bigint() - s) / 1e6);
+  }
+  return best;
+}
+
 /**
  * DoS fuzz (TW M1 / Auditor H1). Long single-character and short-cycle runs
  * used to drive the scanner quadratic (base64 join, and the fake-boundary
@@ -19,10 +42,9 @@ describe('board scanner: linear-time under adversarial runs', () => {
       // jitter margin. A quadratic blow-up would take 10-60 s and still fail;
       // an earlier 1.9 s wall-clock bound sat *below* the 2 s deadline the
       // engine actually guarantees, so it flaked on shared runners.
-      const started = Date.now();
-      const r = scanText(s, { maxChars: 4_000_000, deadline: started + 1_500 });
-      const elapsed = Date.now() - started;
-      expect(elapsed, `${elapsed}ms`).toBeLessThan(2_500);
+      let r: ReturnType<typeof scanText> | undefined;
+      const elapsed = minElapsed(() => { r = scanText(s, { maxChars: 4_000_000, deadline: Date.now() + 1_500 }); });
+      expect(elapsed, `${elapsed}ms (best of 3)`).toBeLessThan(2_500);
       expect(r).toBeDefined();
     });
   }
@@ -72,11 +94,9 @@ describe('SCP client: inlineInspect is bounded on every trigger prefix (TW r3-N1
   it('runs 256 KB of every trigger prefix through the pipeline inside the shared deadline', async () => {
     const client = new SCPClient({ enabled: true });
     for (const unit of SHAPES) {
-      const s = process.hrtime.bigint();
-      await client.runPipeline(grow(unit, 262_144), 'tool_output');
-      const ms = Number(process.hrtime.bigint() - s) / 1e6;
+      const ms = await minElapsedAsync(() => client.runPipeline(grow(unit, 262_144), 'tool_output').then(() => undefined));
       // Bounded by the 2 s wall-clock deadline plus overhead; a re-introduced quadratic is tens of seconds.
-      expect(ms, `${JSON.stringify(unit)} ${ms}ms`).toBeLessThan(6_000);
+      expect(ms, `${JSON.stringify(unit)} ${ms}ms (best of 3)`).toBeLessThan(6_000);
     }
   }, 120_000);
 
@@ -97,10 +117,8 @@ describe('SCP client: inlineInspect is bounded on every trigger prefix (TW r3-N1
 
   it('scans multi-megabyte tool output in bounded overlapping windows under a shared deadline', async () => {
     const client = new SCPClient({ enabled: true });
-    const s = process.hrtime.bigint();
-    await client.runPipeline('\n'.repeat(1_000_000), 'tool_output');
-    const ms = Number(process.hrtime.bigint() - s) / 1e6;
-    expect(ms, `${ms}ms`).toBeLessThan(6_000);
+    const ms = await minElapsedAsync(() => client.runPipeline('\n'.repeat(1_000_000), 'tool_output').then(() => undefined));
+    expect(ms, `${ms}ms (best of 3)`).toBeLessThan(6_000);
   }, 60_000);
 
   it('still inspects content past the first 65,536-char window (windowing is not a prefix-only scan)', async () => {
@@ -127,10 +145,9 @@ describe('board stays readable under many whitespace-heavy facts (persistent unr
     for (let i = 0; i < 12; i += 1) {
       await board.recordFact({ intentId: intent.id, by: workerP('worker-a'), text: 'observed host up' + '\n'.repeat(3_880) + `marker${i}` });
     }
-    const s = process.hrtime.bigint();
-    const view = await board.read(humanP('operator-a'));
-    const ms = Number(process.hrtime.bigint() - s) / 1e6;
+    let view = await board.read(humanP('operator-a'));
+    const ms = await minElapsedAsync(async () => { view = await board.read(humanP('operator-a')); });
     expect(view.nodes.length, `${view.nodes.length} nodes`).toBeGreaterThanOrEqual(12);
-    expect(ms, `read ${ms}ms`).toBeLessThan(2_000);
+    expect(ms, `read ${ms}ms (best of 3)`).toBeLessThan(2_000);
   }, 60_000);
 });
