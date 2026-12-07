@@ -68,12 +68,9 @@ describe('r8: write event labels', () => {
       const { v, events } = await run(t);
       const stored = (v as { text: string }).text;
       const typ = events[0].type;
+      expect(['write_allowed', 'write_neutralized', 'write_allowed_unsanitised'], t).toContain(typ);
       if (typ === 'write_neutralized') expect(stored, t).not.toBe(t);
-      if (typ === 'write_allowed' || typ === 'write_allowed_unsanitised') {
-        // write_allowed is always verbatim; write_allowed_unsanitised may also be mixed (see r9).
-        if (typ === 'write_allowed') expect(stored, t).toBe(t);
-      }
-      expect(typ === 'write_neutralized' && typ === 'write_allowed_unsanitised').toBe(false);
+      if (typ === 'write_allowed') expect(stored, t).toBe(t);
     }
   });
 });
