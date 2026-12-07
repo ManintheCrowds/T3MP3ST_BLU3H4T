@@ -372,6 +372,11 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
       return { error: 'content length exceeds SCP_MAX_INPUT_CHARS' };
     }
 
+    // Start the wall-clock budget BEFORE normalisation so that normalising and sanitising a large
+    // input count toward the 2 s bound, not just the pattern inspection (Auditor r4-L2).
+    const started = Date.now();
+    const inlineDeadline = started + INLINE_DEADLINE_MS;
+
     // Normalize content for evasion-resistant matching:
     // strip zero-width chars, replace common Cyrillic/Greek homoglyphs, collapse whitespace
     const normalized = content
@@ -396,7 +401,6 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
       .replace(/[\u0455]/g, 's')  // Cyrillic ѕ → s
       .replace(/\s+/g, ' ');
 
-    const inlineDeadline = Date.now() + INLINE_DEADLINE_MS;
     try {
     // Power words / override phrases (matched against normalized content)
 
@@ -577,6 +581,13 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
         masked = masked.replace(pattern, replacement);
       }
       return { masked_content: masked };
+    }
+
+    // An overrun must always block: if the wall-clock deadline passed anywhere in this call
+    // (normalisation, inspection, the second opinion, or sanitising), fail closed rather than hand
+    // back a sanitised or clean verdict after the bound (Auditor r4-L2).
+    if (tier !== 'injection' && Date.now() > inlineDeadline) {
+      return { error: 'inline inspection deadline exceeded' };
     }
 
     if (tool === 'run_pipeline') {
