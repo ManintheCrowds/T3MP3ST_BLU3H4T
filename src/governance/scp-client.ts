@@ -365,6 +365,7 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
   private inlineInspect(
     tool: string,
     args: Record<string, unknown>,
+    deadlineOverride?: number,
   ): SCPToolResult {
     const content = String(args.content ?? '');
     const findings: SCPFinding[] = [];
@@ -375,7 +376,10 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
     // Start the wall-clock budget BEFORE normalisation so that normalising and sanitising a large
     // input count toward the 2 s bound, not just the pattern inspection (Auditor r4-L2).
     const started = Date.now();
-    const inlineDeadline = started + INLINE_DEADLINE_MS;
+    // A re-inspection after sanitising shares the caller's deadline (deadlineOverride) so the WHOLE
+    // call stays within one wall-clock budget; a timeout then fails closed instead of being handed a
+    // fresh 2 s (Auditor r5-L1 / TW r5-L2).
+    const inlineDeadline = deadlineOverride ?? started + INLINE_DEADLINE_MS;
 
     // Normalize content for evasion-resistant matching:
     // strip zero-width chars, replace common Cyrillic/Greek homoglyphs, collapse whitespace
@@ -600,8 +604,16 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
           sanitized = sanitized.replace(pattern, '[REDACTED]');
         }
         sanitized = sanitized.replace(new RegExp(hiddenUnicode.source, 'g'), '');
-        // Re-inspect after sanitize: stripping hidden characters can join a phrase (G3).
-        const again = this.inlineInspect('inspect', { content: sanitized });
+        // Sanitising a large input can itself cross the wall-clock bound. An overrun must ALWAYS
+        // block, so fail closed here rather than re-inspecting and returning a sanitised verdict past
+        // the deadline (Auditor r5-L1 / TW r5-L2).
+        if (Date.now() > inlineDeadline) {
+          return { error: 'inline inspection deadline exceeded' };
+        }
+        // Re-inspect after sanitize (stripping hidden characters can join a phrase, G3), under the
+        // SAME deadline: if the re-inspection overruns it returns {error}, which tierOf reads as
+        // injection, so a timeout here is a block, never "not injection".
+        const again = this.inlineInspect('inspect', { content: sanitized }, inlineDeadline);
         if (tierOf(again) === 'injection') {
           return { tier: 'injection', findings: [...findings, ...(again.findings ?? [])], action: 'blocked' };
         }
