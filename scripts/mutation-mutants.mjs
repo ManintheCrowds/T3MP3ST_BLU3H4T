@@ -16,6 +16,7 @@ const LEDGER = 'src/governance/ledger-content-gate.ts';
 const CLIENT = 'src/governance/scp-client.ts';
 const VAULT = 'src/evidence/index.ts';
 const PROMPT = 'src/investigation/prompt.ts';
+const ROUTES = 'src/governance/express-routes.ts';
 
 const m = (id, file, desc, from, to, extra = {}) => ({ id, file, desc, edits: [{ file, from, to }], ...extra });
 
@@ -63,6 +64,7 @@ export const MUTANTS = [
   m('C4', CLIENT, 'inlineInspect scans the full input in one shot (windowing removed)', 'if (text.length <= INLINE_WINDOW) {', 'if (true) {', { named: true }),
   m('T18', CLIENT, 'client chunked-scan (windowed) deadline check removed', String.raw`    if (Date.now() > deadline) throw new InlineDeadlineError();
     re.lastIndex = 0;`, '    re.lastIndex = 0;', { named: true }),
+  m('T21', ROUTES, 'route enumeration stops recursing into mounted sub-routers', "} else if (layer.name === 'router' && layer.handle && Array.isArray(layer.handle.stack)) {", "} else if (false && layer.name === 'router' && layer.handle && Array.isArray(layer.handle.stack)) {", { named: true }),
   m('T17', SCAN, 'final pre-verdict budget.tick() removed (post-decode fail-closed checkpoint)', 'budget.tick();', '', {
     named: true,
     justification: 'Equivalent after the r3-H1 decoder hardening. The final budget.tick() re-checks the wall-clock deadline once more after scanLayer returns, to catch an overrun in the top-level decoders that run after the last in-loop tick (tryMorse, tryAscii85). Both of those were rewritten to be linear and allocation-light in r3 (indexOf-based ascii85, early-bailing morse), so that window is a handful of microseconds of straight-line JS with no deadline-sensitive work. The identical deadline is enforced at every scanLayer boundary by the in-loop ticks (budget.spend at entry and budget.tick() before tryAscii85 and before tryMorse, lines ~704/792/795), so the only behaviour unique to the final tick is a host scheduler pause landing precisely in that microsecond window. A deterministic kill would require either hard-coding the exact number of Date.now() calls scanLayer makes (brittle: changes whenever any scanner rule or view is added) or a real wall-clock pause (flaky). The fail-closed property this guards is already pinned end-to-end by scp-client-fail-closed and board-fail-closed-r5 (deadline overrun -> blocked).',
