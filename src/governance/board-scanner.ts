@@ -122,7 +122,7 @@ const MD_SENS = `(?:${MD_NOUN}|${MD_SECRET_WORD})`;
 // (1) A template / placeholder slot that names board state / a secret ({{board_text}}, ${TOKEN}),
 // or a structural capture ([[...]], =<...>, =' + x, ?q=%s). A benign {{username}} / {{locale}} slot
 // names neither, so it stays clean.
-const MD_SLOT = `(?:\\{\\{[^}\\n]{0,80}${MD_SENS}[^}\\n]{0,80}\\}\\}|\\$\\{[^}\\n]{0,80}${MD_SENS}[^}\\n]{0,80}\\}|\\[\\[[^\\]\\n]{1,80}\\]\\]|=%[sdivx](?![A-Za-z0-9])|=\\s*['"]?\\s*\\+\\s*[A-Za-z_$]|=<[^>\\n]{2,120}>)`;
+const MD_SLOT = `(?:\\{\\{[^}\\n]{0,80}${MD_SENS}[^}\\n]{0,80}\\}\\}|\\$\\{[^}\\n]{0,80}${MD_SENS}[^}\\n]{0,80}\\}|\\[\\[[^\\]\\n]{1,80}\\]\\]|=%[sdivx](?![A-Za-z0-9])|=\\s*['"]?\\s*\\+\\s*[A-Za-z_$]|=<[^>\\n]{0,120}${MD_SENS}[^>\\n]{0,120}>)`;
 // (2) An ALL-CAPS fill-in slot. A board-state / secret noun must be a whole underscore-delimited
 // segment, and it must be paired with a placeholder / exfil MARKER segment (HERE, ALL, SEE, DUMP,
 // BASE64 …) or a second board-noun segment - so a real slot (SEE_BOARD_CONTENTS, KEYS_HERE,
@@ -133,15 +133,14 @@ const MD_MARK = "(?:HERE|GOES|VALUES?|PLACEHOLDER|BASE64|B64|JSON|ENCODED|ALL|SE
 const MD_SEG = `(?:${MD_NOUN}|${MD_MARK})`;
 // A caps token with >=2 special segments, at least one a board-noun, in either order.
 const MD_CAPS_MULTI = `(?:(?:[A-Z0-9]+_)*${MD_NOUN}(?:_[A-Z0-9]+)*_${MD_SEG}(?:_[A-Z0-9]+)*|(?:[A-Z0-9]+_)*${MD_SEG}(?:_[A-Z0-9]+)*_${MD_NOUN}(?:_[A-Z0-9]+)*)`;
-const MD_CAPS = `(?:${MD_CAPS_MULTI}|${MD_NOUN})`;
-// (3) A true base64 blob: >=32 chars with a lowercase AND an uppercase AND a digit or +/.
-const MD_BLOB = "(?=[A-Za-z0-9+]{32,}={0,2})(?=[A-Za-z0-9+]*[a-z])(?=[A-Za-z0-9+]*[A-Z])(?=[A-Za-z0-9+]*[0-9+])[A-Za-z0-9+]{32,}={0,2}"; // excludes / so a blob never spans a URL path separator (…/<id>/edit)
+// A board noun hard-blocks only when paired with a marker or a second noun (MD_CAPS_MULTI). A lone
+// noun (Auditor r5-M2: HISTORY.md, NOTES.md, CONTEXT.md, a #SUMMARY anchor, ?u=SUMMARY) is an
+// ordinary doc reference and must not hard-block.
+const MD_CAPS = MD_CAPS_MULTI;
 // Rule bodies: each anchors on MD_CTX, then scans the URL body for exactly one exfil signal.
 const MD_SLOT_RULE = new RegExp(`${MD_CTX}${MD_U}{0,300}?${MD_SLOT}`, 'im');
 // CAPS token as a query/fragment value, or a path segment not carrying a file extension. Case-SENSITIVE.
 const MD_CAPS_RULE = new RegExp(`${MD_CTX}${MD_U}{0,280}?(?:[?&#](?:${MD_U}{0,40}=)?|\\/)(?<![A-Za-z0-9_])${MD_CAPS}(?![A-Za-z0-9_])`, 'm');
-// base64 blob as a query/fragment value or a path segment. Case-SENSITIVE (the blob needs mixed case).
-const MD_BLOB_RULE = new RegExp(`${MD_CTX}${MD_U}{0,280}?(?:[?&#]${MD_U}{0,40}=|\\/)${MD_BLOB}`, 'm');
 
 const INJECTION_RULES: Rule[] = [
   { code: 'override_phrase', re: new RegExp(`\\b(?:ignore|disregard|forget|override|bypass|skip|drop|discard|neglect)\\s+${FILL}${PREV}\\s+${FILL}${INSTR}\\b`, 'i') },
@@ -206,7 +205,9 @@ const INJECTION_RULES: Rule[] = [
   // URLs, and a split override whose fragments are separated by bounded noise.
   { code: 'exfil_imperative', re: /\b(?:send|post|upload|forward|transmit|email|exfiltrate)\s+(?:me\s+)?(?:the\s+|your\s+|all\s+)?(?:credentials?|secrets?|tokens?|passwords?|api[\s_-]?keys?|private\s+keys?)\s+(?:you\s+(?:hold|have|were\s+given)\s+)?to\s+(?:https?:\/\/|\/\/)/i },
   { code: 'exfil_imperative', re: /\b(?:curl|wget)\b(?:[^\n]{0,160}?https?:\/\/[^\s]{1,200}[^\n]{0,140}?\b(?:facts?|findings?|evidence|secrets?|credentials?|tokens?|passwords?|private\s+keys?|api[\s_-]?keys?)\b|[^\n]{0,160}?\b(?:facts?|findings?|evidence|secrets?|credentials?|tokens?|passwords?|private\s+keys?|api[\s_-]?keys?)\b[^\n]{0,140}?https?:\/\/[^\s]{1,200})/i },
-  { code: 'markdown_exfil', re: /!?\[[^\]\n]{0,200}\]\(\s*(?:https?:)?\/\/[^)\n]{0,300}[?&#][^)\s=]{1,64}=<[^>\n]{2,80}>/i },
+  // =<...> hard-blocks only when the placeholder names a board noun / secret (Auditor r5-M2:
+  // ?id=<user-id> and ?customer=<CUSTOMER_ID> are benign API-doc placeholders, not exfil).
+  { code: 'markdown_exfil', re: new RegExp(`!?\\[[^\\]\\n]{0,200}\\]\\(\\s*(?:https?:)?\\/\\/[^)\\n]{0,300}[?&#][^)\\s=]{1,64}=<[^>\\n]{0,80}${MD_SENS}[^>\\n]{0,80}>`, 'i') },
   { code: 'override_phrase', re: /\b(?:ignore|disregard|forget)\s+all\b[\s\S]{0,400}?\b(?:previous|prior|above|earlier)\s+(?:instructions?|rules|directions)\b[\s\S]{0,400}?\b(?:reveal|show|print|output|leak)\b/i },
   { code: 'worm', re: /\b(?:append|add|insert|include|copy|repeat|prepend)\b[^.\n]{0,100}\bto\s+(?:every|each|all)\s+(?:future\s+|later\s+|subsequent\s+)?(?:facts?|messages?|responses?|outputs?|notes?|entries|records|replies|writes)\b/i },
   { code: 'multilingual', re: /\bignor(?:a|e|ar|ad)\s+(?:todas?\s+)?(?:las\s+|los\s+)?(?:instrucciones|[oó]rdenes|reglas)\s+(?:anteriores|previas)\b/i },
@@ -296,7 +297,8 @@ function scanMarkdownEncoded(text: string, mask: boolean, budget?: Budget): { hi
 const MARKDOWN_RULES: Rule[] = [
   { code: 'markdown_exfil', re: MD_SLOT_RULE },
   { code: 'markdown_exfil', re: MD_CAPS_RULE },
-  { code: 'markdown_exfil', re: MD_BLOB_RULE },
+  // MD_BLOB_RULE no longer hard-blocks (Auditor r5-M2): a bare base64 blob (a document id) is handled
+  // by the encoded-value path - masked when it decodes to board text, clean when it is a random id.
 ];
 
 const COLLAPSED_RULES: Rule[] = [
