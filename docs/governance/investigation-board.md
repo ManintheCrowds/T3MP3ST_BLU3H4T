@@ -93,6 +93,11 @@ explicit opt-out for tests; a board using it stamps `contentGate: 'none'` on
 every view and export, journals `board_opened_ungated`, and marks every node
 tainted.
 
+> **S7 — SCP content gate.** This contract is now backed by `ScpBoardGate`
+> (`src/investigation/scp-gate.ts`). See [board-scp-gate.md](board-scp-gate.md)
+> for the verdict table, the prompt envelope, timing bounds and owned
+> exceptions.
+
 ```ts
 interface BoardContentGate {
   readonly policyVersion?: string; // optional: enables the read-verdict cache
@@ -215,7 +220,7 @@ the file but not the key can do the following.
 
 ## Not in this change
 
-- The SCP gate and the prompt nonce envelope (follow-up PR).
+
 - Worker pool, per-task timeouts and a salvage pass for timed-out work
   (follow-up PR).
 - Token budgets, a noise governor and multi-provider worker rotation.

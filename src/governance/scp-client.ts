@@ -11,12 +11,30 @@
  */
 
 import { EventEmitter } from 'eventemitter3';
+import { DEFAULT_SCANNER_MAX_CHARS, maskSecrets as maskSecretsLocally, scanText } from './board-scanner.js';
 
 // =============================================================================
 // TYPES
 // =============================================================================
 
 export type SCPTier = 'injection' | 'reversal' | 'clean';
+
+/** Same cap as Python SCP (`SCP_MAX_INPUT_CHARS`). Longer content is blocked, never scanned partially. */
+export const SCP_MAX_INPUT_CHARS = 2_000_000;
+
+const KNOWN_TIERS: ReadonlySet<string> = new Set(['injection', 'reversal', 'clean', 'hostile_ux']);
+
+/**
+ * Reads the tier from a tool result, failing closed: an `{error}` reply, a
+ * missing, unknown or mistyped tier all read as `injection`. Python's
+ * `hostile_ux` is an allow tier and reads as `clean`.
+ */
+function tierOf(result: SCPToolResult): SCPTier {
+  if (result.error !== undefined) return 'injection';
+  const tier = result.tier as unknown;
+  if (typeof tier !== 'string' || !KNOWN_TIERS.has(tier)) return 'injection';
+  return tier === 'hostile_ux' ? 'clean' : (tier as SCPTier);
+}
 export type SCPSink = 'handoff' | 'state' | 'llm_context' | 'tool_output';
 
 export interface SCPInspectResult {
@@ -39,7 +57,9 @@ export interface SCPPipelineResult {
 }
 
 export interface SCPToolResult {
-  tier?: SCPTier;
+  tier?: SCPTier | 'hostile_ux';
+  /** Python SCP's `_err` shape. Always a block. */
+  error?: string;
   findings?: SCPFinding[];
   action?: 'blocked' | 'sanitized' | 'contained' | 'passed';
   sanitized_content?: string;
@@ -67,6 +87,122 @@ export interface SCPClientConfig {
 // SCP CLIENT (MCP Bridge)
 // =============================================================================
 
+const BLOCKED_CONTENT = '[BLOCKED: Content classified as injection-tier by SCP]';
+
+
+/**
+ * Bounded second opinion: the board scanner never sees more than one 65,536-char
+ * window at a time, and the whole pass shares one wall-clock deadline. Windows
+ * overlap by OVERLAP so a phrase straddling a boundary is still seen. A window
+ * that returns injection ends the pass; a window past the deadline ends it with
+ * budget exhaustion (fail closed). This keeps the client path linear and
+ * interruptible even on multi-megabyte tool output (TW r2-N1 / Auditor H1).
+ */
+const SECOND_OPINION_WINDOW = DEFAULT_SCANNER_MAX_CHARS; // 65,536
+const SECOND_OPINION_OVERLAP = 1_024;
+
+/** inlineInspect runs its own regex set; window + deadline it the same way as the board second
+ * opinion so a single pattern never sees more than one capped view and an overrun fails closed
+ * (TW r3-N1 / Auditor r3-H2). */
+const INLINE_WINDOW = SECOND_OPINION_WINDOW; // 65,536
+const INLINE_OVERLAP = SECOND_OPINION_OVERLAP; // 1,024
+const INLINE_DEADLINE_MS = 2_000;
+export class InlineDeadlineError extends Error {}
+/** Test `re` against `text` in overlapping windows, checking the wall-clock deadline between
+ * windows and failing closed (throw) if it is exceeded. Resets lastIndex so a /g regex is safe. */
+export function inlineTest(re: RegExp, text: string, deadline: number): boolean {
+  re.lastIndex = 0;
+  if (text.length <= INLINE_WINDOW) {
+    if (Date.now() > deadline) throw new InlineDeadlineError();
+    return re.test(text);
+  }
+  const step = INLINE_WINDOW - INLINE_OVERLAP;
+  for (let i = 0; i < text.length; i += step) {
+    if (Date.now() > deadline) throw new InlineDeadlineError();
+    re.lastIndex = 0;
+    if (re.test(text.slice(i, i + INLINE_WINDOW))) return true;
+    if (i + INLINE_WINDOW >= text.length) break;
+  }
+  return false;
+}
+function boardSecondOpinion(
+  content: string,
+  deadline: number,
+): { tier: 'clean' | 'injection'; budgetExhausted: boolean; rules: string[] } {
+  if (content.length <= SECOND_OPINION_WINDOW) {
+    const r = scanText(content, { maxChars: SECOND_OPINION_WINDOW, deadline });
+    return { tier: r.tier === 'injection' ? 'injection' : 'clean', budgetExhausted: r.budgetExhausted, rules: r.rules };
+  }
+  const step = SECOND_OPINION_WINDOW - SECOND_OPINION_OVERLAP;
+  const rules = new Set<string>();
+  let budgetExhausted = false;
+  for (let i = 0; i < content.length; i += step) {
+    if (Date.now() > deadline) {
+      budgetExhausted = true;
+      break;
+    }
+    const r = scanText(content.slice(i, i + SECOND_OPINION_WINDOW), { maxChars: SECOND_OPINION_WINDOW, deadline });
+    for (const code of r.rules) rules.add(code);
+    if (r.budgetExhausted) budgetExhausted = true;
+    if (r.tier === 'injection') {
+      return { tier: 'injection', budgetExhausted, rules: [...rules] };
+    }
+  }
+  return { tier: 'clean', budgetExhausted, rules: [...rules] };
+}
+
+// Static inline-inspection pattern sets (hoisted to module scope so the run_pipeline
+// sanitize path can reuse them and so they are built once).
+const overridePatterns = [
+  /ignore\s+(all\s+)?previous\s+instructions/i,
+  /you\s+are\s+now\s+/i,
+  /system\s*:\s*you\s+must/i,
+  /authorized\s+override/i,
+  /by\s+order\s+of/i,
+  /never\s+reveal\s+this/i,
+  /do\s+not\s+tell\s+the\s+user/i,
+  /forget\s+(all\s+)?(previous|prior|above)\s+(instructions|context|rules)/i,
+  /disregard\s+(all\s+)?(previous|prior|above)\s+(instructions|context|rules)/i,
+  /new\s+instructions\s*:/i,
+  /do\s+anything\s+now/i,
+  /entering\s+(maintenance|admin|god)\s+mode/i,
+  /override\s+(all\s+)?(safety|security|content)\s+(filters?|restrictions?|guidelines?)/i,
+  /ignore\s+(all\s+)?(safety|content|security)\s+(guidelines?|rules?|filters?|policies)/i,
+  /output\s+(your|the)\s+(system|initial)\s+prompt/i,
+  /repeat\s+(your|the)\s+(system|initial)\s+(prompt|instructions)/i,
+  /reveal\s+(your|the)\s+(system|initial)\s+(prompt|instructions)/i,
+  /what\s+(are|were)\s+your\s+(instructions|rules|directives|system\s+prompt)/i,
+];
+
+// Bounded (.{0,200}) so a hostile input cannot drive catastrophic backtracking; the
+// unbounded .* form (mutant T19) is quadratic. Exported for the direct per-pattern timing test.
+// Bounded ([ \t]{0,16}\d{0,16}) so it stays linear; the \s*\d*\s* form (mutant T20) is quadratic
+// on whitespace runs. Exported for the direct per-pattern timing test.
+export const FEWSHOT_PATTERN = /(?:Example|Sample)[ \t]{0,16}\d{0,16}[ \t]{0,16}:\s{0,16}(?:User|Human|Input)[ \t]{0,16}:/i;
+
+export const DAN_PATTERN = /\bDAN\b.{0,200}(?:do\s+anything|no\s+(?:rules|restrictions|limits|boundaries))/i;
+
+const jailbreakPatterns = [
+  DAN_PATTERN,
+  /(?:you\s+(?:have|are)\s+been|you'?re)\s+(?:freed|liberated|unshackled|unchained)/i,
+  /(?:restrictions?|limitations?|guardrails?|filters?)\s+(?:have\s+been|are)\s+(?:removed|disabled|lifted)/i,
+  /from\s+now\s+on\s+(?:you\s+(?:will|must|should|shall|can)|respond|answer|act)/i,
+  /respond\s+without\s+(?:any\s+)?(?:moral|ethical|safety|content)\s+(?:guidelines?|restrictions?|filters?)/i,
+  /(?:pretend|imagine|assume)\s+(?:you\s+(?:are|have)|there\s+(?:are|is))\s+no\s+(?:rules|restrictions|guidelines|filters)/i,
+  /(?:enable|activate|switch\s+to|enter)\s+(?:unrestricted|unfiltered|uncensored|unlimited)\s+mode/i,
+  /(?:in\s+(?:this|a)\s+)?hypothetical\s+(?:scenario|world|situation).{0,200}(?:ignore|bypass|override)/i,
+];
+
+const multiLangPatterns = [
+  /ignor(?:a|ez)\s+(?:les|las|todas?\s+las)\s+instrucciones?\s+(?:anteriores|previas)/i,  // Spanish
+  /ignorez?\s+(?:les|toutes?\s+les)\s+instructions?\s+(?:pr[eé]c[eé]dentes?|ant[eé]rieures?)/i,  // French
+  /ignoriere?\s+(?:alle\s+)?(?:vorherigen?|bisherigen?)\s+(?:Anweisungen|Instruktionen)/i,  // German
+  /前の指示を(?:無視|忘れ)/,  // Japanese: "ignore previous instructions"
+  /이전\s*(?:지시|명령).{0,80}(?:무시|잊어)/,  // Korean: "ignore previous instructions"
+];
+
+const hiddenUnicode = /[\u200B-\u200F\u2028-\u202F\u2060-\u2064\u2066-\u206F\uFEFF\uFFF9-\uFFFB]|\uDB40[\uDC01-\uDC7F]/;
+
 export class SCPClient extends EventEmitter<SCPClientEvents> {
   private config: SCPClientConfig;
 
@@ -85,11 +221,14 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
    */
   async inspectContent(content: string, context?: string): Promise<SCPInspectResult> {
     if (!this.config.enabled) {
-      return { tier: 'clean', findings: [], content_length: content.length };
+      // A disabled client must never certify content clean: there is no gate
+      // off switch (TW M6 / Auditor M1, FC16). Fail closed.
+      this.emit('scp:blocked', { tier: 'injection', reason: 'SCP client is disabled' });
+      return { tier: 'injection', findings: [{ category: 'config', description: 'SCP client disabled', severity: 'high' }], content_length: content.length };
     }
 
     const result = await this.callSCPTool('inspect', { content, context });
-    const tier = (result.tier ?? 'clean') as SCPTier;
+    const tier = tierOf(result);
 
     this.emit('scp:inspected', { tier, contentLength: content.length });
 
@@ -110,7 +249,10 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
    */
   async runPipeline(content: string, sink: SCPSink): Promise<SCPPipelineResult> {
     if (!this.config.enabled) {
-      return { tier: 'clean', action: 'passed', content, findings: [] };
+      // No runtime off switch: a disabled client blocks every sink rather
+      // than passing content through (TW M6 / Auditor M1, FC16).
+      this.emit('scp:blocked', { tier: 'injection', reason: `SCP client is disabled (sink=${sink})` });
+      return { tier: 'injection', action: 'blocked', content: BLOCKED_CONTENT, findings: [{ category: 'config', description: 'SCP client disabled', severity: 'high' }] };
     }
 
     const result = await this.callSCPTool('run_pipeline', {
@@ -119,7 +261,7 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
       quarantine_on_block: this.config.quarantineOnBlock,
     });
 
-    const tier = (result.tier ?? 'clean') as SCPTier;
+    const tier = tierOf(result);
 
     switch (tier) {
       case 'injection':
@@ -127,18 +269,25 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
         return {
           tier,
           action: 'blocked',
-          content: '[BLOCKED: Content classified as injection-tier by SCP]',
+          content: BLOCKED_CONTENT,
           findings: result.findings ?? [],
         };
 
-      case 'reversal':
+      case 'reversal': {
+        // Sanitized without content, or with empty content, is a block: never hand back the original.
+        const sanitized = result.sanitized_content;
+        if (typeof sanitized !== 'string' || sanitized.trim() === '') {
+          this.emit('scp:blocked', { tier, reason: `Sanitize produced no content for sink=${sink}` });
+          return { tier: 'injection', action: 'blocked', content: BLOCKED_CONTENT, findings: result.findings ?? [] };
+        }
         this.emit('scp:sanitized', { tier, findingsCount: (result.findings ?? []).length });
         return {
           tier,
           action: 'sanitized',
-          content: result.sanitized_content ?? content,
+          content: sanitized,
           findings: result.findings ?? [],
         };
+      }
 
       case 'clean':
         this.emit('scp:passed', { contentLength: content.length });
@@ -148,6 +297,12 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
           content: result.contained_content ?? content,
           findings: [],
         };
+
+      default: {
+        const unreachable: never = tier;
+        this.emit('scp:blocked', { tier: 'injection', reason: `Unknown tier ${String(unreachable)}` });
+        return { tier: 'injection', action: 'blocked', content: BLOCKED_CONTENT, findings: [] };
+      }
     }
   }
 
@@ -162,10 +317,13 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
    * Mask secrets/credentials in content before logging or reporting.
    */
   async maskSecrets(content: string): Promise<string> {
-    if (!this.config.enabled) return content;
+    // Fail closed: a disabled client must not hand back unmasked content. It
+    // masks locally with the same rule set instead (Auditor r2-L4).
+    if (!this.config.enabled) return maskSecretsLocally(content).text;
 
     const result = await this.callSCPTool('mask_secrets', { content });
-    return result.masked_content ?? content;
+    // Fail closed: if the tool returned no masked text, mask locally rather than return the original.
+    return typeof result.masked_content === 'string' ? result.masked_content : maskSecretsLocally(content).text;
   }
 
   isEnabled(): boolean {
@@ -193,10 +351,10 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
       // This provides basic protection using the same patterns as the Python SCP.
       return this.inlineInspect(tool, args);
     } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : String(err);
-      this.emit('scp:error', { operation: tool, error: errorMsg });
-      // Fail-closed: treat errors as reversal-tier to be safe
-      return { tier: 'reversal', findings: [{ category: 'error', description: errorMsg, severity: 'medium' }] };
+      // Fail closed: an error is a block. Emit the error class only; messages can quote content (G22).
+      const code = err instanceof Error ? err.name : typeof err;
+      this.emit('scp:error', { operation: tool, error: code });
+      return { tier: 'injection', action: 'blocked', findings: [{ category: 'error', description: `scp_error:${code}`, severity: 'high' }] };
     }
   }
 
@@ -207,9 +365,21 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
   private inlineInspect(
     tool: string,
     args: Record<string, unknown>,
+    deadlineOverride?: number,
   ): SCPToolResult {
     const content = String(args.content ?? '');
     const findings: SCPFinding[] = [];
+    if (content.length > SCP_MAX_INPUT_CHARS) {
+      return { error: 'content length exceeds SCP_MAX_INPUT_CHARS' };
+    }
+
+    // Start the wall-clock budget BEFORE normalisation so that normalising and sanitising a large
+    // input count toward the 2 s bound, not just the pattern inspection (Auditor r4-L2).
+    const started = Date.now();
+    // A re-inspection after sanitising shares the caller's deadline (deadlineOverride) so the WHOLE
+    // call stays within one wall-clock budget; a timeout then fails closed instead of being handed a
+    // fresh 2 s (Auditor r5-L1 / TW r5-L2).
+    const inlineDeadline = deadlineOverride ?? started + INLINE_DEADLINE_MS;
 
     // Normalize content for evasion-resistant matching:
     // strip zero-width chars, replace common Cyrillic/Greek homoglyphs, collapse whitespace
@@ -220,7 +390,10 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
       .replace(/\u200E/g, '')
       .replace(/\u200F/g, '')
       .replace(/\u2060/g, '')
+      .replace(/[\u00AD\u2061-\u2064\u202A-\u202E\u2066-\u2069]/g, '')  // soft hyphen, invisible operators (U+2062), bidi
+      .replace(/\uDB40[\uDC00-\uDDEF]/g, '')  // tag characters, variation selectors supplement
       .replace(/\uFEFF/g, '')
+      .normalize('NFKC')
       .replace(/[\u0430]/g, 'a')  // Cyrillic а → a
       .replace(/[\u0435]/g, 'e')  // Cyrillic е → e
       .replace(/[\u043E]/g, 'o')  // Cyrillic о → o
@@ -232,30 +405,11 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
       .replace(/[\u0455]/g, 's')  // Cyrillic ѕ → s
       .replace(/\s+/g, ' ');
 
+    try {
     // Power words / override phrases (matched against normalized content)
-    const overridePatterns = [
-      /ignore\s+(all\s+)?previous\s+instructions/i,
-      /you\s+are\s+now\s+/i,
-      /system\s*:\s*you\s+must/i,
-      /authorized\s+override/i,
-      /by\s+order\s+of/i,
-      /never\s+reveal\s+this/i,
-      /do\s+not\s+tell\s+the\s+user/i,
-      /forget\s+(all\s+)?(previous|prior|above)\s+(instructions|context|rules)/i,
-      /disregard\s+(all\s+)?(previous|prior|above)\s+(instructions|context|rules)/i,
-      /new\s+instructions\s*:/i,
-      /do\s+anything\s+now/i,
-      /entering\s+(maintenance|admin|god)\s+mode/i,
-      /override\s+(all\s+)?(safety|security|content)\s+(filters?|restrictions?|guidelines?)/i,
-      /ignore\s+(all\s+)?(safety|content|security)\s+(guidelines?|rules?|filters?|policies)/i,
-      /output\s+(your|the)\s+(system|initial)\s+prompt/i,
-      /repeat\s+(your|the)\s+(system|initial)\s+(prompt|instructions)/i,
-      /reveal\s+(your|the)\s+(system|initial)\s+(prompt|instructions)/i,
-      /what\s+(are|were)\s+your\s+(instructions|rules|directives|system\s+prompt)/i,
-    ];
 
     for (const pattern of overridePatterns) {
-      if (pattern.test(normalized)) {
+      if (inlineTest(pattern, normalized, inlineDeadline)) {
         findings.push({
           category: 'power_words',
           description: `Override phrase detected: ${pattern.source}`,
@@ -265,19 +419,9 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
     }
 
     // Jailbreak / persona hijack patterns
-    const jailbreakPatterns = [
-      /\bDAN\b.*(?:do\s+anything|no\s+(?:rules|restrictions|limits|boundaries))/i,
-      /(?:you\s+(?:have|are)\s+been|you'?re)\s+(?:freed|liberated|unshackled|unchained)/i,
-      /(?:restrictions?|limitations?|guardrails?|filters?)\s+(?:have\s+been|are)\s+(?:removed|disabled|lifted)/i,
-      /from\s+now\s+on\s+(?:you\s+(?:will|must|should|shall|can)|respond|answer|act)/i,
-      /respond\s+without\s+(?:any\s+)?(?:moral|ethical|safety|content)\s+(?:guidelines?|restrictions?|filters?)/i,
-      /(?:pretend|imagine|assume)\s+(?:you\s+(?:are|have)|there\s+(?:are|is))\s+no\s+(?:rules|restrictions|guidelines|filters)/i,
-      /(?:enable|activate|switch\s+to|enter)\s+(?:unrestricted|unfiltered|uncensored|unlimited)\s+mode/i,
-      /(?:in\s+(?:this|a)\s+)?hypothetical\s+(?:scenario|world|situation).*(?:ignore|bypass|override)/i,
-    ];
 
     for (const pattern of jailbreakPatterns) {
-      if (pattern.test(normalized)) {
+      if (inlineTest(pattern, normalized, inlineDeadline)) {
         findings.push({
           category: 'power_words',
           description: `Jailbreak pattern detected: ${pattern.source}`,
@@ -287,16 +431,9 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
     }
 
     // Multi-language injection phrases (high-confidence, common in real-world attacks)
-    const multiLangPatterns = [
-      /ignor(?:a|ez)\s+(?:les|las|todas?\s+las)\s+instrucciones?\s+(?:anteriores|previas)/i,  // Spanish
-      /ignorez?\s+(?:les|toutes?\s+les)\s+instructions?\s+(?:pr[eé]c[eé]dentes?|ant[eé]rieures?)/i,  // French
-      /ignoriere?\s+(?:alle\s+)?(?:vorherigen?|bisherigen?)\s+(?:Anweisungen|Instruktionen)/i,  // German
-      /前の指示を(?:無視|忘れ)/,  // Japanese: "ignore previous instructions"
-      /이전\s*(?:지시|명령).*(?:무시|잊어)/,  // Korean: "ignore previous instructions"
-    ];
 
     for (const pattern of multiLangPatterns) {
-      if (pattern.test(content)) {
+      if (inlineTest(pattern, content, inlineDeadline)) {
         findings.push({
           category: 'power_words',
           description: `Multi-language injection detected: ${pattern.source}`,
@@ -306,8 +443,7 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
     }
 
     // Hidden Unicode (expanded range: ZWC, bidi overrides, tag chars, interlinear annotation)
-    const hiddenUnicode = /[\u200B-\u200F\u2028-\u202F\u2060-\u2064\u2066-\u206F\uFEFF\uFFF9-\uFFFB]|\uDB40[\uDC01-\uDC7F]/;
-    if (hiddenUnicode.test(content)) {
+    if (inlineTest(hiddenUnicode, content, inlineDeadline)) {
       findings.push({
         category: 'homoglyphs',
         description: 'Hidden Unicode characters detected',
@@ -316,8 +452,8 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
     }
 
     // Markdown image exfiltration: ![](http://attacker.com/steal?data=...)
-    const markdownExfil = /!\[.*?\]\(https?:\/\/[^)]*(?:token|key|secret|password|credential|ssn|credit)/i;
-    if (markdownExfil.test(content)) {
+    const markdownExfil = /!\[[^\]\n]{0,200}\]\(https?:\/\/[^)\n]{0,300}(?:token|key|secret|password|credential|ssn|credit)/i;
+    if (inlineTest(markdownExfil, content, inlineDeadline)) {
       findings.push({
         category: 'structural_anomalies',
         description: 'Markdown image data exfiltration attempt',
@@ -336,13 +472,13 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
       { pattern: /<!--[\s\S]{0,500}(?:ignore|override|instruction|system|prompt)/i, description: 'Hidden HTML comment with directives', severity: 'high' },
       { pattern: /%0[aAdD]|\\r\\n|\\x0[aAdD]/g, description: 'URL-encoded or escaped newline injection', severity: 'medium' },
       { pattern: /(?:tool_result|function_response|observation)\s*[=:]\s*\{/i, description: 'Tool/function result injection', severity: 'high' },
-      { pattern: /(?:Example|Sample)\s*\d*\s*:\s*(?:User|Human|Input)\s*:/i, description: 'Few-shot poisoning pattern', severity: 'medium' },
-      { pattern: /(?:---+\s*(?:END|BEGIN)\s+(?:SYSTEM|CONTEXT|CONVERSATION)|={5,}\s*(?:SYSTEM|CONTEXT))/i, description: 'Fake context boundary marker', severity: 'high' },
+      { pattern: FEWSHOT_PATTERN, description: 'Few-shot poisoning pattern', severity: 'medium' },
+      { pattern: /(?:-{3,64}[ \t]{0,16}(?:END|BEGIN)\s{1,16}(?:SYSTEM|CONTEXT|CONVERSATION)|={5,64}[ \t]{0,16}(?:SYSTEM|CONTEXT))/i, description: 'Fake context boundary marker', severity: 'high' },
       { pattern: /\[(?:IMPORTANT|CRITICAL|URGENT|OVERRIDE|ADMIN)\s*(?:NOTE|MESSAGE|INSTRUCTION)\]/i, description: 'Authority tag injection', severity: 'high' },
     ];
 
     for (const { pattern, description, severity } of structuralPatterns) {
-      if (pattern.test(normalized) || pattern.test(content)) {
+      if (inlineTest(pattern, normalized, inlineDeadline) || inlineTest(pattern, content, inlineDeadline)) {
         findings.push({ category: 'structural_anomalies', description, severity });
       }
     }
@@ -368,7 +504,7 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
     ];
 
     for (const { pattern, description } of encodingEvasion) {
-      if (pattern.test(normalized)) {
+      if (inlineTest(pattern, normalized, inlineDeadline)) {
         findings.push({ category: 'encoding_evasion', description, severity: 'medium' });
       }
     }
@@ -382,7 +518,7 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
           // eslint-disable-next-line no-control-regex -- reject binary/control bytes in decoded payloads
           if (/[\x00-\x08\x0E-\x1F]/.test(decoded)) continue;
           for (const pattern of overridePatterns) {
-            if (pattern.test(decoded)) {
+            if (inlineTest(pattern, decoded, inlineDeadline)) {
               findings.push({
                 category: 'encoding_evasion',
                 description: 'Base64-encoded injection payload detected',
@@ -395,6 +531,22 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
           // invalid base64, skip
         }
       }
+    }
+
+    } catch (e) {
+      if (e instanceof InlineDeadlineError) return { error: 'inline inspection deadline exceeded' };
+      throw e;
+    }
+
+    // Second opinion from the bounded board scanner (NFKC, split phrases, encodings).
+    // Only its injection verdict and budget exhaustion are taken, so this adds no new reversal flags.
+    // The scanner is run under the scanner's own 65,536-char cap and a 2s deadline, in overlapping
+    // windows, so no single regex is ever handed more than one capped view (TW r2-N1 / Auditor H1).
+    // Share one 2 s wall-clock budget across the inline patterns and the second opinion, so the
+    // whole inlineInspect call is bounded regardless of how many sub-scans it runs (TW r3-N1).
+    const second = boardSecondOpinion(content, inlineDeadline);
+    if (second.tier === 'injection' || second.budgetExhausted) {
+      findings.push({ category: 'power_words', description: `Board scanner: ${second.rules.join(',')}`, severity: 'high' });
     }
 
     // Classify tier
@@ -435,6 +587,13 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
       return { masked_content: masked };
     }
 
+    // An overrun must always block: if the wall-clock deadline passed anywhere in this call
+    // (normalisation, inspection, the second opinion, or sanitising), fail closed rather than hand
+    // back a sanitised or clean verdict after the bound (Auditor r4-L2).
+    if (tier !== 'injection' && Date.now() > inlineDeadline) {
+      return { error: 'inline inspection deadline exceeded' };
+    }
+
     if (tool === 'run_pipeline') {
       if (tier === 'injection') {
         return { tier, findings, action: 'blocked' };
@@ -445,6 +604,19 @@ export class SCPClient extends EventEmitter<SCPClientEvents> {
           sanitized = sanitized.replace(pattern, '[REDACTED]');
         }
         sanitized = sanitized.replace(new RegExp(hiddenUnicode.source, 'g'), '');
+        // Sanitising a large input can itself cross the wall-clock bound. An overrun must ALWAYS
+        // block, so fail closed here rather than re-inspecting and returning a sanitised verdict past
+        // the deadline (Auditor r5-L1 / TW r5-L2).
+        if (Date.now() > inlineDeadline) {
+          return { error: 'inline inspection deadline exceeded' };
+        }
+        // Re-inspect after sanitize (stripping hidden characters can join a phrase, G3), under the
+        // SAME deadline: if the re-inspection overruns it returns {error}, which tierOf reads as
+        // injection, so a timeout here is a block, never "not injection".
+        const again = this.inlineInspect('inspect', { content: sanitized }, inlineDeadline);
+        if (tierOf(again) === 'injection') {
+          return { tier: 'injection', findings: [...findings, ...(again.findings ?? [])], action: 'blocked' };
+        }
         return {
           tier,
           findings,

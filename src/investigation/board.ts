@@ -240,6 +240,33 @@ const refKey = (principal: PrincipalRef): string => `${principal.kind}:${princip
 const sameRef = (a: PrincipalRef | undefined, b: PrincipalRef): boolean => !!a && a.kind === b.kind && a.id === b.id;
 const worst = (...taints: (NodeTaint | undefined)[]): NodeTaint => (taints.every((t) => t === 'trusted') ? 'trusted' : 'tainted');
 
+// ---------------------------------------------------------------------------
+// View provenance brand (Auditor r3-L5; bound to board and mission in Round 7)
+// ---------------------------------------------------------------------------
+// `renderBoardPrompt` renders operator-origin nodes as trusted context, so it only renders a view
+// that came out of THIS board's read(). Membership is tracked here, in a module-private WeakMap
+// keyed on object identity, and the brand records which board minted it and for which mission. The
+// minting function below is not exported, so no other module can brand a view; the only export is
+// the read-only check. A view minted by another board (even one with the same mission id), or one
+// whose mission differs, is not accepted (Auditor r6 NIT2 / TW r6 N-1). The WeakRef lets a branded
+// view and its board be collected independently.
+const VIEW_BRANDS = new WeakMap<object, { board: WeakRef<object>; missionId: string }>();
+
+function brandView<T extends BoardView>(board: InvestigationBoard, view: T): T {
+  VIEW_BRANDS.set(view, { board: new WeakRef(board), missionId: board.missionId });
+  return view;
+}
+
+/** 'ok' only for the exact view object `board.read()` returned, for this board and its mission. */
+export function viewBrandStatus(view: unknown, board: InvestigationBoard): 'ok' | 'foreign' | 'unbranded' {
+  if (typeof view !== 'object' || view === null) return 'unbranded';
+  const brand = VIEW_BRANDS.get(view);
+  if (!brand) return 'unbranded';
+  const sameBoard = brand.board.deref() === board;
+  const sameMission = brand.missionId === board.missionId && (view as { missionId?: unknown }).missionId === board.missionId;
+  return sameBoard && sameMission ? 'ok' : 'foreign';
+}
+
 export class InvestigationBoard {
   readonly missionId: string;
   #graph: InvestigationGraph;
@@ -297,6 +324,12 @@ export class InvestigationBoard {
     }
     this.#content = gate;
     this.#ungated = isUnsafeNoContentGate(gate);
+    if (this.#ungated) {
+      // Loud, unconditional warning at construction: this board has NO content gate, so board
+      // text is not scanned for prompt injection or exfiltration. Only tests ever opt into this
+      // (UNSAFE_NO_CONTENT_GATE); server, CLI and swarm always pass a real ScpBoardGate (Auditor r3-L5).
+      console.warn('[t3mp3st] SECURITY: investigation board constructed with UNSAFE_NO_CONTENT_GATE - board content is NOT scanned for injection or exfiltration. Tests only; never run this in production.');
+    }
     const timeout = options.contentGateTimeoutMs ?? DEFAULT_CONTENT_GATE_TIMEOUT_MS;
     if (!Number.isFinite(timeout) || timeout <= 0 || timeout > MAX_TIMER_MS) throw new BoardError('bad_input', `contentGateTimeoutMs must be a positive number up to ${MAX_TIMER_MS}`);
     this.#gateTimeoutMs = timeout;
@@ -736,7 +769,7 @@ export class InvestigationBoard {
     const view = this.#budgeted(this.#snapshot());
     const cacheKey = this.#verdictCacheKey(by, view);
     const cached = cacheKey ? this.#verdictCache.get(cacheKey) : undefined;
-    if (cached) return deepFreeze({ ...structuredClone(cached), generatedAt: view.generatedAt });
+    if (cached) return brandView(this, deepFreeze({ ...structuredClone(cached), generatedAt: view.generatedAt }));
     // The gate gets its own copy; its verdict is checked against `view`.
     const offered = structuredClone(view);
     const verdict = await this.#gated(async () => {
@@ -750,7 +783,7 @@ export class InvestigationBoard {
       if (this.#verdictCache.size >= VERDICT_CACHE_SIZE) this.#verdictCache.delete(this.#verdictCache.keys().next().value as string);
       this.#verdictCache.set(cacheKey, verdict.view);
     }
-    return verdict.view;
+    return brandView(this, verdict.view);
   }
 
   /** Exports the graph as `by` may see it. Goes through read(), so the content gate applies. */

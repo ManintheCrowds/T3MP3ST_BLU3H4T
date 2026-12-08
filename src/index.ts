@@ -250,6 +250,7 @@ import { AgentLoop } from './agent/index.js';
 import { OpGeneral } from './general/index.js';
 import { createGovernanceStack, type GovernanceStack } from './governance/index.js';
 import { createDetectionEngine, type DetectionEngine, type CorrelatedAlert } from './detection/index.js';
+import { persistCorrelatedAlert } from './detection/correlated-finding.js';
 
 // Stubs for advanced modules
 import {
@@ -427,34 +428,8 @@ export class TempestCommand extends EventEmitter<CommandEvents> {
 
       // SCP gate on correlated alerts before Evidence Vault persistence
       this.detection.bus.on('alert:correlated', async (correlated: CorrelatedAlert) => {
-        const finding = {
-          id: correlated.id,
-          title: correlated.aiAgentDetected
-            ? `AI Agent Detected: ${correlated.frameworkId ?? 'Unknown'}`
-            : `Correlated Alert: ${correlated.description.slice(0, 80)}`,
-          description: correlated.description,
-          severity: correlated.severity,
-          targetId: correlated.sourceIP ?? 'unknown',
-          operatorId: 'detection-engine',
-          phase: KillChainPhase.RECON,
-          evidence: correlated.alerts.map((alert) => ({
-            type: 'log' as const,
-            content: `${alert.ruleName}: ${alert.matchedContent ?? alert.description}`,
-            timestamp: alert.timestamp,
-          })),
-          discoveredAt: correlated.timestamp,
-        };
-
-        if (this.governance) {
-          const scpResult = await this.governance.scp.runPipeline(
-            JSON.stringify({ title: finding.title, description: finding.description }),
-            'state',
-          );
-          if (scpResult.action === 'blocked') return;
-        }
-
-        const stored = await this.vault.addFinding(finding);
-        if (!stored) return;
+        // Evidence comes from matched attacker traffic: the whole finding is gated, not only the title.
+        await persistCorrelatedAlert(correlated, this.vault, this.governance?.scp);
       });
 
       // Register connector Arsenal tools for WATCHER access

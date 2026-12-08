@@ -17,6 +17,7 @@ import { join } from 'path';
 import { promisify } from 'util';
 import { createHash, randomUUID } from 'crypto';
 import { config } from './config/index.js';
+import { ledgerContentGate } from './governance/ledger-content-gate.js';
 import { LLMBackbone } from './llm/index.js';
 import { TempestCommand } from './index.js';
 import { OpGeneral } from './general/index.js';
@@ -5016,7 +5017,7 @@ app.get('/api/hypotheses', (req: Request, res: Response) => {
   res.json(redactSecrets({ hypotheses }));
 });
 
-app.post('/api/hypotheses', (req: Request, res: Response) => {
+app.post('/api/hypotheses', ledgerContentGate, (req: Request, res: Response) => {
   const body = req.body as Record<string, unknown>;
   if (rejectDuplicateLedgerId(res, hypothesisLedger, body.id, 'Hypothesis', '/api/hypotheses')) return;
   const evidenceForIds = normalizeStringList(body.evidenceForIds).filter(id => evidenceLedger.has(id));
@@ -5045,7 +5046,7 @@ app.post('/api/hypotheses', (req: Request, res: Response) => {
   res.status(201).json(redactSecrets(hypothesis));
 });
 
-app.patch('/api/hypotheses/:id', (req: Request, res: Response) => {
+app.patch('/api/hypotheses/:id', ledgerContentGate, (req: Request, res: Response) => {
   const existing = hypothesisLedger.get(req.params.id);
   if (!existing) {
     res.status(404).json({ error: 'Hypothesis not found' });
@@ -5082,7 +5083,7 @@ app.patch('/api/hypotheses/:id', (req: Request, res: Response) => {
   res.json(redactSecrets(updated));
 });
 
-app.post('/api/hypotheses/:id/promote', (req: Request, res: Response) => {
+app.post('/api/hypotheses/:id/promote', ledgerContentGate, (req: Request, res: Response) => {
   const hypothesis = hypothesisLedger.get(req.params.id);
   if (!hypothesis) {
     res.status(404).json({ error: 'Hypothesis not found' });
@@ -5190,7 +5191,7 @@ app.get('/api/work-orders', (req: Request, res: Response) => {
   res.json({ workOrders: orders });
 });
 
-app.post('/api/work-orders', (req: Request, res: Response) => {
+app.post('/api/work-orders', ledgerContentGate, (req: Request, res: Response) => {
   const body = req.body as Record<string, unknown>;
   const hypothesisId = typeof body.hypothesisId === 'string' ? body.hypothesisId : '';
   const hypothesis = hypothesisLedger.get(hypothesisId);
@@ -5236,11 +5237,11 @@ function handleHypothesisDecompose(req: Request, res: Response): void {
     ].filter(Boolean),
   });
 }
-app.post('/api/hypotheses/:id/decompose', (req: Request, res: Response) => handleHypothesisDecompose(req, res));
+app.post('/api/hypotheses/:id/decompose', ledgerContentGate, (req: Request, res: Response) => handleHypothesisDecompose(req, res));
 // Alias — clearer name for the same hypothesis -> work-order splitter above.
-app.post('/api/hypotheses/:id/work-orders', (req: Request, res: Response) => handleHypothesisDecompose(req, res));
+app.post('/api/hypotheses/:id/work-orders', ledgerContentGate, (req: Request, res: Response) => handleHypothesisDecompose(req, res));
 
-app.patch('/api/work-orders/:id', (req: Request, res: Response) => {
+app.patch('/api/work-orders/:id', ledgerContentGate, (req: Request, res: Response) => {
   const existing = workOrderLedger.get(req.params.id);
   if (!existing) {
     res.status(404).json({ error: 'Work order not found' });
@@ -5267,7 +5268,7 @@ app.patch('/api/work-orders/:id', (req: Request, res: Response) => {
   res.json(updated);
 });
 
-app.post('/api/work-orders/:id/complete', (req: Request, res: Response) => {
+app.post('/api/work-orders/:id/complete', ledgerContentGate, (req: Request, res: Response) => {
   const existing = workOrderLedger.get(req.params.id);
   if (!existing) {
     res.status(404).json({ error: 'Work order not found' });
@@ -5383,7 +5384,7 @@ app.get('/api/evidence', (req: Request, res: Response) => {
   res.json(redactSecrets({ evidence: entries }));
 });
 
-app.post('/api/evidence', (req: Request, res: Response) => {
+app.post('/api/evidence', ledgerContentGate, (req: Request, res: Response) => {
   const body = req.body as Record<string, unknown>;
   if (rejectDuplicateLedgerId(res, evidenceLedger, body.id, 'Evidence', '/api/evidence')) return;
   const evidence: EvidenceEntry = {
@@ -5420,7 +5421,7 @@ app.get('/api/findings', (req: Request, res: Response) => {
   res.json(redactSecrets({ findings }));
 });
 
-app.post('/api/findings', (req: Request, res: Response) => {
+app.post('/api/findings', ledgerContentGate, (req: Request, res: Response) => {
   const body = req.body as Record<string, unknown>;
   if (rejectDuplicateLedgerId(res, findingsLedger, body.id, 'Finding', '/api/findings')) return;
   const now = nowIso();
@@ -5459,7 +5460,7 @@ app.post('/api/findings', (req: Request, res: Response) => {
   res.status(201).json(redactSecrets(finding));
 });
 
-app.patch('/api/findings/:id', (req: Request, res: Response) => {
+app.patch('/api/findings/:id', ledgerContentGate, (req: Request, res: Response) => {
   const existing = findingsLedger.get(req.params.id);
   if (!existing) {
     res.status(404).json({ error: 'Finding not found' });
@@ -5486,7 +5487,7 @@ app.patch('/api/findings/:id', (req: Request, res: Response) => {
   res.json(redactSecrets(updated));
 });
 
-app.post('/api/findings/:id/retest', (req: Request, res: Response) => {
+app.post('/api/findings/:id/retest', ledgerContentGate, (req: Request, res: Response) => {
   const finding = findingsLedger.get(req.params.id);
   if (!finding) {
     res.status(404).json({ error: 'Finding not found' });
@@ -5529,7 +5530,7 @@ app.get('/api/retests', (req: Request, res: Response) => {
   res.json(redactSecrets({ retests }));
 });
 
-app.patch('/api/retests/:id', (req: Request, res: Response) => {
+app.patch('/api/retests/:id', ledgerContentGate, (req: Request, res: Response) => {
   const existing = retestLedger.get(req.params.id);
   if (!existing) {
     res.status(404).json({ error: 'Retest not found' });
@@ -5769,7 +5770,7 @@ app.get('/api/memory/proposals', (req: Request, res: Response) => {
   });
 });
 
-app.post('/api/memory/proposals', (req: Request, res: Response) => {
+app.post('/api/memory/proposals', ledgerContentGate, (req: Request, res: Response) => {
   const body = req.body as Partial<MemoryProposal> & Record<string, unknown>;
   if (typeof body.content !== 'string' || !body.content.trim()) {
     res.status(400).json({ error: 'Memory proposal content required' });
@@ -7534,4 +7535,10 @@ async function startServer() {
   });
 }
 
-startServer().catch(console.error);
+// Only auto-start when run as the process entrypoint (tsx src/server.ts / node dist/server.js).
+// Importing this module (e.g. a runtime coverage test) registers routes without binding a port.
+if ((import.meta as { main?: boolean }).main) {
+  startServer().catch(console.error);
+}
+
+export { app };

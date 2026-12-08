@@ -127,3 +127,15 @@ export const UNSAFE_NO_CONTENT_GATE: BoardContentGate & { readonly unsafe: true 
 export function isUnsafeNoContentGate(gate: unknown): boolean {
   return gate === UNSAFE_NO_CONTENT_GATE;
 }
+
+/**
+ * Closed vocabularies for a BoardView. The gate validates a read view against
+ * them and the prompt renderer refuses anything outside them, so a forged
+ * origin/taint/kind can never reach a prompt label (Auditor L1, mutant R9).
+ */
+export const NODE_KINDS: ReadonlySet<string> = new Set(['goal', 'intent', 'fact', 'finding', 'hint']);
+export const EDGE_KINDS: ReadonlySet<string> = new Set(['spawns', 'yields', 'derived_from', 'proves', 'informs']);
+export const INTENT_STATUS: ReadonlySet<string> = new Set(['open', 'claimed', 'concluded']);
+export const PRINCIPAL_KINDS: ReadonlySet<string> = new Set(['human', 'worker']);
+export const NODE_ORIGINS: ReadonlySet<string> = new Set(['operator_human', 'llm_worker', 'tool', 'system']);
+export const NODE_TAINTS: ReadonlySet<string> = new Set(['trusted', 'tainted']);

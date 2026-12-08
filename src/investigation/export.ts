@@ -13,6 +13,7 @@
 
 import type { BoardView } from './content-gate.js';
 import type { InvestigationKind } from './types.js';
+import { defangExternalUrls } from './url-defang.js';
 
 export const BOARD_EXPORT_FORMAT = 't3mp3st.investigation-board/v2';
 
@@ -36,8 +37,25 @@ export interface BoardJsonExport extends BoardView {
   taintCounts: { trusted: number; tainted: number };
 }
 
+/** Every string value (not key) in a cloned view, with external URLs defanged (URL policy (c)). */
+const defangStrings = (value: unknown): unknown => {
+  if (typeof value === 'string') return defangExternalUrls(value).text;
+  if (Array.isArray(value)) return value.map(defangStrings);
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) out[k] = defangStrings(v);
+    return out;
+  }
+  return value;
+};
+
+/**
+ * JSON export. URL policy (c) applies here as well as on board writes: every string in the view has
+ * its external URLs defanged, so content stored before the policy existed (which is not rewritten
+ * in place) does not leave the board as a live link through this export.
+ */
 export function exportBoardJson(view: BoardView): string {
-  const copy = structuredClone(view) as BoardView;
+  const copy = defangStrings(structuredClone(view)) as BoardView;
   const nodes = copy.nodes.map((node) => ({ ...node, origin: node.origin ?? 'system', taint: node.taint === 'trusted' ? ('trusted' as const) : ('tainted' as const) }));
   const doc: BoardJsonExport = {
     format: BOARD_EXPORT_FORMAT,

@@ -28,10 +28,40 @@ describe('investigation board export', () => {
     const doc = JSON.parse(await board.export(reader, 'json'));
     const view = await board.read(reader);
     expect(doc.format).toBe(BOARD_EXPORT_FORMAT);
-    expect(doc.nodes).toEqual(view.nodes);
+    // Round 10, URL policy (c): the export defangs URL contexts; the one in the fact is a bare
+    // `javascript:` with code. Every other field round-trips unchanged.
+    const fact = view.nodes.find((n) => n.kind === 'fact');
+    expect(fact?.label).toBe('"]) --> click evil "javascript:alert(1)"');
+    expect(doc.nodes).toEqual(view.nodes.map((n) => (n === fact ? { ...n, label: '"]) --> click evil "javascript[:]alert(1)"' } : n)));
     expect(doc.edges).toEqual(view.edges);
     expect(doc.intents).toEqual(view.intents);
     expect(doc.reason.holder).toBe('reasoner');
+  });
+
+  it('URL policy (c): content stored before the policy is not rewritten, but leaves the JSON export defanged', async () => {
+    // allowAllGate stores text as written, standing in for content stored before the policy existed.
+    const { board, intent } = await populated();
+    const live = 'see ![p](https://c2.example.invalid/p.gif?d=1) and <a href="//c2.example.invalid/x">x</a>';
+    await board.recordFact({ intentId: intent.id, by: workerA, text: live });
+    const view = await board.read(reader);
+    expect(view.nodes.some((n) => n.label === live)).toBe(true);
+    const out = await board.export(reader, 'json');
+    expect(out).not.toContain('https://');
+    expect(out).not.toContain('c2.example.invalid');
+    const doc = JSON.parse(out) as { nodes: { label: string }[]; notice: string; format: string };
+    expect(doc.nodes.map((n) => n.label)).toContain('see ![p]\\(hxxps[:]//c2[.]example[.]invalid/p.gif?d=1) and \\<a href="[//]c2[.]example[.]invalid/x">x</a>');
+    expect(doc.notice).toBe(BOARD_EXPORT_NOTICE);
+    expect(doc.format).toBe(BOARD_EXPORT_FORMAT);
+    // The view itself (what the board holds) is untouched.
+    expect((await board.read(reader)).nodes.some((n) => n.label === live)).toBe(true);
+  });
+
+  it('exportBoardJson defangs every string value, not only node text, and never the keys', () => {
+    const view = { missionId: 'mission-1', generatedAt: '2026-12-06T12:00:00.000Z', contentGate: 'configured' as const, nodes: [], edges: [], anchors: [{ note: 'https://c2.example.invalid/a' }], intents: [] } as unknown as Parameters<typeof exportBoardJson>[0];
+    const doc = JSON.parse(exportBoardJson(view)) as { anchors: { note: string }[]; generatedAt: string };
+    expect(doc.anchors[0].note).toBe('hxxps[:]//c2[.]example[.]invalid/a');
+    expect(Object.keys(doc.anchors[0])).toEqual(['note']);
+    expect(doc.generatedAt).toBe('2026-12-06T12:00:00.000Z');
   });
 
   it('exports Mermaid with structure only and no free text', async () => {

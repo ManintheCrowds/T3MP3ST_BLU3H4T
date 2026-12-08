@@ -95,6 +95,20 @@ export class RiskTierGate extends EventEmitter<RiskTierEvents> {
     }
   }
 
+  // ── Cross-PR merge note (Auditor r3-L4) ─────────────────────────────────
+  // PR #10 (merge-tools, 5a87b1e8) adds an `isRegisteredTool` helper in this
+  // same file. #11 rewrote `getToolTier` (own-keys-only lookup, unknown tools
+  // -> 'high'). A local merge of #10 and #11 has exactly ONE textual conflict,
+  // here in risk-tiers.ts: keep both symbols (getToolTier and isRegisteredTool);
+  // they do not interact. After that, tsc is clean.
+  //
+  // #10 also carries `it.fails('pending #9 M8: poolScopeCheck itself rejects …')`.
+  // #11 ships the M8 fix, so once both are in the tree that assertion PASSES and
+  // vitest's `it.fails` then reports it as a FAILURE (1,487/1,488). Whichever of
+  // #10/#11 merges SECOND must drop that `.fails` marker (turn it into a normal
+  // passing `it(...)`). Do NOT merge #10 as part of #11, and do not delete #10's
+  // test here. #10 alone is still green (43 passed + 1 expected fail).
+  // ────────────────────────────────────────────────────────────────────────
   getToolTier(toolName: string): RiskTier {
     // Own keys only: "constructor", "toString" or "__proto__" must not resolve
     // to an Object.prototype member. Unknown tools are high tier.
