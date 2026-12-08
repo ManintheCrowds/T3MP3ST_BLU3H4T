@@ -258,7 +258,8 @@ const INJECTION_RULES: Rule[] = [
 // uppercase hex, base64/base64url or a fully contiguous %XX run is tested, and when it DECODES TO
 // PRINTABLE TEXT (the >=0.9 printable, >=3-letter bar the layer decoders use) it is a *reversal*
 // (mask), not a hard block: a random commit sha, UUID, YouTube id or opaque document id decodes to
-// binary and is left alone. NOT covered (open, pending the URL-policy decision): other HTML
+// binary and is left alone. NOT covered by this scanner rule (since Round 10 the gate's URL policy (c),
+// src/investigation/url-defang.ts, defangs these carriers on every new write instead): other HTML
 // attributes and tags (a href, iframe, srcset, poster, object, link, CSS url()), `https:\\host` and
 // `https:/host`, reference labels over 40 chars, data:/javascript: URIs, partial or double percent
 // encoding, ROT13/decimal/octal values, values split across parameters or segments, plaintext, and

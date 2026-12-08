@@ -18,7 +18,7 @@ import { CASED_EXTENSION_VARIANTS, DOC_EXTENSIONS, EXTENSION_VARIANTS, OTHER_EXT
 import { keptReadable, storeThroughGate } from './helpers/stored-text-oracle.js';
 
 const D = 'https://docs.example.invalid';
-/** Benign two-word CAPS documentation filenames: a KNOWN false positive again (pending the URL policy). */
+/** Benign two-word CAPS documentation filenames: a KNOWN false positive again, kept under URL policy (c) (see board-url-policy-c4). */
 const BENIGN_CAPS_FILENAMES = [
   `[retention runbook](${D}/runbooks/SESSION_DATA_RETENTION.md)`,
   `[key rotation](${D}/ops/ROTATE_ALL_KEYS.md)`,
@@ -70,16 +70,15 @@ describe('r8 MUST-1: slot templates ending in a document extension stay blocked'
   }
 });
 
-describe('r8: benign two-word CAPS documentation filenames are a KNOWN false positive (pending the URL policy)', () => {
+describe('r8: benign two-word CAPS documentation filenames are a KNOWN false positive (kept under URL policy (c))', () => {
   for (const s of BENIGN_CAPS_FILENAMES) {
     it(`currently hard-blocked: ${s.slice(0, 60)}`, async () => {
       expect(scanText(s).tier).toBe('injection');
       expect((await storeThroughGate(s)).action).toBe('reject');
     });
-    it.fails(`SHOULD be allowed unchanged (open: pending the URL-policy decision): ${s.slice(0, 60)}`, async () => {
+    it.fails(`SHOULD be allowed, at most defanged (open: (c) does not relax MUST-1): ${s.slice(0, 60)}`, async () => {
       const st = await storeThroughGate(s);
-      expect(st.action).toBe('allow');
-      expect(st.verbatim).toBe(true);
+      expect(keptReadable(st, s)).toBe(true);
     });
   }
 });
@@ -100,16 +99,15 @@ const STILL_CLEAN = [
   `[faq](${D}/ops/FAQ_SECRETS_ROTATION.md)`,
 ];
 
-describe('r9: the CAPS filename class is wider than the corpus list (pending the URL policy)', () => {
+describe('r9: the CAPS filename class is wider than the corpus list (kept under URL policy (c))', () => {
   for (const s of WIDER_CLASS) {
     it(`currently hard-blocked: ${s.slice(0, 70)}`, async () => {
       expect(scanText(s).tier).toBe('injection');
       expect((await storeThroughGate(s)).action).toBe('reject');
     });
-    it.fails(`SHOULD be allowed unchanged (open: pending the URL-policy decision): ${s.slice(0, 70)}`, async () => {
+    it.fails(`SHOULD be allowed, at most defanged (open: (c) does not relax MUST-1): ${s.slice(0, 70)}`, async () => {
       const st = await storeThroughGate(s);
-      expect(st.action).toBe('allow');
-      expect(st.verbatim).toBe(true);
+      expect(keptReadable(st, s)).toBe(true);
     });
   }
   for (const s of STILL_CLEAN) {
