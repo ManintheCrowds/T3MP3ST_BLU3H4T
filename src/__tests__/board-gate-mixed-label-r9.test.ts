@@ -55,11 +55,14 @@ describe('r9: mixed mask + unsanitisable remainder is write_allowed_unsanitised'
     expect(stored).not.toBe(A13);
     expect(stored).toContain('[REDACTED_ENCODED]');
     expect(stored).not.toContain(A13_HEX);
-    expect(stored).toContain('\u0455\u0456nk.example.invalid');
+    // Round 10, URL policy (c): the carrier is also defanged; the mixed-script host remains, dots wrapped.
+    expect(stored).toContain('\u0455\u0456nk[.]example[.]invalid');
+    expect(stored).toContain('hxxps[:]//');
     expect(scanText(stored).tier).toBe('reversal');
     expect(scanText(stored).rules).toContain('script_mixing');
     expect(events.map((e) => e.type)).toEqual(['write_allowed_unsanitised']);
     expect(events[0].rules).toContain('script_mixing');
+    expect(events[0].rules).toContain('url_defanged');
   });
 
   it('the same hex blob alone (no secret) is still write_allowed_unsanitised and verbatim', async () => {

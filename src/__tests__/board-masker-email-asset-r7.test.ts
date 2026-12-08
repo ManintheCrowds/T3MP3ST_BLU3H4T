@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { maskSecrets } from '../governance/board-scanner.js';
-import { storeThroughGate } from './helpers/stored-text-oracle.js';
+import { keptReadable, storeThroughGate } from './helpers/stored-text-oracle.js';
 
 const ASSETS = [
   '![logo](//cdn.example.invalid/brand/logo@2x.png)',
@@ -23,11 +23,12 @@ const ADDRESSES = [
 
 describe('r7: the email masker does not eat image asset names', () => {
   for (const s of ASSETS) {
-    it(`stored unchanged: ${s.slice(0, 56)}`, async () => {
+    it(`not masked (stored unchanged or only defanged): ${s.slice(0, 56)}`, async () => {
       expect(maskSecrets(s).text).toBe(s);
       const st = await storeThroughGate(s);
-      expect(st.action).toBe('allow');
-      expect(st.verbatim).toBe(true);
+      // Round 10, URL policy (c): a URL is defanged; the asset name itself is never masked.
+      expect(keptReadable(st, s), JSON.stringify(st.text)).toBe(true);
+      expect(st.text).toContain(s.match(/[\w-]+@\dx\.\w+/)?.[0] ?? '@');
     });
   }
   for (const s of ADDRESSES) {

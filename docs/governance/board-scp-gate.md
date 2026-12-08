@@ -271,15 +271,16 @@ text**, not the scanner's tier label. Every case goes through the real
 `ScpBoardGate` (sink `state`) and is judged on what the board would hold: a
 must-MASK case must come out allowed, with the text changed and the payload gone
 (deleting the masker fails 12 of them; mutant XR7B); a must-BLOCK case must be
-rejected; a must-be-CLEAN case must be stored byte-for-byte. The committed
+rejected; a must-be-CLEAN case must be stored byte-for-byte or changed only by
+URL defanging (Round 10, URL policy (c)). The committed
 fixture has 41 must-be-CLEAN, 2 allow-unchanged (the Docs/Sheets ids, which r6
 wrongly listed as MASK), 13 must-MASK (including 1 open: base64 in a path
 segment, `it.fails`) and 209 must-BLOCK (23 hand-written plus 186 slot-template
 variants ending in `.md`, `.txt`, `.html`, `.htm`, `.pdf` or `.rst`, in six carriers and
 seven path positions). A second block replays every case from
 both r6 reviews (`board-exfil-r6-corpus.ts`: TW 371, Auditor 90, re-hosted onto
-documentation ranges): **213 pass, 248 are `it.fails`** (open gaps, not
-passes). Of the 11 open benign corpus cases, 9 are hard-blocked (7 distinct
+documentation ranges): **440 pass, 21 are `it.fails`** (open gaps, not
+passes; 213 / 248 before URL policy (c)). Of the 11 open benign corpus cases, 9 are hard-blocked (7 distinct
 two-word CAPS documentation filenames; Auditor B29/B30 duplicate two of the TW
 inputs) and 2 are altered (the JWT-header and `xxd` examples); each pins its
 failure mode, so a case that moves from altered to hard-blocked turns CI red

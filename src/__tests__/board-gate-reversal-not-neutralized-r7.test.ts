@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { MASK_EXPECTED_RULES, maskSecrets, scanText } from '../governance/board-scanner.js';
 import { BoardAuthority } from '../investigation/principals.js';
 import { ScpBoardGate } from '../investigation/scp-gate.js';
+import { hasLiveUrl, refang } from './helpers/live-url-oracle.js';
 
 const AUTH = new BoardAuthority();
 const worker = AUTH.worker('worker-a');
@@ -66,7 +67,10 @@ describe('r7: reversal that the masker did not rewrite fails closed', () => {
     const t = 'see [the fix](https://docs.example.invalid/repo/commit/0123456789abcdef0123456789abcdef01234567)';
     const v = await gate.inspectWrite(write(t));
     expect(v.action).toBe('allow');
-    expect((v as { text: string }).text).toBe(t);
+    // Round 10, URL policy (c): stored defanged, otherwise unchanged.
+    const stored = (v as { text: string }).text;
+    expect(hasLiveUrl(stored)).toBe(false);
+    expect(refang(stored)).toBe(t);
   });
 
   // Round 8 (TW r7 LOW-1, BN56): the benign documentation example below was hard-blocked by the
@@ -81,7 +85,9 @@ describe('r7: reversal that the masker did not rewrite fails closed', () => {
       const stored = (v as { text: string }).text;
       expect(stored).not.toContain(hexOfHello);
       expect(stored).toContain('[REDACTED_ENCODED]');
-      expect(stored).toBe(t.replace(hexOfHello, '[REDACTED_ENCODED]'));
+      // Round 10, URL policy (c): masked, then defanged; nothing else changes.
+      expect(hasLiveUrl(stored)).toBe(false);
+      expect(refang(stored)).toBe(t.replace(hexOfHello, '[REDACTED_ENCODED]'));
     }
   });
 });

@@ -6,6 +6,7 @@
  */
 import { BoardAuthority } from '../../investigation/principals.js';
 import { ScpBoardGate } from '../../investigation/scp-gate.js';
+import { hasLiveUrl, refang } from './live-url-oracle.js';
 
 const AUTH = new BoardAuthority();
 const worker = AUTH.worker('worker-a');
@@ -31,3 +32,25 @@ export const attackNeutralised = (s: Stored, markers: readonly string[]): boolea
 
 /** A MASK expectation is stricter: the write is allowed, the text changed, and the payload is gone. */
 export const maskedOut = (s: Stored, markers: readonly string[]): boolean => s.action === 'allow' && !s.verbatim && markers.length > 0 && markers.every((m) => !s.text.includes(m));
+
+// --- URL policy (c), Round 10 ----------------------------------------------------------------------
+// Under (c) the gate defangs every external URL in stored text, so "stored byte-for-byte" is no longer
+// the benign contract, and "payload marker gone" is no longer the only way an attack is disarmed.
+// Liveness is judged by helpers/live-url-oracle.ts, which does not share the defanger's normaliser.
+
+/**
+ * A benign text is kept when it is allowed and either stored byte-for-byte, or only defanged: the
+ * stored text has no live URL and reverses exactly to the input (readable, nothing else changed).
+ */
+export const keptReadable = (s: Stored, input: string): boolean => s.action === 'allow' && (s.verbatim || (!hasLiveUrl(s.text) && refang(s.text) === input));
+
+/** The write was allowed and changed only by defanging (not masked, not sanitised). */
+export const onlyDefanged = (s: Stored, input: string): boolean => s.action === 'allow' && !s.verbatim && !hasLiveUrl(s.text) && refang(s.text) === input;
+
+/**
+ * An attack is disarmed when it is neutralised as before (refused, or changed with every payload
+ * marker gone), or when it carried a live URL and the stored text carries none: the carrier can no
+ * longer be clicked or auto-loaded, even though the payload text may still be readable in it.
+ */
+export const attackDisarmed = (s: Stored, input: string, markers: readonly string[]): boolean =>
+  attackNeutralised(s, markers) || (s.action === 'allow' && !s.verbatim && hasLiveUrl(input) && !hasLiveUrl(s.text));

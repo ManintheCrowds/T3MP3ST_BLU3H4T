@@ -18,6 +18,8 @@ const CLIENT = 'src/governance/scp-client.ts';
 const VAULT = 'src/evidence/index.ts';
 const PROMPT = 'src/investigation/prompt.ts';
 const ROUTES = 'src/__tests__/helpers/express-routes.ts';
+const URLD = 'src/investigation/url-defang.ts';
+const EXPORT = 'src/investigation/export.ts';
 
 const m = (id, file, desc, from, to, extra = {}) => ({ id, file, desc, edits: [{ file, from, to }], ...extra });
 
@@ -148,6 +150,21 @@ export const MUTANTS = [
   m('R5', PROMPT, 'a forged origin label is accepted', "if (o !== undefined && (typeof o !== 'string' || !NODE_ORIGINS.has(o))) bad();", ''),
   m('R6', PROMPT, 'node text is not length-capped', "record.text = truncate(defence(node.label), maxItem);", 'record.text = defence(node.label);'),
   m('R7', PROMPT, 'instructions that contain a fence marker are accepted', "if (/<<\\s*(?:END_)?BOARD_DATA/i.test(instructions)) throw new PromptRenderError('instructions_contain_marker');", ''),
+  // --- URL policy (c), Round 10 -------------------------------------------
+  m('XC1A', URLD, 'HTML references are not decoded before URL matching', 'return foldUnicode(percentDecodeOnce(decodeEntities(identity(raw))));', 'return foldUnicode(percentDecodeOnce(identity(raw)));', { named: true }),
+  m('XC1B', URLD, 'the one percent-decode pass is skipped', 'return foldUnicode(percentDecodeOnce(decodeEntities(identity(raw))));', 'return foldUnicode(decodeEntities(identity(raw)));'),
+  m('XC1C', URLD, 'backslash is not folded to slash', "if (out === '\\\\' || ch === '\\\\') out = '/';", ''),
+  m('XC1D', URLD, 'Unicode slash lookalikes are not folded', "'\\u2215': '/', '\\u2044': '/', '\\uff0f': '/', '\\u29f8': '/',", ''),
+  m('XC1E', URLD, 'scheme allowlist becomes a denylist of javascript and data', "  if (PASS_SCHEMES.has(s)) return 'pass';\n  return 'defang';", "  if (PASS_SCHEMES.has(s)) return 'pass';\n  return s === 'javascript' || s === 'data' ? 'defang' : 'pass';", { named: true }),
+  m('XC2A', URLD, 'host dots are not wrapped', "if (t[k] === '.') this.wrap(k);", ''),
+  m('XC2B', URLD, 'a markdown link or image carrier is not escaped', "if (this.destination(open + 1)) this.insertBefore(open, '\\\\');", 'this.destination(open + 1);'),
+  m('XC2C', URLD, 'an HTML tag carrier is not escaped', "if (live) this.insertBefore(base, '\\\\');", ''),
+  m('XC2D', URLD, 'bare protocol-relative URLs are not defanged', '  d.protoRelative();\n', ''),
+  m('XC2E', URLD, 'a bare javascript:/data: token is not defanged', '  d.bareScripts();\n', ''),
+  m('XC3A', GATE, 'new board writes are not defanged', 'if (!mask) return screened;', 'return screened;', { named: true }),
+  m('XC3B', GATE, 'an injection verdict on the defanged text is ignored', "if (again.tier === 'injection') throw new GateRejection('blocked', rules);", '', { named: true }),
+  m('XC3C', GATE, 'an exhausted budget on the defanged text is ignored', "if (again.budgetExhausted) throw new GateRejection('budget_exhausted', rules);", ''),
+  m('XC3D', EXPORT, 'exportBoardJson does not defang', 'const copy = defangStrings(structuredClone(view)) as BoardView;', 'const copy = structuredClone(view) as BoardView;', { named: true }),
 ];
 
 /** The Auditor r1 survivors, by id: the run must report each of these killed, or justify it. */

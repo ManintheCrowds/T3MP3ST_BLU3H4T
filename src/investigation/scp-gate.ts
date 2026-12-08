@@ -37,6 +37,7 @@ import {
   type ScanTier,
 } from '../governance/board-scanner.js';
 import { canonicalizeTarget } from '../governance/scope-match.js';
+import { defangExternalUrls } from './url-defang.js';
 import type { SCPClient } from '../governance/scp-client.js';
 import { EDGE_KINDS, INTENT_STATUS, NODE_KINDS, NODE_ORIGINS, NODE_TAINTS, PRINCIPAL_KINDS } from './content-gate.js';
 import type { BoardContentGate, BoardRead, BoardReadVerdict, BoardView, BoardWrite, BoardWriteVerdict, IntentState } from './content-gate.js';
@@ -132,6 +133,9 @@ export class BoardGateConfigError extends Error {
 
 export const BOARD_GATE_HARD_TIMEOUT_MS = 2_000;
 export const DEFAULT_GATE_MAX_TEXT = 8_192;
+
+/** Rule code added to a write's rules when URL policy (c) defanged at least one external URL in it. */
+export const URL_DEFANGED_RULE = 'url_defanged';
 /** Longest stretch of synchronous scanning before the gate yields to the event loop. */
 const SLICE_MS = 10;
 /** An engine may report at most this many rule codes; the rest are ignored. */
@@ -365,6 +369,22 @@ export class ScpBoardGate implements BoardContentGate {
    * (free text only). Returns the text to store, or throws a GateRejection.
    */
   private async screenString(raw: string, sink: 'state' | 'llm_context', deadline: number, mask: boolean): Promise<{ text: string; neutralized: boolean; unsanitised: boolean; rules: string[] }> {
+    const screened = await this.screenCore(raw, sink, deadline, mask);
+    if (!mask) return screened;
+    // URL policy (c): free text that is about to be stored has every external URL defanged
+    // (url-defang.ts). The verdict above was reached on the undefanged text, so nothing the scanner
+    // blocks today is let through by defanging. The defanged text is scanned once more so the bytes
+    // that are stored have been scanned too; it can only be refused here, never relaxed.
+    const defanged = defangExternalUrls(screened.text);
+    if (defanged.count === 0) return screened;
+    const again = await this.scan(defanged.text, sink, deadline);
+    const rules = [...new Set([...screened.rules, ...again.rules, URL_DEFANGED_RULE])];
+    if (again.budgetExhausted) throw new GateRejection('budget_exhausted', rules);
+    if (again.tier === 'injection') throw new GateRejection('blocked', rules);
+    return { text: defanged.text, neutralized: true, unsanitised: screened.unsanitised, rules };
+  }
+
+  private async screenCore(raw: string, sink: 'state' | 'llm_context', deadline: number, mask: boolean): Promise<{ text: string; neutralized: boolean; unsanitised: boolean; rules: string[] }> {
     if (raw.trim() === '') throw new GateRejection('empty');
     if (raw.length > this.maxText) throw new GateRejection('too_long');
     if (raw.includes('\u0000') || hasLoneSurrogate(raw)) throw new GateRejection('invalid_text');

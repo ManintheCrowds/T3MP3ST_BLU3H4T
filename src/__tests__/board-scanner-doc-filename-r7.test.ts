@@ -15,7 +15,7 @@
 import { describe, expect, it } from 'vitest';
 import { scanText } from '../governance/board-scanner.js';
 import { CASED_EXTENSION_VARIANTS, DOC_EXTENSIONS, EXTENSION_VARIANTS, OTHER_EXTENSION_VARIANTS, SLOT_NAMES } from './helpers/caps-extension-variants.js';
-import { storeThroughGate } from './helpers/stored-text-oracle.js';
+import { keptReadable, storeThroughGate } from './helpers/stored-text-oracle.js';
 
 const D = 'https://docs.example.invalid';
 /** Benign two-word CAPS documentation filenames: a KNOWN false positive again (pending the URL policy). */
@@ -115,8 +115,8 @@ describe('r9: the CAPS filename class is wider than the corpus list (pending the
   for (const s of STILL_CLEAN) {
     it(`single-noun names stay clean: ${s.slice(0, 70)}`, async () => {
       const st = await storeThroughGate(s);
-      expect(st.action).toBe('allow');
-      expect(st.verbatim).toBe(true);
+      // Round 10, URL policy (c): allowed, and changed only by defanging the link.
+      expect(keptReadable(st, s), JSON.stringify(st.text)).toBe(true);
     });
   }
 });
