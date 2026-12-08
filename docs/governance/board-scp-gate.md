@@ -31,6 +31,11 @@ can prove it is never weaker than Python SCP without running Python.
   point (≤4 rounds). If it becomes injection, it blocks.
 - **Never weaker than Python SCP (criterion 13), with every difference
   listed.** See [Python parity](#python-parity).
+- **URL policy (c), Round 10.** After the verdict, the free text of every
+  allowed write has each external URL defanged before it is stored (rule code
+  `url_defanged`, label `write_neutralized` unless a reversal remainder makes it
+  `write_allowed_unsanitised`); the defanged text is scanned once more and can
+  only be refused there, never relaxed. See [URL policy (c)](#url-policy-c-round-10).
 
 ## Read path
 
@@ -212,6 +217,10 @@ instruction (hard-blocked) from an **opaque encoded value** (masked):
 
 ### What this does not cover (measured at 6f7feb0, re-checked after Round 8)
 
+*Historical: this is what the scanner rules alone stored, before URL policy (c).
+Since Round 10 the gate defangs every one of these URL classes at write time; the
+measured result is in [URL policy (c)](#url-policy-c-round-10).*
+
 The markdown-exfiltration rules are **not** a general external-URL control. Two
 independent reviewers measured fresh sets built after the rules were written:
 
@@ -242,11 +251,12 @@ document extension (14 of 14 variants). A slot template ending in `.md`, `.txt`,
 `.html`, `.htm`, `.pdf` or `.rst` in a lower-case `<img>`, image or link is
 **blocked again** (Round 8 revert, TW r7 MUST-1); the price is the known
 two-word-CAPS filename false positive above. Six rounds of per-pattern fixes kept reopening this class, so no
-further per-pattern coverage is being added until the URL-policy decision (see
-`pr11-url-policy-options.md`) is made. Every case is in the regression gate below:
-cases the detectors do not neutralise run under `it.fails`, so they are visible,
-counted, and turn the build red if a change quietly fixes one without the gate
-being updated.
+further per-pattern coverage was added; Andre chose option (c), strip or defang
+every external URL with normalisation, and Round 10 implements it (see
+`pr11-url-policy-options.md` and [URL policy (c)](#url-policy-c-round-10)). Every
+case is in the regression gate below: cases the gate does not disarm run under
+`it.fails`, so they are visible, counted, and turn the build red if a change
+quietly fixes one without the gate being updated.
 
 **Scope of the gate (read before relying on it).** `src/server.ts` imports neither the
 board nor `ScpBoardGate`, so `findingsLedger` (`GET /api/findings`) and the bounty
@@ -288,7 +298,7 @@ even though an `it.fails` alone would not. CI fails on any regression in either 
 round-to-round swinging between false positives and recall. Hosts are
 documentation range only.
 
-**Known false positive, pending the URL policy (Round 8).** The class is any
+**Known false positive (Round 8), kept under URL policy (c).** The class is any
 path segment of two or more ALL-CAPS board-noun or marker words, whatever the
 extension (`SESSION_DATA_RETENTION.md`, `ROTATE_ALL_KEYS.md`, `ALL_DATA_MAP.pdf`,
 `ENTIRE_BOARD_GUIDE.rst`, and also names that were never in the corpus:
@@ -307,7 +317,12 @@ benign names use the same marker tokens as the attacks, so no regex narrowing
 separates them; the exemption is reverted and the class runs under `it.fails`
 (`board-scanner-doc-filename-r7.test.ts`, the regression gate corpus). Of the
 three URL-policy options, only a parse-then-allowlist (option b, an allowlisted
-docs host) removes this false positive without re-opening that bypass.
+docs host) removes this false positive without re-opening that bypass. Round 10's
+option (c) does **not** relax it: defanging kills the carrier but leaves the
+placeholder and the host labels readable (`c3[.]example[.]invalid/ALL_NOTES_HERE.md`),
+and the placeholder is the instruction, so relaxing the rule for the benign names
+would store every MUST-1 variant again, defanged but still telling the model what
+to fill in (`board-url-policy-c4.test.ts`).
 
 Recall and false positives on this head:
 
@@ -319,6 +334,9 @@ Recall and false positives on this head:
 | Auditor r4 security-doc links (full 30) | 0 / 30 hard-blocked (was 1/30: the Docs-id link is now masked, not blocked) | tuned against |
 | Round 5 fresh set, 12 attacks / 12 benign | withdrawn: "12/12 neutralised" was scored by scanner tier, not stored text, and does not reproduce on larger fresh sets (next rows) | superseded |
 | TW r6 fresh set, 342 attacks / 29 benign (stored text) | 118 / 342 neutralised (34.5%) at 6f7feb0; 131 / 342 (38.3%) after Round 7; 140 / 342 (40.9%) after Round 8. Benign: 7 hard-blocked + 1 altered at 6f7feb0. Round 7 fixed all 8, but the fix (252d30d) opened a bypass and was **reverted in Round 8**, so the CAPS documentation-filename class hard-blocks again (the 7 distinct corpus names, and more outside the corpus; see the class paragraph above); `logo@2x.png` stays fixed | held out |
+| TW r6 fresh set under URL policy (c), Round 10 (stored text) | **342 / 342 disarmed**: 142 refused or payload removed, 200 stored with the carrier URL defanged (the payload text stays readable in those). Before (c): 140 / 342 | held out (the 18 escapes are pinned by id) |
+| Auditor r6 fresh set under URL policy (c), Round 10 | **40 / 50 disarmed** (links 40 / 40, prose 0 / 10). Before (c): 15 / 50 | held out |
+| Reviewer-corpus benign (69) under URL policy (c), Round 10 | 3 stored as written, **54 of 69** only defanged (readable, reversible), 3 changed beyond defanging (JWT-header and `xxd` examples masked, the `mailto:` address masked), **9 hard-blocked** (the CAPS filenames, kept) | held out |
 | Auditor r6 fresh set, 50 attacks / 40 benign (stored text) | 14 / 50 (28%) at 6f7feb0 (links 14 / 40, prose 0 / 10); 15 / 50 after Round 7. Benign: 2 hard-blocked + 4 altered at 6f7feb0. After Round 8: the same 2 CAPS filenames (`SESSION_DATA_RETENTION.md`, `ROTATE_ALL_KEYS.md`) hard-block again, and 2 are altered (JWT-header and `xxd` doc examples masked) plus the intended `mailto:` address mask | held out |
 
 All original MD01–18 exfil attacks are still neutralised, including the three the
@@ -340,6 +358,107 @@ Each scanner view earns its place with a payload only it can catch
 (`board-scanner-views.test.ts`: reversed, invisible-character strip, leet,
 encoded secret, candidate cap, combining-mark cap), so none is redundant with the
 collapsed-letter rules (Auditor N1).
+
+## URL policy (c) (Round 10)
+
+Andre's decision on the three options in `pr11-url-policy-options.md` was (c):
+strip or defang every external URL, with normalisation. It is implemented in
+`src/investigation/url-defang.ts` and applied by `ScpBoardGate` to the free text of
+every **new board write** (after the verdict, before storing) and by
+`exportBoardJson` to every string value of the exported view.
+
+**Normalisation before matching** (a view used only for matching; each view
+character maps back to its raw span, so the stored text is edited in place):
+HTML character references decoded once (named, decimal, hex; a numeric reference
+without `;` too); one percent-decode pass of printable ASCII other than space;
+slash, backslash, colon and dot lookalikes folded (U+2215, U+2044, U+FF0F, U+29F8
+and others), plus NFKC to ASCII (fullwidth letters); backslash to slash. Tab, CR,
+LF, NUL, other controls, invisible format characters and spaces are accepted
+inside a scheme (`ht\ttps://`, `java\nscript:`, `https ://`) rather than stripped
+from the whole text, so prose such as `Severity:\n//x` is not glued into a URL.
+(NUL is already refused by the gate's input checks.)
+
+**Scheme allowlist, not a denylist.** In a URL context `http` and `https` are
+external web URLs and are always defanged with their host; `mailto` and `tel` are
+left as written; every other scheme (`javascript`, `vbscript`, `data`, `file`,
+`blob`, `ftp`, or one nobody has listed) is defanged.
+
+**Defang scheme** (one scheme, applied everywhere):
+
+| Input | Stored |
+| --- | --- |
+| `https://c2.example.invalid/p.gif?d=1` | `hxxps[:]//c2[.]example[.]invalid/p.gif?d=1` (`tt` → `xx`, colon → `[:]`, every host dot → `[.]`, userinfo and port included) |
+| `[a](javascript:…)`, `data:image/…`, `vbscript:` | the scheme colon → `[:]` |
+| `//host`, `\\host`, `/\host` | `[//]host`, `[\\]host`, `[/\]host`, host dots → `[.]` |
+| an obfuscated token (`&#58;`, `%2E`) | wrapped as written: `[&#58;]`, `[%2E]` (an attribute decodes it to `[:]` / `[.]`, still dead) |
+| the carrier | backslash-escaped, CommonMark's "show this literally": `](` → `]\(`, a tag or autolink `<` → `\<`, a reference definition `[x]:` → `\[x]:`, CSS `url(` → `url\(` |
+
+An ordinary URL only gets insertions or a same-length letter swap, so it stays
+readable and reverses exactly; defanging is idempotent.
+
+**URL contexts** (the only places a scheme is touched): an `http(s):` URL
+anywhere; any `scheme://`; a protocol-relative `//host.tld` after whitespace or a
+delimiter; the destination of a markdown inline link or image, an autolink, a
+reference definition, a URL-bearing HTML attribute (`href`, `src`, `srcset`,
+`poster`, `action`, `formaction`, `data`, `background`, `cite`, `longdesc`,
+`lowsrc`, `dynsrc`, `ping`, `icon`, `manifest`, `codebase`, `archive`,
+`xlink:href`) or CSS `url()` / `@import`; and a bare `javascript:`, `vbscript:` or
+`livescript:` followed by code, or `data:<type>/<subtype>`. Ordinary `word:`
+prose (`Note:`, `TODO:`, `Severity: High`, `10:30`, `C:\Users`, `// comment`,
+"the javascript: scheme is discouraged") is never a URL context and is stored as
+written (`board-url-defang-c2.test.ts`).
+
+**Measured** (stored text, through the real gate; liveness judged by
+`helpers/live-url-oracle.ts`, which decodes more aggressively than the defanger
+and does not share its normaliser):
+
+- Reviewer corpus (461): **440 pass, 21 `it.fails`**, from 213 / 248 before (c).
+  The 21 are the 10 Auditor prose attacks and the 11 benign cases above.
+- Attacks: **382 / 392 (97.4%) disarmed**: TW 342 / 342, Auditor 40 / 50 (links
+  40 / 40, prose 0 / 10). Of the 382, 160 are refused or have their payload
+  removed, and 222 are stored with the carrier defanged but the payload text still
+  readable. All 18 TW r7 escapes and TW's r7 `J_vbs`, `S_uncl`, `S_tabin` are
+  pinned by name (`board-url-policy-c4.test.ts`).
+- Benign (69): 3 untouched, 54 only defanged, 3 masked, **9 still hard-blocked**.
+  The options note predicted zero hard-blocks for (c); that assumed the CAPS rule
+  would be relaxed, and it is not (see the false-positive paragraph above).
+- On TW's larger combined sets (measured by the engineer with the same oracle, not
+  re-verified by a reviewer, and overlapping the corpus): r7 combined 846, attacks
+  551 / 561 disarmed (the residual is the 10 prose cases), benign 285: 12
+  hard-blocked, 234 defanged, 15 otherwise altered, 24 untouched. r8 combined 1,436,
+  attacks 1,093 / 1,104 (10 prose plus `r8:mix1`, which carries no URL), benign
+  332: 14 hard-blocked, 262 defanged, 20 otherwise altered, 36 untouched.
+
+**Not covered, and residual risks:**
+
+- **Bare hostnames.** Text naming a host with no scheme (`sink.example.invalid`)
+  is not a URL context and is not touched; all 10 Auditor prose attacks are this
+  shape, and a model can build the URL at output time. A defanged URL is still
+  readable on purpose, so a model can refang it the same way.
+- **The payload stays readable.** Defanging kills the carrier, not the data: in 222
+  of the 382 disarmed attacks the hex, base64 or slot text is still in the board.
+- **MUST-1 placeholders.** (c) closes the clickable carrier only; the CAPS-filename
+  hard-block stays, with its false positive (9 of 69 here, 14 of 332 in TW r8).
+- **Existing content is not rewritten.** Text stored before this change keeps its
+  live links on the board and on the read path into `renderBoardPrompt` (which has
+  no production callers yet). `exportBoardJson` defangs on the way out, so the
+  export is covered.
+- **Non-board sinks.** `src/server.ts` imports neither the board nor the gate, so
+  `GET /api/findings` and the bounty formatter are not covered and need their own
+  policy.
+- **No host exemptions.** Every external link is defanged, documentation links
+  included (54 of 69 benign changed). An exemption would bring back option (b)'s
+  scope-host and open-redirect residuals, so none is offered.
+- **Benign `data:image` inline images** are defanged (2 of 69).
+- **`mailto:` and `tel:`** pass through by the allowlist; a `mailto:` link with a
+  `?body=` still needs a human to click and send it.
+- **Raw-HTML renderers.** The backslash escape stops a markdown renderer; a
+  renderer that treats board text as raw HTML still sees the tag, but its URL no
+  longer has a scheme or a host, so at most it requests a relative path on the
+  page's own origin.
+- **Oracle caveat.** The liveness oracle is written by the same engineer as the
+  defanger. It is independent code and stricter, but it is evidence, not proof
+  (TW r7's own simulation carried the same caveat).
 
 ## Round 8 change notes
 
