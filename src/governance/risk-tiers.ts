@@ -96,7 +96,13 @@ export class RiskTierGate extends EventEmitter<RiskTierEvents> {
   }
 
   getToolTier(toolName: string): RiskTier {
-    return TOOL_RISK_MAP[toolName] ?? 'high';
+    // own keys only: 'constructor', 'toString' or '__proto__' must not read Object.prototype (unknown = high)
+    return typeof toolName === 'string' && Object.hasOwn(TOOL_RISK_MAP, toolName) ? TOOL_RISK_MAP[toolName] : 'high';
+  }
+
+  /** true when the tool is a registered, governed tool (an own key of the risk map) */
+  isRegisteredTool(toolName: string): boolean {
+    return typeof toolName === 'string' && Object.hasOwn(TOOL_RISK_MAP, toolName);
   }
 
   addToScope(target: string): void {

@@ -1,0 +1,9 @@
+# Placeholder credential shapes (not real secrets) in the scrub-coverage test as first committed in
+# 6f23df7; the file now assembles them from fragments at run time. Fingerprints are commit:file:rule:line.
+6f23df743682777706cd33503d74115476f0c342:src/__tests__/tw-scrub.test.ts:generic-api-key:21
+6f23df743682777706cd33503d74115476f0c342:src/__tests__/tw-scrub.test.ts:aws-access-token:9
+6f23df743682777706cd33503d74115476f0c342:src/__tests__/tw-scrub.test.ts:aws-access-token:10
+6f23df743682777706cd33503d74115476f0c342:src/__tests__/tw-scrub.test.ts:private-key:12
+# One placeholder Google-key-shaped sample in commit 49b4243, which I only saw with the local scan after
+# committing (history is not rewritten). The file now builds it from fragments. Same shape of entry as above.
+49b4243f86f06edb7400f311380f7def6b1040f1:src/__tests__/tw-scrub.test.ts:generic-api-key:33

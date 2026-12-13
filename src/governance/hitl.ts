@@ -75,6 +75,10 @@ export class HITLGateManager extends EventEmitter<HITLEvents> {
   /**
    * Request approval before executing a High-risk tool.
    * Returns a Promise that resolves when the human responds.
+   *
+   * `opts.signal`: when the caller stops waiting (for example its own admit timeout), aborting it marks the
+   * request 'timeout' and removes it from the pending list, so a late approve() can no longer act on it.
+   * `opts.timeoutMs`: a per-request timeout; the shorter of it and the configured requestTimeoutMs applies.
    */
   async requestApproval(
     operatorId: string,
@@ -82,10 +86,12 @@ export class HITLGateManager extends EventEmitter<HITLEvents> {
     tool: string,
     action: string,
     riskTier: RiskTier,
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<boolean> {
     if (this.config.autoApproveLow && riskTier === 'low') {
       return true;
     }
+    if (opts.signal?.aborted) return false;
 
     const request = this.createRequest('approval_needed', operatorId, operatorArchetype, {
       tool,
@@ -95,7 +101,17 @@ export class HITLGateManager extends EventEmitter<HITLEvents> {
 
     this.emit('governance:approval_needed', { request });
 
-    return this.waitForResolution(request);
+    return this.waitForResolution(request, opts);
+  }
+
+  /** Expire one pending request (status 'timeout'); a no-op once it is resolved. */
+  private expire(request: HITLRequest): void {
+    if (request.status !== 'pending' || !this.pendingRequests.has(request.id)) return;
+    request.status = 'timeout';
+    request.resolvedAt = Date.now();
+    this.pendingRequests.delete(request.id);
+    this.resolvedRequests.push(request);
+    this.emit('governance:timeout', { request });
   }
 
   /**
@@ -138,6 +154,11 @@ export class HITLGateManager extends EventEmitter<HITLEvents> {
 
   /**
    * Human approves a pending request.
+   *
+   * OWNED EXCEPTION (Threat_Watch #10 r1 S3): this method is not authenticated. `approver` is a label, not
+   * proof of identity, and any code holding this manager can approve. The trust boundary is therefore who
+   * holds the manager: only the operator/UI layer may hold it. Automated callers (the worker pool's
+   * createGovernedAdmit) receive only `requestApproval` and never this method.
    */
   approve(requestId: string, approver: string = 'human'): void {
     const request = this.pendingRequests.get(requestId);
@@ -206,27 +227,30 @@ export class HITLGateManager extends EventEmitter<HITLEvents> {
     return request;
   }
 
-  private waitForResolution(request: HITLRequest): Promise<boolean> {
+  private waitForResolution(request: HITLRequest, opts: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<boolean> {
+    const limits = [this.config.requestTimeoutMs, opts.timeoutMs ?? 0].filter((t) => Number.isFinite(t) && t > 0);
+    const timeoutMs = limits.length ? Math.min(...limits) : 0;
     return new Promise((resolve) => {
+      let done = false;
+      const settle = (v: boolean): void => { if (!done) { done = true; opts.signal?.removeEventListener('abort', onAbort); resolve(v); } };
+      const onAbort = (): void => { this.expire(request); settle(false); };
+      opts.signal?.addEventListener('abort', onAbort, { once: true });
       const checkResolved = () => {
+        if (done) return;
         if (request.status === 'approved') {
-          resolve(true);
+          settle(true);
           return;
         }
         if (request.status === 'denied' || request.status === 'timeout') {
-          resolve(false);
+          settle(false);
           return;
         }
         // Check timeout
-        if (this.config.requestTimeoutMs > 0) {
+        if (timeoutMs > 0) {
           const elapsed = Date.now() - request.createdAt;
-          if (elapsed > this.config.requestTimeoutMs) {
-            request.status = 'timeout';
-            request.resolvedAt = Date.now();
-            this.pendingRequests.delete(request.id);
-            this.resolvedRequests.push(request);
-            this.emit('governance:timeout', { request });
-            resolve(false);
+          if (elapsed > timeoutMs) {
+            this.expire(request);
+            settle(false);
             return;
           }
         }
