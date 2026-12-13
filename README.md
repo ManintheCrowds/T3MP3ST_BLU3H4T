@@ -196,6 +196,7 @@ export OPENROUTER_API_KEY=...     # or ANTHROPIC_API_KEY
 | [mission-targets-semantics](docs/governance/mission-targets-semantics.md) | `mission.targets` + authorized scope wiring |
 | [DETECTION_ENGINE_DESIGN](docs/DETECTION_ENGINE_DESIGN.md) | Detection subsystem (15 files) and rule taxonomy |
 | [ANTI_AI_REDTEAM_DESIGN](docs/ANTI_AI_REDTEAM_DESIGN.md) | AI attacker detection: 18-technique playbook |
+| [CAIRN_ATTACKER_PROFILE](docs/CAIRN_ATTACKER_PROFILE.md) | Cairn autonomous-attacker profile and WATCHER / ANTI_AI rule ideas |
 | [RESPONSE_DECEPTION_DESIGN](docs/RESPONSE_DECEPTION_DESIGN.md) | RESPONDER / DECEIVER design |
 | [FEATURES](FEATURES.md) | Feature-by-feature status |
 | [WHITEPAPER](WHITEPAPER.md) | Technical architecture reference |
