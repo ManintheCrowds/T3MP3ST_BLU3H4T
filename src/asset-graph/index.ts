@@ -4,7 +4,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { isTargetInAuthorizedScope } from '../governance/scope-match.js';
+import { canonicalizeTarget, isTargetInAuthorizedScope, type CanonicalTarget } from '../governance/scope-match.js';
 import type { AssetKind, AssetNode, AssetObservation } from './types.js';
 
 const PARENT: Record<AssetKind, AssetKind | null> = {
@@ -15,6 +15,28 @@ const PARENT: Record<AssetKind, AssetKind | null> = {
 };
 
 const SCOPED: ReadonlySet<AssetKind> = new Set(['host', 'service', 'endpoint']);
+
+/**
+ * The one stored spelling of a scoped asset name. The scope check and the
+ * stored name come from the same parse, so a name that passes the check is
+ * stored exactly as it was checked: case, a trailing dot, a soft hyphen, an
+ * ideographic full stop, a default-less port or a URL wrapper no longer
+ * make a second node for the same host.
+ *   host:     the host alone (IPv6 without brackets)
+ *   service:  host, plus the port when one was given
+ *   endpoint: the full canonical form (path included)
+ */
+function storedName(kind: AssetKind, parsed: CanonicalTarget): string {
+  if (parsed.kind === 'cidr' || parsed.kind === 'url') {
+    return kind === 'host' && parsed.kind === 'url' ? parsed.host : parsed.canonical;
+  }
+  if (kind === 'host') return parsed.host;
+  if (kind === 'service') {
+    const host = parsed.kind === 'ip' && parsed.version === 6 ? `[${parsed.host}]` : parsed.host;
+    return parsed.port ? `${host}:${parsed.port}` : host;
+  }
+  return parsed.canonical;
+}
 
 export class AssetGraph {
   private readonly nodes = new Map<string, AssetNode>();
@@ -32,12 +54,16 @@ export class AssetGraph {
   }
 
   submit(observation: AssetObservation): AssetNode {
-    const name = observation.name.trim().toLowerCase();
+    let name = observation.name.trim().toLowerCase();
     if (!name) {
       throw new Error('asset name is empty');
     }
-    if (SCOPED.has(observation.kind) && !isTargetInAuthorizedScope(name, this.scope)) {
-      throw new Error(`out of scope: ${name}`);
+    if (SCOPED.has(observation.kind)) {
+      // Fixed messages: the refused name is hostile input and is not echoed.
+      const parsed = canonicalizeTarget(observation.name.trim());
+      if (!parsed) throw new Error('asset name is not a valid target');
+      if (!isTargetInAuthorizedScope(parsed.canonical, this.scope)) throw new Error('out of scope');
+      name = storedName(observation.kind, parsed);
     }
     const expectedParent = PARENT[observation.kind];
     let parentId: string | undefined;
