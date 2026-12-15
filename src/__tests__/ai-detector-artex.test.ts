@@ -6,6 +6,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { AIAgentDetector, DEFAULT_FRAMEWORK_PROFILES } from '../detection/ai-detector.js';
+import { ARTEX_LIMITS } from '../detection/artex-signals.js';
 import type { AIDetectionSignal, DetectionAlert, NormalizedEvent } from '../detection/types.js';
 
 // Fixed base with a sub-second component, so S4 can tell ms-resolution logs
@@ -478,5 +479,41 @@ describe('bounded per-source cost', () => {
     const later = Array.from({ length: 7 }, (_, k) => ev(ip, T0 + 5000 + 1000 * k, { path: '/other' + k, statusCode: 200 }));
     const r = run([...reencodedRetries(ip), ...later]);
     expect(r.signals.filter((s) => s.type === 'block_retry_reencoded')).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Bounded state (Threat Watch LOW-1)
+// ---------------------------------------------------------------------------
+
+describe('bounded per-source and per-target state', () => {
+  it('20,000 distinct sources keep every map at or under the cap', () => {
+    const d = new AIAgentDetector();
+    for (let i = 0; i < 20000; i++) {
+      d.analyzeEvent(ev('192.0.2.' + (i % 250) + '-' + i, T0 + i, { userAgent: 'artex-enrich/1.0', data: { host: 'site' + i + '.example' } }));
+    }
+    const sizes = d.getArtexStateSizes();
+    for (const [name, n] of Object.entries(sizes)) {
+      expect(n, name).toBeLessThanOrEqual(ARTEX_LIMITS.maxSources);
+    }
+    expect(sizes.targets).toBeLessThanOrEqual(ARTEX_LIMITS.maxTargets);
+  });
+
+  it('one source sending 20,000 distinct Host values keeps targets capped', () => {
+    const d = new AIAgentDetector();
+    for (let i = 0; i < 20000; i++) d.analyzeEvent(ev('192.0.2.95', T0 + i * 10, { data: { host: 'h' + i + '.example' } }));
+    expect(d.getArtexStateSizes().targets).toBeLessThanOrEqual(ARTEX_LIMITS.maxTargets);
+  });
+
+  it('idle sources are swept after twice the history window', () => {
+    const d = new AIAgentDetector();
+    for (let i = 0; i < 100; i++) d.analyzeEvent(ev('198.51.100.' + i, T0, { userAgent: 'norma/0.4' }));
+    expect(d.getArtexStateSizes().sources).toBe(100);
+    const later = T0 + 30 * 60_000;
+    for (let i = 0; i < ARTEX_LIMITS.sweepEvery; i++) d.analyzeEvent(ev('192.0.2.96', later + i * 10));
+    const sizes = d.getArtexStateSizes();
+    expect(sizes.sources).toBe(1);
+    expect(sizes.supportingUA).toBe(0);
+    expect(d.getArtexSupportingSignals('198.51.100.1')).toHaveLength(0);
   });
 });

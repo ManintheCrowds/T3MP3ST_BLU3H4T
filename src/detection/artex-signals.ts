@@ -107,6 +107,14 @@ export const ARTEX_LIMITS = {
   maxBlockResponses: 10,
   /** Recorded signals kept per source. */
   maxRecorded: 500,
+  /** Sources with per-source state; the least recently seen is evicted first. */
+  maxSources: 10_000,
+  /** Targets with S5 state; the least recently seen is evicted first. */
+  maxTargets: 2_000,
+  /** Sources tracked per target for S5. */
+  maxSourcesPerTarget: 256,
+  /** Run the idle-key sweep once per this many observed events. */
+  sweepEvery: 1024,
 } as const;
 
 // =============================================================================
@@ -335,6 +343,7 @@ interface BlockState {
 }
 
 interface TargetState {
+  lastTs: number;
   sources: Map<string, Seen[]>;
   blocks: Map<string, BlockState>;
 }
@@ -349,6 +358,23 @@ function push<T>(map: Map<string, T[]>, key: string, value: T): T[] {
   }
   arr.push(value);
   return arr;
+}
+
+/** Move key to the most-recently-used end of the map. */
+function touch<K, V>(map: Map<K, V>, key: K, value: V): void {
+  map.delete(key);
+  map.set(key, value);
+}
+
+/** Evict least-recently-used keys past max; returns the evicted keys. */
+function evictOver<K, V>(map: Map<K, V>, max: number): K[] {
+  const out: K[] = [];
+  while (map.size > max) {
+    const oldest = map.keys().next().value as K;
+    map.delete(oldest);
+    out.push(oldest);
+  }
+  return out;
 }
 
 /** Keep at most max items; trims in chunks so the cost is amortized O(1). */
@@ -396,7 +422,9 @@ export class ArtexSignalEngine {
   private signins: Map<string, number[]> = new Map();
   private recorded: Map<string, Recorded[]> = new Map();
   private supportingUA: Map<string, Set<string>> = new Map();
+  private supportingSignals: Map<string, AIDetectionSignal[]> = new Map();
   private lastAlertAt: Map<string, number> = new Map();
+  private observed = 0;
 
   /** Record an existing generic signal (bimodal_timing, rate_anomaly, kill_chain_sequence) with the event time. */
   noteGenericSignal(source: string, s: AIDetectionSignal, eventTs: number): void {
@@ -411,7 +439,12 @@ export class ArtexSignalEngine {
     const out: AIDetectionSignal[] = [];
 
     const seen = makeSeen(event);
-    const hist = push(this.bySource, source, seen);
+    // LRU order: the source moves to the most-recently-seen end.
+    const hist = this.bySource.get(source) ?? [];
+    hist.push(seen);
+    touch(this.bySource, source, hist);
+    for (const old of evictOver(this.bySource, ARTEX_LIMITS.maxSources)) this.forgetSource(old);
+    if (++this.observed % ARTEX_LIMITS.sweepEvery === 0) this.sweep(ts);
     this.trimSeen(hist, ts, ARTEX_LIMITS.maxSourceHistory);
     if (seen.signin) capArray(push(this.signins, source, ts), ARTEX_LIMITS.maxSignins);
     const target = targetKey(event);
@@ -424,7 +457,9 @@ export class ArtexSignalEngine {
       set.add(ua.needle);
       this.supportingUA.set(source, set);
       if (fresh) {
-        out.push(signal('supporting_user_agent', ua.confidence, source, 'Supporting only: user agent contains ' + ua.needle + ' (not corroborating)', ts));
+        const sup = signal('supporting_user_agent', ua.confidence, source, 'Supporting only: user agent contains ' + ua.needle + ' (not corroborating)', ts);
+        out.push(sup);
+        push(this.supportingSignals, source, sup);
       }
     }
 
@@ -444,9 +479,55 @@ export class ArtexSignalEngine {
     if (replaced?.blockedSource && replaced.blockedSource !== source) {
       push(this.recorded, replaced.blockedSource, { signal: replaced, group: 'infrastructure' });
     }
+    evictOver(this.recorded, ARTEX_LIMITS.maxSources);
 
     this.trimRecorded(source, ts);
     return { signals: out, alert: this.evaluate(source, ts) };
+  }
+
+  /** Supporting user-agent signals recorded for a source (never corroborating). */
+  getSupportingSignals(source: string): AIDetectionSignal[] {
+    return this.supportingSignals.get(source) ?? [];
+  }
+
+  /** Number of keys held in each per-source and per-target map. */
+  stateSizes(): { sources: number; targets: number; recorded: number; supportingUA: number; lastAlertAt: number; retryPairs: number; signins: number } {
+    return {
+      sources: this.bySource.size,
+      targets: this.byTarget.size,
+      recorded: this.recorded.size,
+      supportingUA: Math.max(this.supportingUA.size, this.supportingSignals.size),
+      lastAlertAt: this.lastAlertAt.size,
+      retryPairs: this.retryPairs.size,
+      signins: this.signins.size,
+    };
+  }
+
+  private forgetSource(source: string): void {
+    this.bySource.delete(source);
+    this.retryPairs.delete(source);
+    this.signins.delete(source);
+    this.recorded.delete(source);
+    this.supportingUA.delete(source);
+    this.supportingSignals.delete(source);
+    this.lastAlertAt.delete(source);
+  }
+
+  /** Drop sources and targets idle for longer than twice the history window. */
+  private sweep(now: number): void {
+    const cutoff = now - ARTEX_WINDOWS.historyMs * 2;
+    for (const [source, hist] of this.bySource) {
+      const last = hist.length > 0 ? hist[hist.length - 1].ts : -Infinity;
+      if (last >= cutoff) continue;
+      this.forgetSource(source);
+    }
+    for (const [target, state] of this.byTarget) {
+      if (state.lastTs < cutoff) this.byTarget.delete(target);
+    }
+    // Recorded signals can be keyed by a blocked source that was evicted.
+    for (const [source, rec] of this.recorded) {
+      if (!this.bySource.has(source) && rec.every((r) => r.signal.timestamp < cutoff)) this.recorded.delete(source);
+    }
   }
 
   getSupportingUserAgents(source: string): string[] {
@@ -596,12 +677,15 @@ export class ArtexSignalEngine {
   // ---------------------------------------------------------------------------
 
   private noteTarget(target: string, source: string, seen: Seen): void {
-    let state = this.byTarget.get(target);
-    if (!state) {
-      state = { sources: new Map(), blocks: new Map() };
-      this.byTarget.set(target, state);
-    }
-    this.trimSeen(push(state.sources, source, seen), seen.ts, ARTEX_LIMITS.maxTargetSourceHistory);
+    const state = this.byTarget.get(target) ?? { lastTs: seen.ts, sources: new Map<string, Seen[]>(), blocks: new Map<string, BlockState>() };
+    state.lastTs = Math.max(state.lastTs, seen.ts);
+    touch(this.byTarget, target, state);
+    evictOver(this.byTarget, ARTEX_LIMITS.maxTargets);
+    const list = state.sources.get(source) ?? [];
+    list.push(seen);
+    touch(state.sources, source, list);
+    evictOver(state.sources, ARTEX_LIMITS.maxSourcesPerTarget);
+    this.trimSeen(list, seen.ts, ARTEX_LIMITS.maxTargetSourceHistory);
     if (seen.explicitBlock || seen.block) {
       const b = state.blocks.get(source) ?? { responses: [] };
       if (seen.explicitBlock) b.explicitAt = Math.max(b.explicitAt ?? 0, seen.ts);

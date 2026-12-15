@@ -115,8 +115,6 @@ export class AIAgentDetector extends EventEmitter<AIDetectorEvents> {
   private confirmedAgents: Set<string> = new Set();
   /** ARTEX-profile behavioral signals (kept apart from the generic gate) */
   private artex = new ArtexSignalEngine();
-  /** Supporting ARTEX user agents recorded per source (never corroborating) */
-  private artexSupporting: Map<string, AIDetectionSignal[]> = new Map();
   /** Sources that raised an ARTEX-profile alert on behavioral evidence */
   private artexAlerted: Set<string> = new Set();
 
@@ -190,14 +188,7 @@ export class AIAgentDetector extends EventEmitter<AIDetectorEvents> {
 
   private evaluateArtex(source: string, event: NormalizedEvent): DetectionAlert | null {
     const result = this.artex.observe(source, event);
-    for (const s of result.signals) {
-      if (s.type === 'supporting_user_agent') {
-        const list = this.artexSupporting.get(source) ?? [];
-        list.push(s);
-        this.artexSupporting.set(source, list);
-      }
-      this.emit('ai:signal_detected', s);
-    }
+    for (const s of result.signals) this.emit('ai:signal_detected', s);
     if (!result.alert) return null;
 
     // Sticky confirmation only on behavioral evidence: at least two independent
@@ -224,12 +215,17 @@ export class AIAgentDetector extends EventEmitter<AIDetectorEvents> {
 
   /** Supporting ARTEX user-agent observations for a source (never corroborating). */
   getArtexSupportingSignals(source: string): AIDetectionSignal[] {
-    return this.artexSupporting.get(source) ?? [];
+    return this.artex.getSupportingSignals(source);
   }
 
   /** Behavioral signals recorded for the ARTEX profile, stamped with event time. */
   getArtexSignals(source: string): AIDetectionSignal[] {
     return this.artex.getRecordedSignals(source);
+  }
+
+  /** Key counts of the ARTEX engine's per-source and per-target state (bounded). */
+  getArtexStateSizes(): ReturnType<ArtexSignalEngine['stateSizes']> {
+    return this.artex.stateSizes();
   }
 
   hasArtexAlert(source: string): boolean {
