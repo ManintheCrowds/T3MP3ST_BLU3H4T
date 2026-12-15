@@ -6,7 +6,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { AIAgentDetector, DEFAULT_FRAMEWORK_PROFILES } from '../detection/ai-detector.js';
-import { ARTEX_LIMITS, ArtexSignalEngine } from '../detection/artex-signals.js';
+import { ARTEX_LIMITS, ARTEX_SIGNAL_TYPES, ArtexSignalEngine } from '../detection/artex-signals.js';
 import type { AISignalType } from '../detection/types.js';
 import type { AIDetectionSignal, DetectionAlert, NormalizedEvent } from '../detection/types.js';
 
@@ -751,5 +751,36 @@ describe('ARTEX rule needs one of S2-S5', () => {
     expect(r.detector.getArtexSignals(ip).some((s) => s.detail.startsWith('ARTEX timing variant'))).toBe(true);
     expect(r.detector.getArtexSignals(ip).some((s) => s.type === 'kill_chain_sequence')).toBe(true);
     expect(artexAlerts(r.alerts)).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// ARTEX signal types stay out of the generic gate (Auditor L3)
+// ---------------------------------------------------------------------------
+
+describe('ARTEX behavioral signals never enter the generic gate', () => {
+  it('S2, S3, S4 and S5 signals are not in pendingSignals and raise no generic alert', () => {
+    const d = new AIAgentDetector();
+    const pending: AIDetectionSignal[] = [];
+    const capture = (r: Run) => {
+      for (const ip of ['192.0.2.130', '192.0.2.131', '192.0.2.132', '198.51.100.5', '198.51.100.9']) pending.push(...r.detector.getPendingSignals(ip));
+    };
+    const s2 = run(reencodedRetries('192.0.2.130'), d);
+    const s3 = run([
+      scriptEvent('192.0.2.131', T0, '# Step 1: a\nid 2>/dev/null || true\n# Step 2: b\nuname -a 2>/dev/null || true'),
+    ], d);
+    const s4 = run(oneSecondSignins('192.0.2.132', T0 + 1000), d);
+    const blocked = oneSecondSignins('198.51.100.5').map((e) => ({ ...e, statusCode: 403 }));
+    const s5 = run([
+      ...blocked,
+      ev('198.51.100.5', T0 + 15000, { sourceType: 'firewall', path: '/wp-login.php', data: { host: 'target.example', action: 'block' } }),
+      ...oneSecondSignins('198.51.100.9', T0 + 15000 + 180000).slice(0, 5),
+    ], d);
+    const emitted = new Set([...s2.signals, ...s3.signals, ...s4.signals, ...s5.signals].map((s) => s.type));
+    for (const type of ['block_retry_reencoded', 'llm_shell_style', 'signin_cadence_1s', 'blocked_source_replaced'] as const) expect(emitted.has(type), type).toBe(true);
+    capture(s5);
+    expect(pending.filter((s) => ARTEX_SIGNAL_TYPES.has(s.type))).toEqual([]);
+    const genericAlerts = [...s2.alerts, ...s3.alerts, ...s4.alerts, ...s5.alerts].filter((a) => a.ruleId === 'ai-agent-detector');
+    expect(genericAlerts).toHaveLength(0);
   });
 });
