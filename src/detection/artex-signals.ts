@@ -79,6 +79,36 @@ export const ARTEX_WINDOWS = {
   historyMs: 10 * 60_000,
 } as const;
 
+/**
+ * Bounds on per-event work and per-source state. Log volume is attacker
+ * controlled, so every check scans a fixed-size slice of history and long
+ * fields are capped before they are parsed.
+ */
+export const ARTEX_LIMITS = {
+  /** Longest request target (path plus query) kept for comparison. */
+  maxTargetChars: 4096,
+  /** Longest prefix of a raw record scanned for a request line or query. */
+  maxRawScanChars: 16_384,
+  /** Longest body prefix scanned for an account name. */
+  maxBodyScanChars: 16_384,
+  /** Longest command/script text read for S3. */
+  maxCommandChars: 65_536,
+  /** Events kept per source. */
+  maxSourceHistory: 500,
+  /** Most recent per-source events a single check scans. */
+  maxScan: 200,
+  /** Sign-in timestamps kept per source for S4. */
+  maxSignins: 60,
+  /** Events kept per source per target for S5. */
+  maxTargetSourceHistory: 100,
+  /** Blocked sources tracked per target for S5. */
+  maxBlockedPerTarget: 32,
+  /** Block-response timestamps kept per blocked source for S5. */
+  maxBlockResponses: 10,
+  /** Recorded signals kept per source. */
+  maxRecorded: 500,
+} as const;
+
 // =============================================================================
 // SUPPORTING USER AGENTS (U1-U3)
 // =============================================================================
@@ -123,28 +153,31 @@ export function targetKey(event: NormalizedEvent): string | undefined {
   );
 }
 
-/** Raw request target (path plus query) as logged. */
+/** Raw request target (path plus query) as logged, capped at ARTEX_LIMITS.maxTargetChars. */
 export function requestTarget(event: NormalizedEvent): string {
   const d = event.data ?? {};
   const query = str(d['query']) ?? str(d['queryString']);
-  let target = event.path ?? '';
+  // Only a bounded prefix of the raw record is scanned, so a huge raw line
+  // cannot make each event expensive.
+  const raw = (event.raw ?? '').slice(0, ARTEX_LIMITS.maxRawScanChars);
+  let target = (event.path ?? '').slice(0, ARTEX_LIMITS.maxTargetChars);
   if (!target) {
-    const m = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\S+)\s+HTTP\//im.exec(event.raw ?? '');
-    if (m) target = m[1];
+    const m = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\S+)\s+HTTP\//im.exec(raw);
+    if (m) target = m[1].slice(0, ARTEX_LIMITS.maxTargetChars);
   }
   if (query && !target.includes('?')) target = target + '?' + query.replace(/^\?/, '');
-  if (target && !target.includes('?') && event.raw) {
+  if (target && !target.includes('?') && raw) {
     // ELK keeps url.query as a separate field inside the raw record.
-    const q = /"query"\s*:\s*"([^"]*)"/.exec(event.raw);
+    const q = /"query"\s*:\s*"([^"]*)"/.exec(raw);
     if (q && q[1]) target = target + '?' + q[1];
   }
-  if (target && !target.includes('?')) {
+  if (target && !target.includes('?') && raw) {
     // ELK maps url.path without the query; recover it from the raw record when present.
     const esc = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const m = new RegExp(esc + '\\?[^\\s"\']*').exec(event.raw ?? '');
+    const m = new RegExp(esc + '\\?[^\\s"\']*').exec(raw);
     if (m) target = m[0];
   }
-  return target;
+  return target.slice(0, ARTEX_LIMITS.maxTargetChars);
 }
 
 function safeDecode(s: string): string {
@@ -222,17 +255,21 @@ export function isSigninRequest(event: NormalizedEvent): boolean {
   return SIGNIN_PATH.test(requestTarget(event));
 }
 
-export function endpointFamily(event: NormalizedEvent): string {
-  const t = canonicalTarget(requestTarget(event)).split('?')[0];
+function familyOf(canonical: string): string {
+  const t = canonical.split('?')[0];
   if (SIGNIN_PATH.test(t)) return 'signin:' + t;
   return t;
+}
+
+export function endpointFamily(event: NormalizedEvent): string {
+  return familyOf(canonicalTarget(requestTarget(event)));
 }
 
 export function accountOf(event: NormalizedEvent): string | undefined {
   const d = event.data ?? {};
   const direct = str(d['username']) ?? str(d['user']) ?? str(d['account']);
   if (direct) return direct.toLowerCase();
-  const body = event.body ?? '';
+  const body = (event.body ?? '').slice(0, ARTEX_LIMITS.maxBodyScanChars);
   const m = /(?:^|[&\s"])(?:log|username|user|email)=([^&\s"]+)/i.exec(body);
   return m ? safeDecode(m[1]).toLowerCase() : undefined;
 }
@@ -243,7 +280,7 @@ export function commandText(event: NormalizedEvent): string | undefined {
   const parts = [d['command'], d['commandLine'], d['cmdline'], d['script'], d['scriptContent'], d['fileContent']]
     .filter((v): v is string => typeof v === 'string' && v.length > 0);
   if (parts.length === 0) return undefined;
-  return parts.join('\n');
+  return parts.join('\n').slice(0, ARTEX_LIMITS.maxCommandChars);
 }
 
 // =============================================================================
@@ -265,14 +302,41 @@ export interface ArtexAlertDecision {
   description: string;
 }
 
+/** One observed event plus the fields the checks need, derived once. */
 interface Seen {
   event: NormalizedEvent;
   ts: number;
+  src: string;
+  /** Raw request target (capped). */
+  target: string;
+  /** Canonical (decoded, lowercased) request target. */
+  canonical: string;
+  /** Canonical resource key: path plus sorted non-harmless parameters. */
+  resource: string;
+  family: string;
+  account?: string;
+  method: string;
+  route: string;
+  block: boolean;
+  explicitBlock: boolean;
+  signin: boolean;
+  /** S2: this blocked request already has a re-encoded retry. */
+  paired: boolean;
 }
 
 interface Recorded {
   signal: AIDetectionSignal;
   group: IndependenceGroup;
+}
+
+interface BlockState {
+  explicitAt?: number;
+  responses: number[];
+}
+
+interface TargetState {
+  sources: Map<string, Seen[]>;
+  blocks: Map<string, BlockState>;
 }
 
 type ReplacedSignal = AIDetectionSignal & { blockedSource?: string };
@@ -287,13 +351,49 @@ function push<T>(map: Map<string, T[]>, key: string, value: T): T[] {
   return arr;
 }
 
+/** Keep at most max items; trims in chunks so the cost is amortized O(1). */
+function capArray<T>(arr: T[], max: number): void {
+  if (arr.length > max) arr.splice(0, arr.length - Math.floor(max / 2));
+}
+
+/** The last max items of arr (no copy of the whole array). */
+function tail<T>(arr: T[], max: number): T[] {
+  return arr.length > max ? arr.slice(arr.length - max) : arr;
+}
+
 function signal(type: AISignalType, confidence: number, source: string, detail: string, ts: number): AIDetectionSignal {
   return { type, confidence, sourceIP: source, detail, timestamp: ts };
 }
 
+function makeSeen(event: NormalizedEvent): Seen {
+  const target = requestTarget(event);
+  const canonical = canonicalTarget(target);
+  const split = splitTarget(canonical);
+  return {
+    event,
+    ts: event.timestamp,
+    src: event.sourceIP ?? event.source,
+    target,
+    canonical,
+    resource: split.path + '?' + split.params.join('&'),
+    family: familyOf(canonical),
+    account: accountOf(event),
+    method: (event.method ?? 'GET').toUpperCase(),
+    route: headerRoute(event),
+    block: isBlockResponse(event),
+    explicitBlock: isExplicitBlock(event),
+    signin: SIGNIN_PATH.test(target),
+    paired: false,
+  };
+}
+
 export class ArtexSignalEngine {
   private bySource: Map<string, Seen[]> = new Map();
-  private byTarget: Map<string, Seen[]> = new Map();
+  private byTarget: Map<string, TargetState> = new Map();
+  /** S2: timestamps of blocked requests that got a re-encoded retry. */
+  private retryPairs: Map<string, number[]> = new Map();
+  /** S4: sign-in timestamps per source. */
+  private signins: Map<string, number[]> = new Map();
   private recorded: Map<string, Recorded[]> = new Map();
   private supportingUA: Map<string, Set<string>> = new Map();
   private lastAlertAt: Map<string, number> = new Map();
@@ -310,10 +410,12 @@ export class ArtexSignalEngine {
     const ts = event.timestamp;
     const out: AIDetectionSignal[] = [];
 
-    const hist = push(this.bySource, source, { event, ts });
-    this.trimSeen(hist, ts);
+    const seen = makeSeen(event);
+    const hist = push(this.bySource, source, seen);
+    this.trimSeen(hist, ts, ARTEX_LIMITS.maxSourceHistory);
+    if (seen.signin) capArray(push(this.signins, source, ts), ARTEX_LIMITS.maxSignins);
     const target = targetKey(event);
-    if (target) this.trimSeen(push(this.byTarget, target, { event, ts }), ts);
+    if (target) this.noteTarget(target, source, seen);
 
     const ua = matchSupportingUserAgent(event.userAgent);
     if (ua) {
@@ -327,9 +429,9 @@ export class ArtexSignalEngine {
     }
 
     const burst = this.checkBurstPauses(source, ts);
-    const retry = this.checkBlockRetry(source, ts);
+    const retry = this.checkBlockRetry(source, seen);
     const shell = this.checkShellStyle(source, event, ts);
-    const cadence = this.checkSigninCadence(source, ts);
+    const cadence = seen.signin ? this.checkSigninCadence(source, ts) : null;
     const replaced: ReplacedSignal | null = target ? this.checkSourceReplaced(source, target, ts) : null;
 
     for (const c of [burst, retry, shell, cadence, replaced]) {
@@ -360,7 +462,7 @@ export class ArtexSignalEngine {
   // ---------------------------------------------------------------------------
 
   private checkBurstPauses(source: string, now: number): AIDetectionSignal | null {
-    const times = (this.bySource.get(source) ?? [])
+    const times = tail(this.bySource.get(source) ?? [], ARTEX_LIMITS.maxScan)
       .map((s) => s.ts)
       .filter((t) => t >= now - ARTEX_WINDOWS.corroborationMs && t <= now)
       .sort((a, b) => a - b);
@@ -411,29 +513,32 @@ export class ArtexSignalEngine {
   // S2: block followed by the same request re-encoded or re-sent another way
   // ---------------------------------------------------------------------------
 
-  private checkBlockRetry(source: string, now: number): AIDetectionSignal | null {
-    const hist = (this.bySource.get(source) ?? []).filter((s) => s.ts >= now - ARTEX_WINDOWS.corroborationMs && s.ts <= now);
-    let pairs = 0;
-    for (let i = 0; i < hist.length; i++) {
-      const blocked = hist[i];
-      if (!isBlockResponse(blocked.event)) continue;
-      const a = requestTarget(blocked.event);
-      if (!a) continue;
-      for (let j = i + 1; j < hist.length; j++) {
-        const retry = hist[j];
-        if (retry.ts - blocked.ts > ARTEX_WINDOWS.blockRetryMs) break;
-        const b = requestTarget(retry.event);
-        if (!b) continue;
-        if (!sameDecodedResource(a, b)) continue;
-        const rawDiffers = a !== b;
-        const methodDiffers = (blocked.event.method ?? 'GET').toUpperCase() !== (retry.event.method ?? 'GET').toUpperCase();
-        const routeDiffers = headerRoute(blocked.event) !== headerRoute(retry.event);
+  private checkBlockRetry(source: string, cur: Seen): AIDetectionSignal | null {
+    // Incremental: pair the new event with earlier blocked requests in the last
+    // 10 s (bounded scan), then count paired blocks inside the 120 s window.
+    // The signal is emitted only when this event forms a new pair.
+    const hist = this.bySource.get(source) ?? [];
+    const now = cur.ts;
+    let newPair = false;
+    if (cur.target) {
+      const lowest = Math.max(0, hist.length - 1 - ARTEX_LIMITS.maxScan);
+      for (let i = hist.length - 2; i >= lowest; i--) {
+        const blocked = hist[i];
+        if (blocked.ts < now - ARTEX_WINDOWS.blockRetryMs) break;
+        if (blocked.paired || !blocked.block || !blocked.target || blocked.ts > now) continue;
+        if (blocked.resource !== cur.resource) continue;
+        const rawDiffers = blocked.target !== cur.target;
+        const methodDiffers = blocked.method !== cur.method;
+        const routeDiffers = blocked.route !== cur.route;
         if (rawDiffers || methodDiffers || routeDiffers) {
-          pairs++;
-          break;
+          blocked.paired = true;
+          newPair = true;
+          capArray(push(this.retryPairs, source, blocked.ts), ARTEX_LIMITS.maxScan);
         }
       }
     }
+    if (!newPair) return null;
+    const pairs = (this.retryPairs.get(source) ?? []).filter((t) => t >= now - ARTEX_WINDOWS.corroborationMs && t <= now).length;
     if (pairs < 2) return null;
     return signal('block_retry_reencoded', ARTEX_WEIGHTS.block_retry_reencoded, source, 'Blocked request retried re-encoded or by another route: ' + pairs + ' pairs in 120 s', now);
   }
@@ -467,13 +572,11 @@ export class ArtexSignalEngine {
   // ---------------------------------------------------------------------------
 
   private checkSigninCadence(source: string, now: number): AIDetectionSignal | null {
-    const signins = (this.bySource.get(source) ?? [])
-      .filter((s) => s.ts <= now && isSigninRequest(s.event))
-      .slice(-60);
+    const signins = (this.signins.get(source) ?? []).filter((t) => t <= now).slice(-ARTEX_LIMITS.maxSignins);
     if (signins.length < 10) return null;
 
     for (let start = 0; start + 10 <= signins.length; start++) {
-      const times = signins.slice(start).map((s) => s.ts);
+      const times = signins.slice(start);
       // Whole-second log resolution cannot show exact 1 s spacing (spec 8).
       if (times.every((t) => t % 1000 === 0)) continue;
       const gaps: number[] = [];
@@ -492,43 +595,67 @@ export class ArtexSignalEngine {
   // S5: blocked source replaced within minutes (keyed by target)
   // ---------------------------------------------------------------------------
 
-  private checkSourceReplaced(source: string, target: string, now: number): ReplacedSignal | null {
-    const all = (this.byTarget.get(target) ?? []).filter((s) => s.ts <= now && s.ts >= now - ARTEX_WINDOWS.historyMs);
-    const srcOf = (s: Seen): string => s.event.sourceIP ?? s.event.source;
-
-    const blockedAt = new Map<string, number>();
-    const blockCounts = new Map<string, number>();
-    for (const s of all) {
-      const src = srcOf(s);
-      if (isExplicitBlock(s.event)) {
-        blockedAt.set(src, Math.max(blockedAt.get(src) ?? 0, s.ts));
-      } else if (isBlockResponse(s.event)) {
-        const n = (blockCounts.get(src) ?? 0) + 1;
-        blockCounts.set(src, n);
-        if (n >= 2) blockedAt.set(src, Math.max(blockedAt.get(src) ?? 0, s.ts));
+  private noteTarget(target: string, source: string, seen: Seen): void {
+    let state = this.byTarget.get(target);
+    if (!state) {
+      state = { sources: new Map(), blocks: new Map() };
+      this.byTarget.set(target, state);
+    }
+    this.trimSeen(push(state.sources, source, seen), seen.ts, ARTEX_LIMITS.maxTargetSourceHistory);
+    if (seen.explicitBlock || seen.block) {
+      const b = state.blocks.get(source) ?? { responses: [] };
+      if (seen.explicitBlock) b.explicitAt = Math.max(b.explicitAt ?? 0, seen.ts);
+      else {
+        b.responses.push(seen.ts);
+        if (b.responses.length > ARTEX_LIMITS.maxBlockResponses) b.responses.splice(0, b.responses.length - ARTEX_LIMITS.maxBlockResponses);
+      }
+      // Most recently blocked sources last; drop the oldest past the cap.
+      state.blocks.delete(source);
+      state.blocks.set(source, b);
+      if (state.blocks.size > ARTEX_LIMITS.maxBlockedPerTarget) {
+        const oldest = state.blocks.keys().next().value;
+        if (oldest !== undefined) state.blocks.delete(oldest);
       }
     }
+  }
 
-    for (const [blocked, tBlock] of blockedAt) {
+  /** When a source counts as blocked, as of now: an explicit block, or the latest of 2+ block responses. */
+  private blockedAt(b: BlockState, now: number): number | undefined {
+    const lo = now - ARTEX_WINDOWS.historyMs;
+    let at: number | undefined;
+    if (b.explicitAt !== undefined && b.explicitAt >= lo && b.explicitAt <= now) at = b.explicitAt;
+    const resp = b.responses.filter((t) => t >= lo && t <= now);
+    if (resp.length >= 2) {
+      const latest = Math.max(...resp);
+      at = at === undefined ? latest : Math.max(at, latest);
+    }
+    return at;
+  }
+
+  private checkSourceReplaced(source: string, target: string, now: number): ReplacedSignal | null {
+    const state = this.byTarget.get(target);
+    if (!state || state.blocks.size === 0) return null;
+    const mine = (state.sources.get(source) ?? []).filter((s) => s.ts <= now && s.ts >= now - ARTEX_WINDOWS.historyMs);
+    if (mine.length < 3) return null;
+
+    for (const [blocked, b] of state.blocks) {
       if (blocked === source) continue;
-      if (now - tBlock > ARTEX_WINDOWS.replacementMs || now < tBlock) continue;
-      const before = all.filter((s) => srcOf(s) === blocked && s.ts <= tBlock);
-      const after = all.filter((s) => srcOf(s) === source && s.ts > tBlock);
+      const tBlock = this.blockedAt(b, now);
+      if (tBlock === undefined || now - tBlock > ARTEX_WINDOWS.replacementMs || now < tBlock) continue;
+      const before = (state.sources.get(blocked) ?? []).filter((s) => s.ts <= tBlock && s.ts >= now - ARTEX_WINDOWS.historyMs);
+      const after = mine.filter((s) => s.ts > tBlock);
       if (before.length === 0 || after.length < 3) continue;
 
-      const famBefore = new Set(before.map((s) => endpointFamily(s.event)));
-      const famAfter = after.map((s) => endpointFamily(s.event));
-      const sharedFam = famAfter.filter((f) => famBefore.has(f)).length / famAfter.length;
+      const famBefore = new Set(before.map((s) => s.family));
+      const sharedFam = after.filter((s) => famBefore.has(s.family)).length / after.length;
       if (sharedFam < 0.6) continue;
 
-      const acctBefore = new Set(before.map((s) => accountOf(s.event)).filter((a): a is string => Boolean(a)));
-      const acctAfter = new Set(after.map((s) => accountOf(s.event)).filter((a): a is string => Boolean(a)));
+      const acctBefore = new Set(before.map((s) => s.account).filter((a): a is string => Boolean(a)));
+      const acctOverlap = after.some((s) => s.account !== undefined && acctBefore.has(s.account));
       const uaBefore = new Set(before.map((s) => s.event.userAgent).filter((a): a is string => Boolean(a)));
-      const uaAfter = new Set(after.map((s) => s.event.userAgent).filter((a): a is string => Boolean(a)));
-      const acctOverlap = [...acctAfter].some((a) => acctBefore.has(a));
-      const uaOverlap = [...uaAfter].some((u) => uaBefore.has(u));
-      const payloadBefore = new Set(before.map((s) => canonicalTarget(requestTarget(s.event))));
-      const payloadOverlap = after.some((s) => requestTarget(s.event).includes('?') && payloadBefore.has(canonicalTarget(requestTarget(s.event))));
+      const uaOverlap = after.some((s) => s.event.userAgent !== undefined && uaBefore.has(s.event.userAgent));
+      const payloadBefore = new Set(before.map((s) => s.canonical));
+      const payloadOverlap = after.some((s) => s.target.includes('?') && payloadBefore.has(s.canonical));
       if (!acctOverlap && !uaOverlap && !payloadOverlap) continue;
 
       const sig = signal(
@@ -582,15 +709,17 @@ export class ArtexSignalEngine {
     return { confidence, groups: Array.from(groups.keys()), types, supporting, description };
   }
 
-  private trimSeen(arr: Seen[], now: number): void {
-    while (arr.length > 0 && arr[0].ts < now - ARTEX_WINDOWS.historyMs * 2) arr.shift();
-    if (arr.length > 2000) arr.splice(0, arr.length - 1000);
+  private trimSeen(arr: Seen[], now: number, max: number): void {
+    let drop = 0;
+    while (drop < arr.length && arr[drop].ts < now - ARTEX_WINDOWS.historyMs * 2) drop++;
+    if (drop > 0) arr.splice(0, drop);
+    capArray(arr, max);
   }
 
   private trimRecorded(source: string, now: number): void {
     const rec = this.recorded.get(source);
     if (!rec) return;
     const kept = rec.filter((r) => now - r.signal.timestamp <= ARTEX_WINDOWS.historyMs * 2);
-    this.recorded.set(source, kept.length > 500 ? kept.slice(-250) : kept);
+    this.recorded.set(source, kept.length > ARTEX_LIMITS.maxRecorded ? kept.slice(-Math.floor(ARTEX_LIMITS.maxRecorded / 2)) : kept);
   }
 }

@@ -418,3 +418,65 @@ describe('ARTEX alert rule', () => {
     expect(artexAlerts(r.alerts)).toHaveLength(0);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Bounded per-event cost (Threat Watch MED-4)
+// ---------------------------------------------------------------------------
+
+describe('bounded per-source cost', () => {
+  // Generous bounds: before the fix these shapes took tens of seconds or did
+  // not finish; after it they take well under a second on a laptop.
+  const timed = (events: NormalizedEvent[]): number => {
+    const d = new AIAgentDetector();
+    const t = performance.now();
+    for (const e of events) d.analyzeEvent(e);
+    return performance.now() - t;
+  };
+
+  it('5,000 mixed blocked and allowed events from one source stay fast', () => {
+    const events = Array.from({ length: 5000 }, (_, i) =>
+      ev('192.0.2.90', T0 + 50 * i, { path: i % 3 ? '/files?name=%2e%2e' + i : '/wp-login.php', statusCode: i % 2 ? 403 : 200, body: 'log=user01' }),
+    );
+    expect(timed(events)).toBeLessThan(5000);
+  });
+
+  it('5,000 sign-ins from one source stay fast', () => {
+    const events = Array.from({ length: 5000 }, (_, i) =>
+      ev('192.0.2.91', T0 + 200 * i, { method: 'POST', path: '/wp-login.php', statusCode: 403, body: 'log=user0' + (i % 5) + '&pwd=x' }),
+    );
+    expect(timed(events)).toBeLessThan(5000);
+  });
+
+  it('200 events with 20k-character paths and large raw records stay fast', () => {
+    const events = Array.from({ length: 200 }, (_, i) => {
+      const p = '/x?q=' + 'a'.repeat(20000) + i;
+      return ev('192.0.2.92', T0 + 300 * i, { path: p, statusCode: 403, raw: 'GET ' + p + ' HTTP/1.1 ' + '%'.repeat(30000) });
+    });
+    expect(timed(events)).toBeLessThan(5000);
+  });
+
+  it('5,000 blocked events from 5,000 sources on one target stay fast', () => {
+    const events = Array.from({ length: 5000 }, (_, i) =>
+      ev('203.0.113.' + (i % 250), T0 + 20 * i, { sourceIP: '203.0.113.' + (i % 250) + '-' + Math.floor(i / 250), method: 'POST', path: '/wp-login.php', statusCode: 403, body: 'log=user01' }),
+    );
+    expect(timed(events)).toBeLessThan(5000);
+  });
+
+  it('cost grows roughly linearly with events from one source', () => {
+    const build = (n: number) => Array.from({ length: n }, (_, i) =>
+      ev('192.0.2.93', T0 + 50 * i, { path: '/files?name=%2e%2e' + (i % 40), statusCode: i % 2 ? 403 : 200 }),
+    );
+    timed(build(500)); // warm-up
+    const small = Math.max(timed(build(1000)), 5);
+    const large = timed(build(4000));
+    // 4x the events; a quadratic scan would be ~16x. Allow wide noise.
+    expect(large / small).toBeLessThan(12);
+  });
+
+  it('a block-retry signal is emitted once per new pair, not on every later event', () => {
+    const ip = '192.0.2.94';
+    const later = Array.from({ length: 7 }, (_, k) => ev(ip, T0 + 5000 + 1000 * k, { path: '/other' + k, statusCode: 200 }));
+    const r = run([...reencodedRetries(ip), ...later]);
+    expect(r.signals.filter((s) => s.type === 'block_retry_reencoded')).toHaveLength(1);
+  });
+});
