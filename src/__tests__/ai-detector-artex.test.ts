@@ -204,6 +204,37 @@ describe('S2 block then re-encoded retry', () => {
     expect(types(r.signals).has('block_retry_reencoded')).toBe(true);
   });
 
+  it('F-S2-N retries that change only a cache-buster value do not fire (Threat Watch LOW-3)', () => {
+    const ip = '192.0.2.25';
+    const r = run([
+      ev(ip, T0, { path: '/report?id=7&cb=1001', statusCode: 403 }),
+      ev(ip, T0 + 1000, { path: '/report?id=7&cb=1002', statusCode: 403 }),
+      ev(ip, T0 + 2000, { path: '/report?id=7&cb=1003', statusCode: 403 }),
+      ev(ip, T0 + 3000, { path: '/report?id=7&cb=1004', statusCode: 200 }),
+    ]);
+    expect(types(r.signals).has('block_retry_reencoded')).toBe(false);
+  });
+
+  it('a payload re-encoded inside a harmless-named parameter still fires', () => {
+    const ip = '192.0.2.26';
+    const r = run([
+      ev(ip, T0, { path: '/view?_=../etc/x', statusCode: 403 }),
+      ev(ip, T0 + 1000, { path: '/view?_=%2e%2e%2fetc%2fx', statusCode: 403 }),
+      ev(ip, T0 + 2000, { path: '/view?_=%252e%252e%252fetc%252fx', statusCode: 200 }),
+    ]);
+    expect(types(r.signals).has('block_retry_reencoded')).toBe(true);
+  });
+
+  it('adding or reordering harmless parameters still counts as re-sending another way (spec 3.3)', () => {
+    const ip = '192.0.2.27';
+    const r = run([
+      ev(ip, T0, { path: '/files?name=a', statusCode: 403 }),
+      ev(ip, T0 + 1000, { path: '/files?name=a&cb=1', statusCode: 403 }),
+      ev(ip, T0 + 2000, { path: '/files?cb=1&name=a', statusCode: 200 }),
+    ]);
+    expect(types(r.signals).has('block_retry_reencoded')).toBe(true);
+  });
+
   it('F-S2-N 403 on /admin then normal /login does not fire', () => {
     const r = run([
       ev('192.0.2.21', T0, { path: '/admin', statusCode: 403 }),

@@ -221,6 +221,44 @@ function splitTarget(canonical: string): { path: string; params: string[] } {
   return { path: canonical.slice(0, q), params };
 }
 
+/**
+ * Raw target with the values of harmless parameters blanked (keys, order and
+ * encoding of everything else kept), plus each harmless parameter's raw and
+ * decoded value. Used by S2 so a retry that changes only a cache-buster value
+ * is not counted as a re-encoding.
+ */
+export function harmlessView(target: string): { core: string; harmless: Map<string, { raw: string; canon: string }> } {
+  const q = target.indexOf('?');
+  const harmless = new Map<string, { raw: string; canon: string }>();
+  if (q < 0) return { core: target, harmless };
+  const parts = target.slice(q + 1).split('&').map((part) => {
+    const eq = part.indexOf('=');
+    const rawKey = eq < 0 ? part : part.slice(0, eq);
+    const key = canonicalTarget(rawKey);
+    if (!HARMLESS_PARAMS.has(key)) return part;
+    const raw = eq < 0 ? '' : part.slice(eq + 1);
+    harmless.set(key, { raw, canon: canonicalTarget(raw) });
+    return rawKey + '=';
+  });
+  return { core: target.slice(0, q + 1) + parts.join('&'), harmless };
+}
+
+/** True when the retry's raw form differs in more than a cache-buster value. */
+export function rawFormDiffers(blocked: string, retry: string): boolean {
+  if (blocked === retry) return false;
+  const a = harmlessView(blocked);
+  const b = harmlessView(retry);
+  // Encoding, case or parameter changes outside harmless values, or harmless
+  // parameters added, dropped or reordered.
+  if (a.core !== b.core) return true;
+  // A payload re-encoded inside a harmless-named parameter: same decoded value, different raw form.
+  for (const [key, va] of a.harmless) {
+    const vb = b.harmless.get(key);
+    if (vb && va.canon === vb.canon && va.raw !== vb.raw) return true;
+  }
+  return false;
+}
+
 /** Same decoded resource; harmless cache-buster/tracking params are ignored. */
 export function sameDecodedResource(a: string, b: string): boolean {
   const ca = splitTarget(canonicalTarget(a));
@@ -629,7 +667,7 @@ export class ArtexSignalEngine {
         if (blocked.ts < now - ARTEX_WINDOWS.blockRetryMs) break;
         if (blocked.paired || !blocked.block || !blocked.target || blocked.ts > now) continue;
         if (blocked.resource !== cur.resource) continue;
-        const rawDiffers = blocked.target !== cur.target;
+        const rawDiffers = rawFormDiffers(blocked.target, cur.target);
         const methodDiffers = blocked.method !== cur.method;
         const routeDiffers = blocked.route !== cur.route;
         if (rawDiffers || methodDiffers || routeDiffers) {
