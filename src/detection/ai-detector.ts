@@ -18,6 +18,7 @@ import type {
   NormalizedEvent,
 } from './types.js';
 import type { DetectionBus } from './bus.js';
+import { ArtexSignalEngine } from './artex-signals.js';
 
 // =============================================================================
 // EVENTS
@@ -33,7 +34,7 @@ export interface AIDetectorEvents {
 // KNOWN FRAMEWORK PROFILES
 // =============================================================================
 
-const DEFAULT_FRAMEWORK_PROFILES: AIAgentProfile[] = [
+export const DEFAULT_FRAMEWORK_PROFILES: AIAgentProfile[] = [
   {
     frameworkId: 'tempest',
     name: 'T3MP3ST BLU3H4T',
@@ -71,6 +72,18 @@ const DEFAULT_FRAMEWORK_PROFILES: AIAgentProfile[] = [
     timingProfile: { bimodalModes: [100, 3000], tolerance: 0.6 },
     killChainPattern: ['observe', 'think', 'act'],
   },
+  {
+    frameworkId: 'artex',
+    name: 'ARTEX',
+    signatures: ['artex-enrich/', 'artx_', 'artx-', 'zzartx', '### artx-agent'],
+    // Placeholders for tuning: published reports give no measured modes, and
+    // the timing check does not read this field today.
+    timingProfile: { bimodalModes: [100, 4000], tolerance: 0.6 },
+    killChainPattern: ['recon', 'enumeration', 'exploitation'],
+    // knownUserAgents deliberately omitted: ARTEX-associated user agents are
+    // trivially spoofed, so they are recorded as supporting_user_agent only
+    // and never count toward corroboration.
+  },
 ];
 
 // =============================================================================
@@ -100,6 +113,12 @@ export class AIAgentDetector extends EventEmitter<AIDetectorEvents> {
   private phaseHistory: Map<string, string[]> = new Map();
   /** Sources already confirmed as AI agents */
   private confirmedAgents: Set<string> = new Set();
+  /** ARTEX-profile behavioral signals (kept apart from the generic gate) */
+  private artex = new ArtexSignalEngine();
+  /** Supporting ARTEX user agents recorded per source (never corroborating) */
+  private artexSupporting: Map<string, AIDetectionSignal[]> = new Map();
+  /** Sources that raised an ARTEX-profile alert on behavioral evidence */
+  private artexAlerted: Set<string> = new Set();
 
   private cleanupTimer?: ReturnType<typeof setInterval>;
 
@@ -157,9 +176,64 @@ export class AIAgentDetector extends EventEmitter<AIDetectorEvents> {
     for (const signal of signals) {
       this.addSignal(source, signal);
       this.emit('ai:signal_detected', signal);
+      this.artex.noteGenericSignal(source, signal, event.timestamp);
     }
 
-    return this.evaluateCorroboration(source, event);
+    const genericAlert = this.evaluateCorroboration(source, event);
+    const artexAlert = this.evaluateArtex(source, event);
+    return genericAlert ?? artexAlert;
+  }
+
+  // ---------------------------------------------------------------------------
+  // ARTEX profile (behavioral signals, supporting UAs, independence rule)
+  // ---------------------------------------------------------------------------
+
+  private evaluateArtex(source: string, event: NormalizedEvent): DetectionAlert | null {
+    const result = this.artex.observe(source, event);
+    for (const s of result.signals) {
+      if (s.type === 'supporting_user_agent') {
+        const list = this.artexSupporting.get(source) ?? [];
+        list.push(s);
+        this.artexSupporting.set(source, list);
+      }
+      this.emit('ai:signal_detected', s);
+    }
+    if (!result.alert) return null;
+
+    // Sticky confirmation only on behavioral evidence: at least two independent
+    // groups including an ARTEX-specific signal (S2-S5).
+    this.artexAlerted.add(source);
+    this.confirmedAgents.add(source);
+
+    const alert: DetectionAlert = {
+      id: randomUUID(),
+      ruleId: 'artex-detector-profile',
+      ruleName: 'ARTEX Detector Profile',
+      event,
+      severity: result.alert.confidence > 0.8 ? 'critical' : 'high',
+      confidence: result.alert.confidence,
+      detectorType: 'ai_detector',
+      category: 'ai_agent',
+      description: result.alert.description,
+      timestamp: Date.now(),
+    };
+    this.emit('ai:agent_confirmed', alert);
+    this.bus?.raiseAlert(alert);
+    return alert;
+  }
+
+  /** Supporting ARTEX user-agent observations for a source (never corroborating). */
+  getArtexSupportingSignals(source: string): AIDetectionSignal[] {
+    return this.artexSupporting.get(source) ?? [];
+  }
+
+  /** Behavioral signals recorded for the ARTEX profile, stamped with event time. */
+  getArtexSignals(source: string): AIDetectionSignal[] {
+    return this.artex.getRecordedSignals(source);
+  }
+
+  hasArtexAlert(source: string): boolean {
+    return this.artexAlerted.has(source);
   }
 
   // ---------------------------------------------------------------------------
@@ -378,6 +452,8 @@ export class AIAgentDetector extends EventEmitter<AIDetectorEvents> {
       return null;
     }
 
+    // The generic gate is unchanged: ARTEX-profile signals never enter
+    // pendingSignals, so only the pre-existing signal types are counted here.
     const signalTypes = new Set(recentSignals.map((s) => s.type));
     if (signalTypes.size < this.config.minCorroborationSignals) return null;
 

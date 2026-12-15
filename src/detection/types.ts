@@ -207,7 +207,14 @@ export type AISignalType =
   | 'framework_signature'
   | 'user_agent_match'
   | 'rate_anomaly'
-  | 'sequential_enumeration';
+  | 'sequential_enumeration'
+  // ARTEX profile (Threat Watch spec, Dec 14, 2026). supporting_user_agent is
+  // recorded and shown in alert text but never counts toward corroboration.
+  | 'block_retry_reencoded'
+  | 'llm_shell_style'
+  | 'signin_cadence_1s'
+  | 'blocked_source_replaced'
+  | 'supporting_user_agent';
 
 export interface AIDetectionSignal {
   type: AISignalType;
