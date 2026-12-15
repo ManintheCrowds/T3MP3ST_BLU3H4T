@@ -36,6 +36,30 @@ specifically designed to recognize and counter machine-speed attacks.
 | AutoExploit | Metasploit integration, rapid exploit cycling |
 | XBOW | 104-challenge benchmark suite patterns |
 | Generic LLM agent | ReAct loop timing (pause 1-3s → burst of requests → pause) |
+| ARTEX (`artex` profile) | Dropped-artifact names (`artx_`, `artx-`, `zzartx`, `### artx-agent`), bursts with think-time pauses, blocked requests retried re-encoded, LLM-style shell commands, sign-ins at exact 1 s intervals, blocked sources replaced within minutes |
+
+
+**ARTEX profile notes**
+
+- ARTEX-associated user agents (`artex-enrich/`, `norma/`, and the UA strings
+  named in published reports) are recorded as `supporting_user_agent` only.
+  They are shown in alert text but never count toward corroboration, and the
+  profile deliberately has no `knownUserAgents` entry. A spoofed UA alone, or a
+  UA plus one behavioral signal, never alerts.
+- An ARTEX-profile alert needs at least two behavioral signals from different
+  independence groups (timing, evasion, host-artifact, cadence, infrastructure,
+  attack-stage), and at least one of them must be ARTEX-specific:
+  `block_retry_reencoded`, `llm_shell_style`, `signin_cadence_1s` or
+  `blocked_source_replaced`. The new checks use event timestamps.
+- An alert means ARTEX-like autonomous agent behavior, not proof of ARTEX;
+  the same behaviors are reported for other agent frameworks.
+- Operator-host check (`src/detection/artex-host-check.ts`): a pure classifier
+  over a recorded snapshot. The ARTEX console defaults to port 8787, which is
+  also the default port of Harness Kanban. Port 8787 alone never decides
+  anything. A listener is `KNOWN_SERVICE` (Harness Kanban) only when `/health`
+  returns `service` `harness-kanban` with `status` `ok`, the owning process or
+  container is Harness Kanban, and no ARTEX marker is present. Anything
+  ambiguous is `REVIEW`. Collecting a snapshot is a manual, read-only step.
 
 ---
 
