@@ -51,6 +51,11 @@ specifically designed to recognize and counter machine-speed attacks.
   attack-stage), and at least one of them must be ARTEX-specific:
   `block_retry_reencoded`, `llm_shell_style`, `signin_cadence_1s` or
   `blocked_source_replaced`. The new checks use event timestamps.
+- `blocked_source_replaced` (S5) needs the replacement source to share the
+  blocked source's account set or payload. A shared user-agent string alone
+  never counts, because a mainstream browser UA is shared by unrelated
+  visitors. An alert whose only ARTEX-specific signal is S5 is raised but does
+  not add the source to the sticky `confirmedAgents` set.
 - An alert means ARTEX-like autonomous agent behavior, not proof of ARTEX;
   the same behaviors are reported for other agent frameworks.
 - Operator-host check (`src/detection/artex-host-check.ts`): a pure classifier

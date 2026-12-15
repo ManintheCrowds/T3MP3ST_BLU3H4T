@@ -192,9 +192,10 @@ export class AIAgentDetector extends EventEmitter<AIDetectorEvents> {
     if (!result.alert) return null;
 
     // Sticky confirmation only on behavioral evidence: at least two independent
-    // groups including an ARTEX-specific signal (S2-S5).
+    // groups including an ARTEX-specific signal from S2-S4. S5 alone
+    // (blocked_source_replaced) raises the alert but never confirms.
     this.artexAlerted.add(source);
-    this.confirmedAgents.add(source);
+    if (result.alert.sticky) this.confirmedAgents.add(source);
 
     const alert: DetectionAlert = {
       id: randomUUID(),

@@ -308,6 +308,13 @@ export interface ArtexAlertDecision {
   types: AISignalType[];
   supporting: string[];
   description: string;
+  /**
+   * Whether the alert may set sticky confirmation. False when the only
+   * ARTEX-specific evidence is S5 (blocked_source_replaced): that signal is
+   * cross-source and can be triggered by a third party getting a source
+   * blocked, so on its own it must never pin a source forever.
+   */
+  sticky: boolean;
 }
 
 /** One observed event plus the fields the checks need, derived once. */
@@ -734,19 +741,25 @@ export class ArtexSignalEngine {
       const sharedFam = after.filter((s) => famBefore.has(s.family)).length / after.length;
       if (sharedFam < 0.6) continue;
 
+      // Campaign fingerprint (spec 3.3 S5): the same account set or the same
+      // payload. A shared user-agent string is never enough on its own: a
+      // mainstream browser UA is shared by countless unrelated visitors, so
+      // counting it would let anyone who gets a source blocked frame later
+      // visitors (Auditor M2). A shared UA only adds to the detail text.
       const acctBefore = new Set(before.map((s) => s.account).filter((a): a is string => Boolean(a)));
       const acctOverlap = after.some((s) => s.account !== undefined && acctBefore.has(s.account));
+      const payloadBefore = new Set(before.filter((s) => s.target.includes('?')).map((s) => s.canonical));
+      const payloadOverlap = after.some((s) => s.target.includes('?') && payloadBefore.has(s.canonical));
+      if (!acctOverlap && !payloadOverlap) continue;
       const uaBefore = new Set(before.map((s) => s.event.userAgent).filter((a): a is string => Boolean(a)));
       const uaOverlap = after.some((s) => s.event.userAgent !== undefined && uaBefore.has(s.event.userAgent));
-      const payloadBefore = new Set(before.map((s) => s.canonical));
-      const payloadOverlap = after.some((s) => s.target.includes('?') && payloadBefore.has(s.canonical));
-      if (!acctOverlap && !uaOverlap && !payloadOverlap) continue;
+      const shared = [acctOverlap ? 'account set' : '', payloadOverlap ? 'payload' : '', uaOverlap ? 'user agent' : ''].filter(Boolean);
 
       const sig = signal(
         'blocked_source_replaced',
         ARTEX_WEIGHTS.blocked_source_replaced,
         source,
-        'Campaign on ' + target + ': blocked source ' + blocked + ' replaced by ' + source + ' within ' + Math.round((now - tBlock) / 1000) + ' s (same endpoint family' + (acctOverlap ? ' and account set' : '') + ')',
+        'Campaign on ' + target + ': blocked source ' + blocked + ' replaced by ' + source + ' within ' + Math.round((now - tBlock) / 1000) + ' s (same endpoint family, ' + shared.join(', ') + ')',
         now,
       ) as ReplacedSignal;
       sig.blockedSource = blocked;
@@ -762,7 +775,7 @@ export class ArtexSignalEngine {
   private evaluate(source: string, now: number): ArtexAlertDecision | null {
     const rec = this.recorded.get(source) ?? [];
     const groups = new Map<IndependenceGroup, AISignalType>();
-    let specific = false;
+    const specificTypes = new Set<AISignalType>();
     const confidences: number[] = [];
     for (const r of rec) {
       const age = now - r.signal.timestamp;
@@ -773,9 +786,10 @@ export class ArtexSignalEngine {
         groups.set(r.group, r.signal.type);
         confidences.push(r.signal.confidence);
       }
-      if (ARTEX_SPECIFIC_SIGNALS.has(r.signal.type)) specific = true;
+      if (ARTEX_SPECIFIC_SIGNALS.has(r.signal.type)) specificTypes.add(r.signal.type);
     }
-    if (groups.size < 2 || !specific) return null;
+    if (groups.size < 2 || specificTypes.size === 0) return null;
+    const sticky = [...specificTypes].some((t) => t !== 'blocked_source_replaced');
 
     const last = this.lastAlertAt.get(source);
     if (last !== undefined && now >= last && now - last <= ARTEX_WINDOWS.corroborationMs) return null;
@@ -790,7 +804,7 @@ export class ArtexSignalEngine {
       groups.size + ' independent signal groups: ' + Array.from(groups.keys()).join(', ') + ' (' + types.join(', ') + ')',
       supporting.length > 0 ? 'Supporting UA (not counted): ' + supporting.join(', ') : '',
     ].filter(Boolean).join('. ');
-    return { confidence, groups: Array.from(groups.keys()), types, supporting, description };
+    return { confidence, groups: Array.from(groups.keys()), types, supporting, description, sticky };
   }
 
   private trimSeen(arr: Seen[], now: number, max: number): void {

@@ -298,6 +298,80 @@ describe('S5 blocked source replaced', () => {
     const r = run([...blockedCampaign(), ...b]);
     expect(types(r.signals).has('blocked_source_replaced')).toBe(false);
   });
+
+  // Auditor M2 / Threat Watch MED-1 repro: a blocked crawler and a later
+  // innocent visitor share only a mainstream browser UA and the same pages.
+  const CHROME = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  const PAGES = ['/', '/about', '/services', '/contact'];
+  const ASSETS = ['/static/site.css', '/static/app.js', '/static/logo.png'];
+
+  function blockedCrawler(ip: string, start: number): NormalizedEvent[] {
+    const out: NormalizedEvent[] = [];
+    let t = start;
+    for (const p of PAGES) {
+      out.push(ev(ip, t, { path: p, statusCode: 403, userAgent: CHROME }));
+      t += 400;
+      for (const a of ASSETS) {
+        out.push(ev(ip, t, { path: a, statusCode: 403, userAgent: CHROME }));
+        t += 400;
+      }
+    }
+    return out;
+  }
+
+  function innocentVisitor(ip: string, start: number): NormalizedEvent[] {
+    const out: NormalizedEvent[] = [];
+    let t = start;
+    for (const p of PAGES) {
+      for (const path of [p, ...ASSETS]) {
+        out.push(ev(ip, t, { path, statusCode: 200, userAgent: CHROME }));
+        t += 120;
+      }
+      t += 6000;
+    }
+    return out;
+  }
+
+  it('an innocent visitor sharing only a blocked crawler\'s browser UA gets no S5, no alert and no sticky confirm', () => {
+    const crawler = blockedCrawler('198.51.100.5', T0);
+    const visitor = innocentVisitor('198.51.100.21', T0 + 120_000);
+    const r = run([...crawler, ...visitor]);
+    expect(r.signals.filter((s) => s.type === 'blocked_source_replaced')).toHaveLength(0);
+    expect(r.alerts).toHaveLength(0);
+    expect(r.detector.isConfirmedAgent('198.51.100.21')).toBe(false);
+    const next = run([ev('198.51.100.21', T0 + 200_000, { path: '/blog', statusCode: 200, userAgent: CHROME })], r.detector);
+    expect(next.alerts).toHaveLength(0);
+  });
+
+  it('a shared UA plus a shared payload still counts as the campaign fingerprint', () => {
+    const blocker = [
+      ev('198.51.100.30', T0, { path: '/search?q=%27%20or%201%3D1', statusCode: 403, userAgent: 'curl/8.5.0' }),
+      ev('198.51.100.30', T0 + 1000, { path: '/search?q=%27%20or%201%3D1', statusCode: 403, userAgent: 'curl/8.5.0' }),
+    ];
+    const next = Array.from({ length: 3 }, (_, k) => ev('198.51.100.31', T0 + 90_000 + 2000 * k, { path: "/search?q=' or 1=1", statusCode: 200, userAgent: 'curl/8.5.0' }));
+    const r = run([...blocker, ...next]);
+    expect(types(r.signals).has('blocked_source_replaced')).toBe(true);
+  });
+
+  it('S5 plus burst timing raises an ARTEX alert but never sets sticky confirmation on its own', () => {
+    const start = T0 + 15000 + 60_000;
+    const out: NormalizedEvent[] = [];
+    let t = start;
+    for (let b = 0; b < 4; b++) {
+      for (let i = 0; i < 4; i++) {
+        out.push(ev('198.51.100.40', t, { method: 'POST', path: '/wp-login.php', statusCode: 200, body: 'log=user0' + (i + 1) + '&pwd=x' }));
+        t += 100;
+      }
+      t += 5000;
+    }
+    const r = run([...blockedCampaign(), ...out]);
+    expect(types(r.signals).has('blocked_source_replaced')).toBe(true);
+    expect(artexAlerts(r.alerts).length).toBeGreaterThan(0);
+    expect(r.detector.hasArtexAlert('198.51.100.40')).toBe(true);
+    expect(r.detector.isConfirmedAgent('198.51.100.40')).toBe(false);
+    const later = run([ev('198.51.100.40', t + 300_000, { path: '/', statusCode: 200 })], r.detector);
+    expect(later.alerts.filter((a) => a.description === 'Previously confirmed AI agent')).toHaveLength(0);
+  });
 });
 
 // ---------------------------------------------------------------------------
