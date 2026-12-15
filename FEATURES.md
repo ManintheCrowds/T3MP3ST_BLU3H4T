@@ -978,7 +978,7 @@ Source: `src/operators/defensive.ts`
 
 ## 21. Detection Engine
 
-15-file subsystem for real-time threat detection, alert correlation, and SIEM integration.
+17-file subsystem for real-time threat detection, alert correlation, and SIEM integration.
 
 Source: `src/detection/`
 

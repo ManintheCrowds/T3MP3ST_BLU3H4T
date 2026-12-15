@@ -36,6 +36,59 @@ specifically designed to recognize and counter machine-speed attacks.
 | AutoExploit | Metasploit integration, rapid exploit cycling |
 | XBOW | 104-challenge benchmark suite patterns |
 | Generic LLM agent | ReAct loop timing (pause 1-3s → burst of requests → pause) |
+| ARTEX (`artex` profile) | Dropped-artifact names (`artx_`, `artx-`, `zzartx`, `### artx-agent`), bursts with think-time pauses, blocked requests retried re-encoded, LLM-style shell commands, sign-ins at exact 1 s intervals, blocked sources replaced within minutes |
+
+
+**ARTEX profile notes**
+
+- ARTEX-associated user agents (`artex-enrich/`, `norma/`, and the UA strings
+  named in published reports) are recorded as `supporting_user_agent` only.
+  They are shown in alert text but never count toward corroboration, and the
+  profile deliberately has no `knownUserAgents` entry. A spoofed UA alone, or a
+  UA plus one behavioral signal, never alerts.
+- An ARTEX-profile alert needs at least two behavioral signals from different
+  independence groups (timing, evasion, host-artifact, cadence, infrastructure,
+  attack-stage), and at least one of them must be ARTEX-specific:
+  `block_retry_reencoded`, `llm_shell_style`, `signin_cadence_1s` or
+  `blocked_source_replaced`. The new checks use event timestamps.
+- `blocked_source_replaced` (S5) needs the replacement source to share the
+  blocked source's account set or payload. A shared user-agent string alone
+  never counts, because a mainstream browser UA is shared by unrelated
+  visitors. An alert whose only ARTEX-specific signal is S5 is raised but does
+  not add the source to the sticky `confirmedAgents` set.
+- **Generic alerts change (accepted).** The `artex` profile's
+  `killChainPattern` (`recon`, `enumeration`, `exploitation`) takes part in
+  the existing generic kill-chain check like every other profile. A request
+  sequence that classifies as recon then enumeration, for example `/dns`,
+  `/enum`, `/dns` from one source, now emits a generic
+  `kill_chain_sequence` signal ("Kill chain sequence matches ARTEX") where it
+  emitted none before, and that signal can corroborate a generic AI-agent
+  alert. ARTEX behavioral signal types (`block_retry_reencoded`,
+  `llm_shell_style`, `signin_cadence_1s`, `blocked_source_replaced`,
+  `supporting_user_agent`) still never enter the generic gate. On its own the
+  generic kill-chain signal is attack-stage evidence only and never meets the
+  ARTEX rule, which needs one of S2-S5.
+- `artex-enrich/` stays in the profile's `signatures` (spec 3.2), so the
+  existing generic signature check can emit `framework_signature` ("matches
+  ARTEX") when a raw log line, path, body or data field holds two profile
+  signatures, for example the ARTEX UA plus an `artx_` artifact path, or a
+  crafted string holding two signatures. The UA alone (one signature) never
+  does, and the `userAgent` field is not read by that check. This is the
+  same accepted generic-alert change as the kill-chain pattern;
+  `framework_signature` never counts toward the ARTEX rule.
+- An alert means ARTEX-like autonomous agent behavior, not proof of ARTEX;
+  the same behaviors are reported for other agent frameworks.
+- Operator-host check (`src/detection/artex-host-check.ts`): a pure classifier
+  over a recorded snapshot. The ARTEX console defaults to port 8787, which is
+  also the default port of Harness Kanban. Port 8787 alone never decides
+  anything. A listener is `KNOWN_SERVICE` (Harness Kanban) only when `/health`
+  returns `service` `harness-kanban` with `status` `ok`, the owning process or
+  container is Harness Kanban, and no ARTEX marker is present. Anything
+  ambiguous is `REVIEW`. Collecting a snapshot is a manual, read-only step.
+  Listeners are joined to the process table by pid before classification, so
+  an `artex`-named process on any port is found. A recorded ARTEX `/api/health`,
+  page title or favicon is classified whatever the port, and the result is
+  never `NO_LISTENER` while an `artex`-named process exists.
 
 ---
 
