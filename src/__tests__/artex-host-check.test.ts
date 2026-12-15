@@ -71,6 +71,27 @@ describe('Harness Kanban exclusion on 8787', () => {
   });
 });
 
+describe('Harness Kanban owner match is exact (Auditor L4)', () => {
+  const at = (extra: Record<string, string>) => classifyHostSnapshot({ listeners: [{ address: '127.0.0.1', port: 8787, ...extra, responses: { health: kanbanHealth } }] }).verdict;
+
+  it('a container name that only contains harness-kanban is not the owner', () => {
+    expect(at({ containerName: 'evil-harness-kanban-proxy' })).toBe('REVIEW');
+  });
+
+  it('an image whose last path segment is not exactly harness-kanban is not the owner', () => {
+    expect(at({ image: 'registry.example/harness-kanban-fork:1' })).toBe('REVIEW');
+    expect(at({ image: 'registry.example/harness-kanban/sidecar:1' })).toBe('REVIEW');
+  });
+
+  it('the exact container name or image name is the owner', () => {
+    expect(at({ containerName: 'harness-kanban' })).toBe('KNOWN_SERVICE');
+    expect(at({ containerName: '/harness-kanban' })).toBe('KNOWN_SERVICE');
+    expect(at({ image: 'harness-kanban' })).toBe('KNOWN_SERVICE');
+    expect(at({ image: 'registry.example/team/harness-kanban:1.2' })).toBe('KNOWN_SERVICE');
+    expect(at({ image: 'registry.example/harness-kanban@sha256:' + 'a'.repeat(64) })).toBe('KNOWN_SERVICE');
+  });
+});
+
 describe('ARTEX console indicators', () => {
   it('H-AX-1 console on default port is ARTEX_LIKELY (high)', () => {
     const s: HostSnapshot = {

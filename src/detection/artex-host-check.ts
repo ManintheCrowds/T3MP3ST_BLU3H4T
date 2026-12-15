@@ -93,6 +93,14 @@ const ARTEX_TITLES = [
 
 /** Image identities, reusing the identity-only approach of scanner-guard.ts. */
 const KANBAN_DIR = 'local-proto/services/harness-kanban';
+const KANBAN_NAME = 'harness-kanban';
+
+/** Last path segment of an image reference, without tag or digest, lowercased. */
+function imageName(image: string): string {
+  const noDigest = image.toLowerCase().split('@')[0];
+  const last = noDigest.split('/').pop() ?? '';
+  return last.split(':')[0];
+}
 
 function hasArtexName(...values: Array<string | undefined>): boolean {
   return values.some((v) => typeof v === 'string' && /artex/i.test(v));
@@ -108,8 +116,11 @@ function isKanbanHealth(resp: HttpSnapshot | undefined): boolean {
 }
 
 function isKanbanOwner(l: ListenerSnapshot): boolean {
-  const names = [l.containerName, l.image].filter((v): v is string => typeof v === 'string').map((v) => v.toLowerCase());
-  if (names.some((n) => n === 'harness-kanban' || n.includes('harness-kanban'))) return true;
+  // Exact match only (spec: container name or image harness-kanban). A name
+  // that merely contains harness-kanban, such as a proxy or fork, is not it.
+  const container = l.containerName?.toLowerCase().replace(/^\//, '');
+  if (container === KANBAN_NAME) return true;
+  if (l.image && imageName(l.image) === KANBAN_NAME) return true;
   const cmd = l.commandLine ?? '';
   if (cmd.includes('uvicorn app.main:app')) {
     const places = [l.cwd ?? '', ...(l.mounts ?? [])];
