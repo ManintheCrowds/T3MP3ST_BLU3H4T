@@ -263,6 +263,13 @@ export function isSigninRequest(event: NormalizedEvent): boolean {
   return SIGNIN_PATH.test(requestTarget(event));
 }
 
+/** Static page assets a browser fetches with each page load. */
+const STATIC_ASSET = /\.(?:css|js|mjs|map|png|jpe?g|gif|svg|webp|avif|ico|bmp|woff2?|ttf|otf|eot)$/;
+
+export function isStaticAsset(canonicalPath: string): boolean {
+  return STATIC_ASSET.test(canonicalPath.split('?')[0]);
+}
+
 function familyOf(canonical: string): string {
   const t = canonical.split('?')[0];
   if (SIGNIN_PATH.test(t)) return 'signin:' + t;
@@ -335,6 +342,8 @@ interface Seen {
   block: boolean;
   explicitBlock: boolean;
   signin: boolean;
+  /** Static page asset (stylesheet, script, image, font). */
+  asset: boolean;
   /** S2: this blocked request already has a re-encoded retry. */
   paired: boolean;
 }
@@ -416,6 +425,7 @@ function makeSeen(event: NormalizedEvent): Seen {
     block: isBlockResponse(event),
     explicitBlock: isExplicitBlock(event),
     signin: SIGNIN_PATH.test(target),
+    asset: isStaticAsset(canonical),
     paired: false,
   };
 }
@@ -550,7 +560,11 @@ export class ArtexSignalEngine {
   // ---------------------------------------------------------------------------
 
   private checkBurstPauses(source: string, now: number): AIDetectionSignal | null {
+    // Static assets are left out: a browser loading a page fetches its CSS,
+    // scripts and images in a sub-second burst, then the reader pauses, which
+    // would otherwise look like agent bursts with think-time (Auditor L5).
     const times = tail(this.bySource.get(source) ?? [], ARTEX_LIMITS.maxScan)
+      .filter((s) => !s.asset)
       .map((s) => s.ts)
       .filter((t) => t >= now - ARTEX_WINDOWS.corroborationMs && t <= now)
       .sort((a, b) => a - b);

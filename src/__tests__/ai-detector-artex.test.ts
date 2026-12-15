@@ -138,6 +138,34 @@ describe('S1 bursts with think-time pauses', () => {
     expect(r.detector.getArtexSignals('192.0.2.11').some((s) => s.detail.startsWith('ARTEX timing variant'))).toBe(false);
   });
 
+  it('F-S1-N page-plus-asset browsing (4 pages x 4 requests, 6 s reading pauses) does not fire', () => {
+    const out: NormalizedEvent[] = [];
+    let t = T0;
+    for (let p = 0; p < 6; p++) {
+      for (const path of ['/page' + p, '/static/site.css', '/static/app.js', '/img/hero' + p + '.jpg']) {
+        out.push(ev('192.0.2.13', t, { path, statusCode: 200 }));
+        t += 120;
+      }
+      t += 6000;
+    }
+    const r = run(out);
+    expect(r.detector.getArtexSignals('192.0.2.13').some((s) => s.detail.startsWith('ARTEX timing variant'))).toBe(false);
+  });
+
+  it('F-S1-P still fires when the bursts hit non-asset endpoints with query strings', () => {
+    const out: NormalizedEvent[] = [];
+    let t = T0;
+    for (let b = 0; b < 4; b++) {
+      for (let i = 0; i < 4; i++) {
+        out.push(ev('192.0.2.14', t, { path: '/api/v1/items?id=' + (b * 4 + i) + '&fmt=json' }));
+        t += 150;
+      }
+      t += 5000;
+    }
+    const r = run(out);
+    expect(r.detector.getArtexSignals('192.0.2.14').some((s) => s.detail.startsWith('ARTEX timing variant'))).toBe(true);
+  });
+
   it('F-S1-N fixed 1 s poller does not fire', () => {
     const out = Array.from({ length: 40 }, (_, k) => ev('192.0.2.12', T0 + 1000 * k, { path: '/status' }));
     const r = run(out);
