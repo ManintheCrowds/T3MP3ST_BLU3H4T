@@ -68,6 +68,14 @@ specifically designed to recognize and counter machine-speed attacks.
   `supporting_user_agent`) still never enter the generic gate. On its own the
   generic kill-chain signal is attack-stage evidence only and never meets the
   ARTEX rule, which needs one of S2-S5.
+- `artex-enrich/` stays in the profile's `signatures` (spec 3.2), so the
+  existing generic signature check can emit `framework_signature` ("matches
+  ARTEX") when a raw log line, path, body or data field holds two profile
+  signatures, for example the ARTEX UA plus an `artx_` artifact path, or a
+  crafted string holding two signatures. The UA alone (one signature) never
+  does, and the `userAgent` field is not read by that check. This is the
+  same accepted generic-alert change as the kill-chain pattern;
+  `framework_signature` never counts toward the ARTEX rule.
 - An alert means ARTEX-like autonomous agent behavior, not proof of ARTEX;
   the same behaviors are reported for other agent frameworks.
 - Operator-host check (`src/detection/artex-host-check.ts`): a pure classifier

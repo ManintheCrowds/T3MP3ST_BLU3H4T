@@ -684,3 +684,35 @@ describe('generic kill-chain check includes the ARTEX pattern (accepted change)'
     expect(r.detector.hasArtexAlert(ip)).toBe(false);
   });
 });
+
+// ---------------------------------------------------------------------------
+// artex-enrich/ as a generic framework signature (Auditor L1, kept and documented)
+// ---------------------------------------------------------------------------
+
+describe('artex-enrich/ in the generic signature check', () => {
+  const fw = (r: Run, ip: string) => r.detector.getPendingSignals(ip).filter((s) => s.type === 'framework_signature');
+
+  it('a raw log line with the ARTEX UA plus an artifact path gives a generic framework_signature', () => {
+    const ip = '192.0.2.110';
+    const r = run([ev(ip, T0, { path: '/wp-content/uploads/artx_probe.php', raw: '192.0.2.110 - - "GET /wp-content/uploads/artx_probe.php HTTP/1.1" 404 0 "-" "artex-enrich/1.0"' })]);
+    const s = fw(r, ip);
+    expect(s).toHaveLength(1);
+    expect(s[0].detail).toBe('Framework signatures matched: ARTEX (artex-enrich/, artx_)');
+  });
+
+  it('the ARTEX UA alone, in the userAgent field or in raw, gives no framework_signature', () => {
+    const a = run([ev('192.0.2.111', T0, { userAgent: 'artex-enrich/1.0' })]);
+    expect(fw(a, '192.0.2.111')).toHaveLength(0);
+    const b = run([ev('192.0.2.112', T0, { raw: '"GET / HTTP/1.1" 200 0 "-" "artex-enrich/1.0"' })]);
+    expect(fw(b, '192.0.2.112')).toHaveLength(0);
+  });
+
+  it('a framework_signature never counts toward the ARTEX rule', () => {
+    const ip = '192.0.2.113';
+    const raw = '"GET /files HTTP/1.1" "artex-enrich/1.0 zzartx"';
+    const r = run(reencodedRetries(ip).map((e) => ({ ...e, raw })));
+    expect(types(r.signals).has('block_retry_reencoded')).toBe(true);
+    expect(fw(r, ip).length).toBeGreaterThan(0);
+    expect(artexAlerts(r.alerts)).toHaveLength(0);
+  });
+});
