@@ -6,7 +6,8 @@
 
 import { describe, it, expect } from 'vitest';
 import { AIAgentDetector, DEFAULT_FRAMEWORK_PROFILES } from '../detection/ai-detector.js';
-import { ARTEX_LIMITS } from '../detection/artex-signals.js';
+import { ARTEX_LIMITS, ArtexSignalEngine } from '../detection/artex-signals.js';
+import type { AISignalType } from '../detection/types.js';
 import type { AIDetectionSignal, DetectionAlert, NormalizedEvent } from '../detection/types.js';
 
 // Fixed base with a sub-second component, so S4 can tell ms-resolution logs
@@ -713,6 +714,42 @@ describe('artex-enrich/ in the generic signature check', () => {
     const r = run(reencodedRetries(ip).map((e) => ({ ...e, raw })));
     expect(types(r.signals).has('block_retry_reencoded')).toBe(true);
     expect(fw(r, ip).length).toBeGreaterThan(0);
+    expect(artexAlerts(r.alerts)).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The S2-S5 requirement (Auditor L2)
+// ---------------------------------------------------------------------------
+
+describe('ARTEX rule needs one of S2-S5', () => {
+  const generic = (type: AISignalType, ts: number) => ({ type, confidence: 0.9, sourceIP: '192.0.2.120', detail: 'synthetic ' + type, timestamp: ts });
+
+  it('two generic groups from different independence groups (timing + attack-stage) raise no ARTEX alert', () => {
+    for (const timing of ['bimodal_timing', 'rate_anomaly'] as const) {
+      const engine = new ArtexSignalEngine();
+      engine.noteGenericSignal('192.0.2.120', generic(timing, T0), T0);
+      engine.noteGenericSignal('192.0.2.120', generic('kill_chain_sequence', T0), T0);
+      expect(engine.observe('192.0.2.120', ev('192.0.2.120', T0 + 10)).alert).toBeNull();
+    }
+  });
+
+  it('control: attack-stage plus S2 does alert', () => {
+    const engine = new ArtexSignalEngine();
+    engine.noteGenericSignal('192.0.2.121', generic('kill_chain_sequence', T0), T0);
+    let alert = null;
+    for (const e of reencodedRetries('192.0.2.121', T0 + 10)) alert = engine.observe('192.0.2.121', e).alert ?? alert;
+    expect(alert).not.toBeNull();
+    expect(alert?.groups.sort()).toEqual(['attack-stage', 'evasion']);
+  });
+
+  it('end to end: S1 burst timing plus a generic kill-chain sequence raises no ARTEX alert', () => {
+    const ip = '192.0.2.122';
+    const phases = ['/dns', '/enum', '/dns', '/whois', '/fuzz'];
+    const events = burstsWithPauses(ip).map((e, i) => ({ ...e, path: phases[i % phases.length] + '?n=' + i }));
+    const r = run(events);
+    expect(r.detector.getArtexSignals(ip).some((s) => s.detail.startsWith('ARTEX timing variant'))).toBe(true);
+    expect(r.detector.getArtexSignals(ip).some((s) => s.type === 'kill_chain_sequence')).toBe(true);
     expect(artexAlerts(r.alerts)).toHaveLength(0);
   });
 });
