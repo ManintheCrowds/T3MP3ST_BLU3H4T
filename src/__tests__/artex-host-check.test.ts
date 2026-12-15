@@ -62,7 +62,7 @@ describe('Harness Kanban exclusion on 8787', () => {
     expect(classifyHostSnapshot(s).verdict).toBe('REVIEW');
   });
 
-  it('Kanban on a non-default port is still KNOWN_SERVICE (port is not part of the match)', () => {
+  it('Kanban on a non-candidate port is not inspected (NO_LISTENER); on candidate port 8790 it is KNOWN_SERVICE', () => {
     const s: HostSnapshot = { listeners: [{ address: '127.0.0.1', port: 9001, containerName: 'harness-kanban', responses: { health: kanbanHealth } }] };
     // Not a candidate port and not artex-named: nothing to inspect.
     expect(classifyHostSnapshot(s).verdict).toBe('NO_LISTENER');
