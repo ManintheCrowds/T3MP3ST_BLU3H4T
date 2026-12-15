@@ -65,6 +65,10 @@ specifically designed to recognize and counter machine-speed attacks.
   returns `service` `harness-kanban` with `status` `ok`, the owning process or
   container is Harness Kanban, and no ARTEX marker is present. Anything
   ambiguous is `REVIEW`. Collecting a snapshot is a manual, read-only step.
+  Listeners are joined to the process table by pid before classification, so
+  an `artex`-named process on any port is found. A recorded ARTEX `/api/health`,
+  page title or favicon is classified whatever the port, and the result is
+  never `NO_LISTENER` while an `artex`-named process exists.
 
 ---
 

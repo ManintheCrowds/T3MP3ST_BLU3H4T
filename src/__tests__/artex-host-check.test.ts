@@ -131,6 +131,58 @@ describe('ARTEX console indicators', () => {
   });
 });
 
+describe('process-table join and recorded markers on any port (Auditor M3)', () => {
+  it('a process named artex in the process table on 9443 is ARTEX_LIKELY, not NO_LISTENER', () => {
+    const s: HostSnapshot = { listeners: [{ address: '127.0.0.1', port: 9443, pid: 42 }], processes: [{ pid: 42, name: 'artex' }] };
+    const r = classifyHostSnapshot(s);
+    expect(r.verdict).toBe('ARTEX_LIKELY');
+    expect(r.findings[0].port).toBe(9443);
+    expect(r.findings[0].markers.join(' ')).toContain('artex');
+  });
+
+  it('a process named artex in the process table on 8787 is ARTEX_LIKELY, not REVIEW', () => {
+    const s: HostSnapshot = { listeners: [{ address: '127.0.0.1', port: 8787, pid: 43 }], processes: [{ pid: 43, name: 'artex' }] };
+    expect(classifyHostSnapshot(s).verdict).toBe('ARTEX_LIKELY');
+  });
+
+  it('the process-table name counts even when the listener carries a different name', () => {
+    const s: HostSnapshot = { listeners: [{ address: '127.0.0.1', port: 9443, pid: 44, processName: 'svc' }], processes: [{ pid: 44, name: 'svc', commandLine: '/opt/tools/artex -addr :9443' }] };
+    expect(classifyHostSnapshot(s).verdict).toBe('ARTEX_LIKELY');
+  });
+
+  it('a renamed console on 9443 with the recorded ARTEX favicon is ARTEX_LIKELY', () => {
+    const s: HostSnapshot = { listeners: [{ address: '127.0.0.1', port: 9443, pid: 45, processName: 'svc', responses: { favicon: { status: 200, sha256: ARTEX_FAVICON_SHA256 } } }] };
+    expect(classifyHostSnapshot(s).verdict).toBe('ARTEX_LIKELY');
+  });
+
+  it('a renamed console on 8443 with the recorded ARTEX title is ARTEX_LIKELY', () => {
+    const s: HostSnapshot = { listeners: [{ address: '127.0.0.1', port: 8443, processName: 'svc', responses: { root: { status: 200, title: 'ARTEX: Autonomous Penetration Testing Console' } } }] };
+    expect(classifyHostSnapshot(s).verdict).toBe('ARTEX_LIKELY');
+  });
+
+  it('a recorded /api/health service=artex on a non-candidate port is ARTEX_LIKELY', () => {
+    const s: HostSnapshot = { listeners: [{ address: '127.0.0.1', port: 9000, processName: 'svc', responses: { apiHealth: { status: 200, json: { ok: true, service: 'artex' } } } }] };
+    expect(classifyHostSnapshot(s).verdict).toBe('ARTEX_LIKELY');
+  });
+
+  it('an unrelated listener on a non-candidate port with no markers stays NO_LISTENER', () => {
+    const s: HostSnapshot = {
+      listeners: [{ address: '127.0.0.1', port: 9443, pid: 46, responses: { root: { status: 200, title: 'App' }, favicon: { status: 200, sha256: '0'.repeat(64) } } }],
+      processes: [{ pid: 46, name: 'node' }],
+    };
+    expect(classifyHostSnapshot(s).verdict).toBe('NO_LISTENER');
+  });
+
+  it('never returns NO_LISTENER while an artex-named process exists', () => {
+    const shapes: HostSnapshot[] = [
+      { listeners: [], processes: [{ pid: 47, name: 'artex' }] },
+      { listeners: [{ address: '127.0.0.1', port: 9100, pid: 48 }], processes: [{ pid: 48, name: 'artex' }] },
+      { listeners: [{ address: '127.0.0.1', port: 9100, pid: 49 }], processes: [{ pid: 50, name: 'artex' }] },
+    ];
+    for (const s of shapes) expect(classifyHostSnapshot(s).verdict).not.toBe('NO_LISTENER');
+  });
+});
+
 describe('absence and stopped containers', () => {
   it('H-NONE nothing there is NO_LISTENER, reported as not clean', () => {
     const s: HostSnapshot = { listeners: [{ address: '0.0.0.0', port: 8080, processName: 'nginx' }], containers: [] };

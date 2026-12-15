@@ -180,20 +180,55 @@ function classifyListener(l: ListenerSnapshot): HostFinding {
   return { ...base, verdict: 'REVIEW', markers: [], reasons };
 }
 
+/**
+ * Fill a listener's owner fields from the process table, joined by pid.
+ * Collectors often record the listener table and the process table
+ * separately (spec 6.1), so the artex name may only be in processes[].
+ * Names already on the listener are kept; the table's name and command line
+ * are added to the command line so the artex-name check sees both.
+ */
+function joinProcess(l: ListenerSnapshot, byPid: Map<number, ProcessSnapshot>): ListenerSnapshot {
+  const p = l.pid !== undefined ? byPid.get(l.pid) : undefined;
+  if (!p) return l;
+  const extra = [p.name, p.commandLine].filter((v): v is string => typeof v === 'string' && v.length > 0 && v !== l.processName && v !== l.commandLine);
+  return {
+    ...l,
+    processName: l.processName ?? p.name,
+    commandLine: [l.commandLine, ...extra].filter(Boolean).join(' ') || undefined,
+  };
+}
+
+/** A recorded ARTEX response marker (health, title or favicon), whatever the port. */
+function hasRecordedArtexMarker(l: ListenerSnapshot): boolean {
+  const r = l.responses ?? {};
+  const title = r.root?.title?.trim().toLowerCase();
+  return (
+    jsonField(r.apiHealth, 'service') === 'artex' ||
+    Boolean(title && ARTEX_TITLES.includes(title)) ||
+    r.favicon?.sha256?.toLowerCase() === ARTEX_FAVICON_SHA256
+  );
+}
+
 function relevant(l: ListenerSnapshot): boolean {
-  return CANDIDATE_PORTS.has(l.port) || hasArtexName(l.processName, l.containerName, l.image, l.commandLine);
+  return CANDIDATE_PORTS.has(l.port) || hasArtexName(l.processName, l.containerName, l.image, l.commandLine) || hasRecordedArtexMarker(l);
 }
 
 export function classifyHostSnapshot(snapshot: HostSnapshot): HostCheckResult {
   const findings: HostFinding[] = [];
-  for (const l of snapshot.listeners ?? []) {
-    if (relevant(l)) findings.push(classifyListener(l));
+  const byPid = new Map<number, ProcessSnapshot>();
+  for (const p of snapshot.processes ?? []) if (p.pid !== undefined) byPid.set(p.pid, p);
+  // Pids whose listener was classified; any other artex-named process is reported below.
+  const classifiedPids = new Set<number>();
+  for (const raw of snapshot.listeners ?? []) {
+    const l = joinProcess(raw, byPid);
+    if (!relevant(l)) continue;
+    findings.push(classifyListener(l));
+    if (l.pid !== undefined) classifiedPids.add(l.pid);
   }
 
-  // artex-named processes or containers that are not tied to a relevant listener.
-  const listeningPids = new Set((snapshot.listeners ?? []).map((l) => l.pid).filter((p): p is number => p !== undefined));
+  // artex-named processes or containers that are not tied to a classified listener.
   for (const p of snapshot.processes ?? []) {
-    if (hasArtexName(p.name, p.commandLine) && !(p.pid !== undefined && listeningPids.has(p.pid))) {
+    if (hasArtexName(p.name, p.commandLine) && !(p.pid !== undefined && classifiedPids.has(p.pid))) {
       findings.push({ verdict: 'REVIEW', pid: p.pid, owner: p.name, markers: ['artex process name'], reasons: ['artex-named process without a resolved listener'] });
     }
   }
