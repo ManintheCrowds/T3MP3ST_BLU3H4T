@@ -56,6 +56,18 @@ specifically designed to recognize and counter machine-speed attacks.
   never counts, because a mainstream browser UA is shared by unrelated
   visitors. An alert whose only ARTEX-specific signal is S5 is raised but does
   not add the source to the sticky `confirmedAgents` set.
+- **Generic alerts change (accepted).** The `artex` profile's
+  `killChainPattern` (`recon`, `enumeration`, `exploitation`) takes part in
+  the existing generic kill-chain check like every other profile. A request
+  sequence that classifies as recon then enumeration, for example `/dns`,
+  `/enum`, `/dns` from one source, now emits a generic
+  `kill_chain_sequence` signal ("Kill chain sequence matches ARTEX") where it
+  emitted none before, and that signal can corroborate a generic AI-agent
+  alert. ARTEX behavioral signal types (`block_retry_reencoded`,
+  `llm_shell_style`, `signin_cadence_1s`, `blocked_source_replaced`,
+  `supporting_user_agent`) still never enter the generic gate. On its own the
+  generic kill-chain signal is attack-stage evidence only and never meets the
+  ARTEX rule, which needs one of S2-S5.
 - An alert means ARTEX-like autonomous agent behavior, not proof of ARTEX;
   the same behaviors are reported for other agent frameworks.
 - Operator-host check (`src/detection/artex-host-check.ts`): a pure classifier

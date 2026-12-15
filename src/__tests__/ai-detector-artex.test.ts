@@ -650,3 +650,37 @@ describe('bounded per-source and per-target state', () => {
     expect(d.getArtexSupportingSignals('198.51.100.1')).toHaveLength(0);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Generic alerts and the ARTEX profile (Auditor M1, accepted change)
+// ---------------------------------------------------------------------------
+
+describe('generic kill-chain check includes the ARTEX pattern (accepted change)', () => {
+  it('/dns, /enum, /dns from one source now emits a generic kill_chain_sequence matching ARTEX', () => {
+    const ip = '192.0.2.100';
+    const r = run([
+      ev(ip, T0, { path: '/dns' }),
+      ev(ip, T0 + 2000, { path: '/enum' }),
+      ev(ip, T0 + 4000, { path: '/dns' }),
+    ]);
+    const kc = r.detector.getPendingSignals(ip).filter((s) => s.type === 'kill_chain_sequence');
+    expect(kc).toHaveLength(1);
+    expect(kc[0].detail).toBe('Kill chain sequence matches ARTEX: recon → enumeration → recon');
+  });
+
+  it('the same sequence without the artex profile emits no kill_chain_sequence (the change comes from the profile)', () => {
+    const ip = '192.0.2.101';
+    const d = new AIAgentDetector();
+    // Rebuild the config without the artex profile to show the baseline.
+    (d as unknown as { config: { frameworks: typeof DEFAULT_FRAMEWORK_PROFILES } }).config.frameworks = DEFAULT_FRAMEWORK_PROFILES.filter((f) => f.frameworkId !== 'artex');
+    run([ev(ip, T0, { path: '/dns' }), ev(ip, T0 + 2000, { path: '/enum' }), ev(ip, T0 + 4000, { path: '/dns' })], d);
+    expect(d.getPendingSignals(ip).some((s) => s.type === 'kill_chain_sequence')).toBe(false);
+  });
+
+  it('the generic ARTEX kill-chain signal alone raises no ARTEX-profile alert', () => {
+    const ip = '192.0.2.102';
+    const r = run([ev(ip, T0, { path: '/dns' }), ev(ip, T0 + 2000, { path: '/enum' }), ev(ip, T0 + 4000, { path: '/dns' })]);
+    expect(artexAlerts(r.alerts)).toHaveLength(0);
+    expect(r.detector.hasArtexAlert(ip)).toBe(false);
+  });
+});

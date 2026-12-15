@@ -449,8 +449,12 @@ export class AIAgentDetector extends EventEmitter<AIDetectorEvents> {
       return null;
     }
 
-    // The generic gate is unchanged: ARTEX-profile signals never enter
+    // ARTEX behavioral signal types (S2-S5, supporting UAs) never enter
     // pendingSignals, so only the pre-existing signal types are counted here.
+    // The artex profile's killChainPattern and signatures do take part in the
+    // generic checks like every other profile, so a recon -> enumeration
+    // sequence can now emit "Kill chain sequence matches ARTEX" (accepted
+    // behaviour change, see docs/ANTI_AI_REDTEAM_DESIGN.md).
     const signalTypes = new Set(recentSignals.map((s) => s.type));
     if (signalTypes.size < this.config.minCorroborationSignals) return null;
 
